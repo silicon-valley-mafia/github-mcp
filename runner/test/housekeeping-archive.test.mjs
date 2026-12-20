@@ -516,7 +516,7 @@ test('mixed attempts: verify and reuse evidence only for the current empty ZIP',
   assert.equal(row.bytes,22);assert.equal(row.sha256,sha256(canonicalEmpty));
   const {checked_at,...evidence}=row.empty_evidence;
   assert.equal(new Date(checked_at).toISOString(),checked_at);
-  assert.deepEqual(evidence,{jobs_listed:4,jobs_this_attempt:3,conclusions:['cancelled','skipped','failure'],all_zero_steps:true,all_no_runner:true});
+  assert.deepEqual(evidence,{jobs_listed:4,jobs_this_attempt:3,never_started_jobs:3,inherited_jobs:[],conclusions:['cancelled','skipped','failure'],all_zero_steps:true,all_no_runner:true});
   assert.doesNotMatch(JSON.stringify(row),/private-fixture|prior/);
   assert.deepEqual(f.events,['commit','verify','verify','delete 3']);
   assert.equal((await f.clean(opts)).deleted_runs,1);assert.equal(requests,1);
@@ -609,4 +609,117 @@ test('zero-job manifest without complete evidence never authorizes reuse',async(
     assert.equal(result.deleted_runs,0);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
   }
   assert.deepEqual(f.events,[]);
+});
+
+const matrixZip=buildZip(Array.from({length:5},(_,i)=>({
+  name:i%2?`private-matrix-${i}/1_step.txt`:`${i}_private-matrix-${i}.txt`,
+  data:Buffer.from('log'),unixMode:0o100644
+})));
+function copiedFixture(change=()=>{},options={}) {
+  const originals=Array.from({length:5},(_,i)=>({id:100+i,run_id:3,run_attempt:1,status:'completed',
+    conclusion:'success',name:`private-matrix-${i}`,runner_id:1000020700+i,
+    steps:[{started_at:'2026-12-17T16:53:00Z',completed_at:'2026-12-17T16:54:00Z'},
+      {started_at:'2026-12-17T16:54:00Z',completed_at:'2026-12-17T16:55:00Z'}]}));
+  const stopped={...current,id:105,run_attempt:1,runner_id:0};
+  const attempts=options.attempts||2;
+  const jobs={1:[...originals,stopped],[attempts]:[...structuredClone(originals).map(j=>({...j,id:j.id+100,run_attempt:attempts})),
+    {...stopped,id:205,run_attempt:attempts}]};
+  change(jobs);
+  const requests=[];
+  const f=fake({body:matrixZip,...options,attempts,intercept:async(gh,method,url,...rest)=>{
+    const m=url.match(/\/attempts\/(\d+)\/(jobs|logs)/);
+    if(m){
+      const n=Number(m[1]);requests.push(`${n}/${m[2]}`);
+      if(m[2]==='jobs'){
+        if(n<attempts)requests.push(f.events.join(','));
+        if(n===1&&options.jobsError)throw Object.assign(Error('offline'),{status:410});
+        return page(jobs[n]);
+      }
+      if(n===attempts||options.emptyFirst)return canonicalEmpty;
+    }
+    return gh(method,url,...rest);
+  }});
+  return {...f,requests,jobs};
+}
+
+test('50106602211: verify A1 before accepting 5 copied successes and a cancelled runner 0',async()=>{
+  const f=copiedFixture();const r=await f.clean(onlyThree);
+  assert.equal(r.deleted_runs,1);assert.equal(r.archived_logs,2);
+  assert.deepEqual(f.requests,['1/logs','2/logs','2/jobs','1/jobs','commit,verify,verify']);
+  assert.deepEqual(f.events,['commit','verify','verify','commit','verify','verify','delete 3']);
+  const row=f.rows[1],e=row.empty_evidence;
+  assert.equal(row.logs_empty_per_github,true);assert.equal(e.jobs_this_attempt,6);assert.equal(e.source_entries_verified,true);assert.equal(e.never_started_jobs,1);
+  assert.deepEqual(e.conclusions,['cancelled']);assert.deepEqual(e.inherited_jobs,[{attempt:1,matched_by:'fingerprint',count:5,sha256:sha256(matrixZip)}]);
+  assert.doesNotMatch(JSON.stringify(row),/private-matrix|10000207/);
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);assert.equal(f.requests.length,5);
+});
+test('prefer job ID, with fingerprint fallback for the remaining copies',async()=>{
+  const f=copiedFixture(j=>{j[2][0].id=j[1][0].id;});
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  assert.deepEqual(f.rows[1].empty_evidence.inherited_jobs.map(g=>[g.matched_by,g.count]),[['id',1],['fingerprint',4]]);
+});
+test('49322130561: four A1 matches plus one A2 before A3',async()=>{
+  const f=copiedFixture(j=>{j[2]=[{...j[1].splice(4,1)[0],id:304,run_attempt:2}];},{attempts:3});
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  assert.deepEqual(f.rows[2].empty_evidence.inherited_jobs.map(g=>[g.attempt,g.count]),[[1,4],[2,1]]);
+});
+for(const runner_id of [0,null])test(`never-started failure accepts runner ${runner_id}`,async()=>{
+  const f=fake({body:canonicalEmpty,intercept:(gh,m,u,...args)=>u.includes('/jobs?')?
+    page([{...current,run_attempt:1,runner_id,conclusion:'failure'}]):gh(m,u,...args)});
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);assert.equal(f.rows[0].empty_evidence.never_started_jobs,1);
+});
+for(const [label,change,options] of [
+  ['earlier logs expired',undefined,{failures:{'/repos/me/src/actions/runs/3/attempts/1/logs':410}}],
+  ['earlier ZIP empty',j=>{j[1]=[j[1][5]];},{emptyFirst:true}],
+  ['earlier jobs unavailable',undefined,{jobsError:true}],
+  ['last timestamp mismatch',j=>{j[2][3].steps[1].completed_at='2026-12-17T16:55:01Z';}],
+  ['no earlier job',j=>{j[1].shift();}],['runner mismatch',j=>{j[2][1].runner_id++;}],
+  ['name changed',j=>{j[2][0].name='other';}],['missing step time',j=>{delete j[2][0].steps[0].started_at;}],
+  ['duplicate copy',j=>{j[2].push({...j[2][0],id:990});}],['wrong run',j=>{j[1][1].run_id=2;}]
+])test(`empty rerun retained: ${label}`,async()=>{
+  const f=copiedFixture(change,options);const r=await f.clean(onlyThree);
+  assert.equal(r.failure_reasons[3],'log_download:empty_unconfirmed');assert.equal(r.deleted_runs,0);
+  assert.ok(!f.rows.some(row=>row.run_attempt===2));assert.ok(!f.events.includes('delete 3'));
+});
+for(const option of ['corrupt','rejectCommit'])test(`unverified A1 cannot authorize A2: ${option}`,async()=>{
+  const f=copiedFixture(undefined,{[option]:true});const r=await f.clean(onlyThree);
+  assert.equal(r.deleted_runs,0);assert.ok(!f.requests.includes('1/jobs'));assert.ok(!f.rows.some(row=>row.run_attempt===2));
+});
+test('reuse needs the referenced nonempty part and matching source digest',async()=>{
+  const f=copiedFixture();assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  const path=[...f.files.keys()].find(p=>p.endsWith('0002.jsonl'));
+  const row=JSON.parse(f.files.get(path).toString());row.empty_evidence.inherited_jobs[0].sha256='0'.repeat(64);
+  f.files.set(path,Buffer.from(JSON.stringify(row)+'\n'));f.jobs[1].shift();
+  assert.equal((await f.clean(onlyThree)).deleted_runs,0);
+  f.files.set(path,Buffer.from(JSON.stringify(f.rows[1])+'\n'));
+  f.files.delete([...f.files.keys()].find(p=>p.endsWith('0001.zip')));
+  assert.equal((await f.clean(onlyThree)).deleted_runs,0);
+});
+
+for(const method of ['id','fingerprint'])test(`missing exact job log retains even with matching ${method}`,async()=>{
+  const body=buildZip(Array.from({length:5},(_,i)=>({name:`${i}_private-matrix-${i===4?'40':i}.txt`,data:Buffer.from('log'),unixMode:0o100644})));
+  const f=copiedFixture(j=>{if(method==='id')j[2][4].id=j[1][4].id;},{body});
+  const r=await f.clean(onlyThree);
+  assert.equal(r.deleted_runs,0);assert.equal(r.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.deepEqual(f.rows.map(row=>row.run_attempt),[1]);
+});
+test('corrupt local filename in an otherwise complete ZIP is not source proof',async()=>{
+  const body=Buffer.from(matrixZip);body[30]^=1;
+  const f=copiedFixture(undefined,{body});const r=await f.clean(onlyThree);
+  assert.equal(r.deleted_runs,0);assert.equal(r.failure_reasons[3],'log_download:empty_unconfirmed');
+});
+test('legacy inheritance requires fresh proof from the archived nested ZIP index',async()=>{
+  const f=copiedFixture();assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  const path=[...f.files.keys()].find(p=>p.endsWith('0002.jsonl'));
+  const row=JSON.parse(f.files.get(path).toString());delete row.empty_evidence.source_entries_verified;
+  f.files.set(path,Buffer.from(JSON.stringify(row)+'\n'));f.requests.length=0;
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  assert.deepEqual(f.requests.slice(0,3),['2/logs','2/jobs','1/jobs']);
+  assert.equal(f.rows.at(-1).empty_evidence.source_entries_verified,true);
+});
+test('a previous nonempty part containing only unrelated jobs still retains on retry',async()=>{
+  const f=copiedFixture(undefined,{body:zip});
+  assert.equal((await f.clean(onlyThree)).deleted_runs,0);f.requests.length=0;
+  const r=await f.clean(onlyThree);assert.equal(r.deleted_runs,0);
+  assert.equal(r.failure_reasons[3],'log_download:empty_unconfirmed');assert.ok(!f.requests.includes('1/logs'));
 });

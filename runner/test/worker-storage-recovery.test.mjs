@@ -98,6 +98,12 @@ for(const op of ['commit','fail'])test('late report arriving after newer '+op+' 
   const result=await lateFailure(f.command,{}, {source,lease:f.lease},()=>{});
   assert.ok(result.late);assert.deepEqual(result.last,last);assert.ok(f.state().lastLateFailure.at>last.at);
 });
+test('Status uses the same Sunday key through Saturday across New Year',()=>{
+  const state={week:'2026-12-27',partial:true,reason_counts:{'metadata:timeout':1}};
+  for(const time of ['2026-12-27T00:00Z','2026-12-28T00:00Z','2027-01-02T23:59:59Z'])
+    assert.equal(backstopAlerts(state,new Date(time)).length,1);
+  assert.deepEqual(backstopAlerts(state,new Date('2027-01-03T00:00Z')),[]);
+});
 test('green partial shows each persistent reason count; cap remains a warning',()=>{
   const [a]=backstopAlerts({done:true,partial:true,reason_counts:{'metadata:timeout':2,'run_delete:http_403':1}});
   assert.equal(a.level,'warn');assert.match(a.text,/partial.*metadata:timeout: 2.*run_delete:http_403: 1/);

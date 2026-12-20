@@ -1,4 +1,4 @@
-import { BACKSTOP_TITLE, weeklyCompletion, weekStartUTC } from './housekeeping-week.js';
+import { BACKSTOP_TITLE, weeklyCompletion, weekStartUTC, housekeepingWindow } from './housekeeping-week.js';
 export { weekStartUTC };
 import {runnerBlocked} from './pc-fallback.js';
 // Weekly housekeeping backstop (2026-12-13). GitHub's own "schedule" trigger for housekeeping.yml did not fire on
@@ -10,7 +10,7 @@ import {runnerBlocked} from './pc-fallback.js';
 // Off switch: Worker variable HOUSEKEEPING_BACKSTOP=off. Workflow file: HOUSEKEEPING_WORKFLOW (default housekeeping.yml).
 export const HK_KEY = "housekeeping_backstop";
 const HOUR = 3600e3;
-const DUE_AFTER = (6 * 24 + 3.5) * HOUR; // Sunday 03:30 UTC
+const DUE_AFTER = 3.5 * HOUR; // Sunday 03:30 UTC
 
 // f: the fetch to use for every call to GitHub. Default: the global fetch, as always. The cron hands in one that counts its calls.
 function gh(env, path, init = {}, f = fetch) {
@@ -31,19 +31,17 @@ export function scheduleTargets(value) {
 // Returns "off" | "not due" | "done" | "wait" | "no schedule" | "ran" | "dispatched" | "capped" | "error: ..".
 export async function housekeepingTick(env, now = new Date(), f = fetch) {
   if (String(env.HOUSEKEEPING_BACKSTOP || "on").toLowerCase() === "off") return "off";
-  let ws = weekStartUTC(now);
-  const due = now.getTime() >= ws + DUE_AFTER;
+  const {start, end, week} = housekeepingWindow(now);
+  if (now.getTime() < start + DUE_AFTER) return 'not due';
   // Never treat a KV outage as a fresh dispatch budget.
-  const st = (await env.STATE.get(HK_KEY, "json")) || {};
-  if (!due) {
-    // Observe late Sunday completions without spending next week's budget before its slot.
-    ws -= 168 * HOUR;
-    if (st.week !== new Date(ws).toISOString().slice(0, 10) || st.done || !st.starts || st.result === 'capped') return 'not due';
-  }
-  const week = new Date(ws).toISOString().slice(0, 10);
+  const st = (await env.STATE.get(HK_KEY, 'json')) || {};
   const configured = Number(env.HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK);
   const limit = Number.isInteger(configured) && configured >= 1 && configured <= 5 ? configured : 2;
-  const current = st.week === week ? st : {};
+  // Preserve accepted starts (including ID-less ones) during migration from
+  // Monday keys, but never trust a completion from the previous window.
+  const dispatched = Date.parse(st.dispatched_at);
+  const current = st.week === week ? st : dispatched >= start && dispatched < end ?
+    {starts:st.starts, dispatch_id:st.dispatch_id, dispatched_at:st.dispatched_at} : {};
   // Old versions cached even a dispatch as done. Only trust verified results.
   if (current.done && current.verified_run_id) return "done";
   if (now.getTime() - Date.parse(current.checked_at) < HOUR) return "wait";
@@ -79,8 +77,8 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
     const targets = scheduleTargets(plan.value);
     if (!targets.some(line => line.split("#")[0].trim().split(/\s+/)[3] !== "dry")) return save("no schedule");
 
-    const since = Math.max(ws, Date.parse(plan.updated_at) || 0);
-    const created = encodeURIComponent(">=" + new Date(ws).toISOString());
+    const since = Math.max(start, Date.parse(plan.updated_at) || 0);
+    const created = encodeURIComponent(">=" + new Date(start).toISOString());
     const backstops = new Set();
     let pending = false, problem;
     for (let page = 1; page <= 10; page++) {
@@ -88,7 +86,7 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
       if (!Array.isArray(runs)) return fail("runs: invalid response");
       for (const run of runs) {
         const time = Date.parse(run.created_at);
-        if (!Number.isSafeInteger(run.id) || !(time >= ws && time < ws + 168 * HOUR)) continue;
+        if (!Number.isSafeInteger(run.id) || !(time >= start && time < end)) continue;
         const tagged = run.event === 'workflow_dispatch' && run.display_title === BACKSTOP_TITLE;
         if (tagged) backstops.add(run.id);
         if (time < since) continue;
@@ -115,8 +113,8 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
     }
     state.starts = Math.max(state.starts, backstops.size);
     if (pending) return save("wait");
-    if (state.starts >= limit || !due) {
-      const message = `${problem || 'weekly completion not verified'}; ${due ? 'weekly backstop limit reached' : 'week ended'} (${state.starts}/${limit} starts)`;
+    if (state.starts >= limit) {
+      const message = `${problem || 'weekly completion not verified'}; weekly backstop limit reached (${state.starts}/${limit} starts)`;
       if (state.last !== message) failure(message);
       return save('capped');
     }

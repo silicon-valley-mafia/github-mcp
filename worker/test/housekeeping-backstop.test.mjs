@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { alreadyCompleted } from '../../scripts/housekeeping-preflight.mjs';
+import { alreadyCompleted, preflight } from '../../scripts/housekeeping-preflight.mjs';
 import test from "node:test";
 import assert from "node:assert/strict";
 import { housekeepingTick, weekStartUTC, scheduleTargets, HK_KEY } from "../src/housekeeping-backstop.js";
@@ -18,10 +18,13 @@ function stub(routes) {
 const SUN_0400 = new Date("2026-12-13T04:00:00Z"); // Sunday
 const VAR = [/\/actions\/variables\/HOUSEKEEPING_SCHEDULE$/, { status: 200, body: { value: "# c\no/a runs 30\n" } }];
 
-test("weekStartUTC = ISO Monday 00:00 UTC", () => {
-  for (const [date, monday] of [['2026-12-13', '2026-12-07'], ['2026-12-14', '2026-12-14'], ['2027-01-01', '2026-12-28']]) {
-    assert.equal(new Date(weekStartUTC(new Date(date))).toISOString(), monday + 'T00:00:00.000Z');
+test('weekStartUTC = Sunday 00:00 UTC for all seven dates across New Year', () => {
+  const sunday=Date.parse('2026-12-27T00:00:00Z');
+  for(let day=0;day<7;day++) {
+    assert.equal(weekStartUTC(new Date(sunday+day*86400000)),sunday);
+    assert.equal(weekStartUTC(new Date(sunday+(day+1)*86400000-1)),sunday);
   }
+  assert.equal(weekStartUTC(new Date('2027-01-03T00:00Z')),sunday+7*86400000);
 });
 test("scheduleTargets ignores comments and blanks", () => {
   assert.deepEqual(scheduleTargets("# x\n\n o/a runs 30 \r\n#y"), ["o/a runs 30"]);
@@ -74,7 +77,7 @@ test("ignore stale done flags, unsuccessful runs, skipped markers and unqualifie
     [scheduled, "Clean up"], [dispatched], [{ ...scheduled, created_at: "2026-12-06T23:59:59Z" }],
   ]) {
     const e = env();
-    await e.STATE.put(HK_KEY, JSON.stringify({ week: "2026-12-07", result: "dispatched", done: true }));
+    await e.STATE.put(HK_KEY, JSON.stringify({ week: "2026-12-13", result: "dispatched", done: true }));
     github([run], marker, conclusion);
     assert.equal(await housekeepingTick(e, SUN_0400), "dispatched");
     assert.equal((await state(e)).done, false);
@@ -119,7 +122,7 @@ test('200/204 without an ID spend a start and can still be verified after the ca
   }
 });
 
-test('late schedule skips only a successful full-plan backstop in this ISO week', async () => {
+test('late schedule skips only a successful full-plan backstop in this Sunday window', async () => {
   const run = { ...dispatched, display_title: 'Weekly housekeeping backstop' };
   for (const [changes, name, expected] of [
     [{}, 'Weekly live complete', true], [{}, 'Weekly live partial with reasons {"metadata:timeout":2}', true],
@@ -127,14 +130,78 @@ test('late schedule skips only a successful full-plan backstop in this ISO week'
     [{ display_title: 'manual' }, 'Weekly live complete', false], [{ conclusion: 'failure' }, 'Weekly live complete', false],
     [{ created_at: '2026-12-06T23:59:59Z' }, 'Weekly live complete', false],
   ]) {
-    const get = async path => path.endsWith('/attempts/2/jobs') ?
+    const get = async path => path === '/variables/HOUSEKEEPING_SCHEDULE' ? {updated_at:'2026-12-01T00:00:00Z'} : path.endsWith('/attempts/2/jobs') ?
       { jobs: [{ conclusion: 'success', steps: [{ name, conclusion: 'success' }] }] } : { workflow_runs: [{ ...run, ...changes }] };
     assert.equal(await alreadyCompleted(get, SUN_0400), expected);
   }
 });
 
+test('Sunday dispatch errors spend nothing; Tuesday retries and verifies under the same budget', async () => {
+  const e = env();
+  stub([VAR, [/runs\?/, { status: 200, body: { workflow_runs: [] } }], [/dispatches$/, { status: 503 }]]);
+  for (let i=0; i<48; i++) assert.match(await housekeepingTick(e, hour(i)), /503/);
+  assert.equal((await state(e)).starts, 0);
+  const runs = [], calls = github(runs);
+  assert.equal(await housekeepingTick(e, hour(48)), 'dispatched');
+  runs.push({...dispatched, created_at:hour(48).toISOString()});
+  assert.equal(await housekeepingTick(e, hour(49)), 'ran');
+  assert.equal(await housekeepingTick(e, hour(150)), 'done');
+  assert.equal((await state(e)).week, '2026-12-13');
+  assert.equal(calls.filter(c=>c.method==='POST').length,1);
+});
+
+test('Monday and New Year do not reset Sunday budget; Saturday 23:59 is eligible',async()=>{
+  const e=env(),calls=github([]);
+  const tick=date=>housekeepingTick(e,new Date(date+'Z'));
+  assert.equal(await tick('2026-12-27T03:30:00'),'dispatched');
+  assert.equal(await tick('2027-01-02T23:59:59'),'dispatched');
+  assert.equal((await state(e)).week,'2026-12-27');
+  assert.equal((await state(e)).starts,2);
+  assert.equal(await tick('2027-01-03T00:00:00'),'not due');
+  assert.equal(await tick('2027-01-03T03:30:00'),'dispatched');
+  assert.equal((await state(e)).week,'2027-01-03');
+  assert.equal(await tick('2027-01-04T00:00:00'),'dispatched');
+  assert.equal(await tick('2027-01-05T05:30:00'),'capped');
+  assert.equal(calls.filter(c=>c.method==='POST').length,4);
+});
+
+test('prior Saturday cannot consume a new budget or prove Sunday completion',async()=>{
+  const e=env({HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK:'1'});
+  github([{...dispatched,display_title:'Weekly housekeeping backstop',created_at:'2026-12-12T23:59:59Z'}]);
+  assert.equal(await housekeepingTick(e,SUN_0400),'dispatched');
+});
+
+test('preflight counts only backstops at or after the schedule edit in this Sunday window',async()=>{
+  for(const [date,expected] of [['2026-12-13T04:59:59Z',false],['2026-12-13T05:00:00Z',true],['2026-12-14T01:00:00Z',true]]){
+    let jobs=0;
+    const get=async path=>{
+      if(path==='/variables/HOUSEKEEPING_SCHEDULE')return {updated_at:'2026-12-13T05:00:00Z'};
+      if(path.includes('/runs?'))return {workflow_runs:[{...dispatched,display_title:'Weekly housekeeping backstop',created_at:date}]};
+      jobs++;return {jobs:[{conclusion:'success',steps:[{name:'Weekly live complete',conclusion:'success'}]}]};
+    };
+    assert.equal(await alreadyCompleted(get,hour(48)),expected);assert.equal(jobs,Number(expected));
+  }
+});
+
+test('preflight errors warn without exposing response text or spending a backstop start',async()=>{
+  for(const failAt of [1,2,3]){
+    const warnings=[],paths=[];
+    const skip=await preflight(async path=>{
+      paths.push(path);if(paths.length===failAt)throw Error('private response');
+      if(paths.length===1)return {updated_at:'2026-12-01T00:00:00Z'};
+      return {workflow_runs:[{...dispatched,display_title:'Weekly housekeeping backstop'}]};
+    },SUN_0400,w=>warnings.push(w));
+    assert.equal(skip,false);assert.equal(warnings.length,1);assert.match(warnings[0],/continuing scheduled cleanup/);
+    assert.doesNotMatch(warnings[0],/private response/);assert.ok(paths.every(p=>!p.includes('/dispatches')));
+  }
+  const e=env(),calls=github([scheduled]);
+  assert.equal(await housekeepingTick(e,SUN_0400),'ran');assert.equal((await state(e)).starts,0);
+  assert.ok(calls.every(c=>c.method==='GET'));
+});
+
 test('deployment forwards the cap and the scheduled preflight guards the live step', () => {
   const workflow = file => readFileSync(new URL(`../../.github/workflows/${file}.yml`, import.meta.url), 'utf8');
+  assert.match(workflow('housekeeping'),/id: preflight\s+if: github.event_name == 'schedule'\s+continue-on-error: true/);
   const deploy = workflow('deploy');
   assert.ok(deploy.includes('HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK: ${{ vars.HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK }}'));
   assert.match(deploy, /\bHOUSEKEEPING_BACKSTOP_MAX_PER_WEEK\s+HOUSEKEEPING_WORKFLOW\b/);

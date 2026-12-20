@@ -68,7 +68,10 @@ jobs:
       - name: Check for an earlier successful backstop
         id: preflight
         if: github.event_name == 'schedule'
+        continue-on-error: true
         env:
+          # The repository variable timestamp requires Variables read access.
+          SCHEDULE_READER: ${{ secrets.MCP_GH_PAT }}
           GITHUB_TOKEN: ${{ github.token }}
         run: node scripts/housekeeping-preflight.mjs
       - name: "Worker address"

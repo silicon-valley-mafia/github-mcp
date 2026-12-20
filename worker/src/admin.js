@@ -29,8 +29,10 @@ export function recoverStorage(env,call,request) {
     write:(k,v)=>setRepoVariable(env,k,v),event:text=>logLocked(env,text),
     refresh:()=>Promise.allSettled(['a','b'].map(layer=>call?.(env,'refresh',null,null,layer)))},request);
 }
-export function backstopAlerts(state) {
+import { housekeepingWindow } from './housekeeping-week.js';
+export function backstopAlerts(state, now=new Date()) {
   const alerts=[];
+  if(state?.week && state.week!==housekeepingWindow(now).week)return alerts;
   if(state?.partial){
     const counts=Object.entries(state.reason_counts||{}).map(([reason,n])=>reason+': '+n);
     alerts.push({level:'warn',text:'Weekly housekeeping partial — '+(counts.join(', ')||'see the run summary')});
