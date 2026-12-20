@@ -1,69 +1,45 @@
-import {randomBytes} from 'node:crypto';
-
-const MAX_BASES=50;
-const strict=()=>({tip:null,bases:[]});
+// Remote evidence only. The tracking ref is updated for rebase convenience,
+// never used to authorize a push. A missing default means a full-tree check.
 function fail() { throw Error('git_push: cannot verify remote target or default branch; nothing pushed'); }
+const oid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 function advertised(reply) {
   if(reply.code!==0 || reply.truncated) fail();
   const refs=new Map();
   for(const line of reply.stdout.split(/\r?\n/)) {
     if(!line)continue;
-    const match=/^([0-9a-f]{40}(?:[0-9a-f]{24})?)\t([^\s]+)$/.exec(line);
-    if(!match || /^0+$/.test(match[1]) || refs.has(match[2]))fail();
-    refs.set(match[2],match[1]);
+    const [sha,name,...extra]=line.split('\t');
+    if(!oid.test(sha) || /^0+$/.test(sha) || !name || extra.length || refs.has(name))fail();
+    refs.set(name,sha);
   }
   return refs;
 }
 
-// Only remote evidence from this locked call authorizes a base. The tracking
-// ref is updated solely for the usual origin/<branch> rebase experience.
 export async function remotePushBase(run,branch,defaultBranch=async()=>null) {
   const target=`refs/heads/${branch}`;
   const refs=advertised(await run(['ls-remote','origin','HEAD',target]));
-  const tip=refs.get(target);
-  if(tip) {
-    const fetch=await run(['fetch','--no-tags','--no-recurse-submodules','origin',`+${target}:refs/remotes/origin/${branch}`]);
-    if(fetch.code!==0)fail();
-    const actual=await run(['rev-parse','--verify','FETCH_HEAD^{commit}']);
-    if(actual.code!==0 || actual.stdout.trim()!==tip)fail();
-    return {tip,bases:[tip]};
-  }
-
-  const listing=await run(['ls-remote','--heads','origin']);
-  if(listing.code!==0)fail();
-  if(listing.truncated)return strict();
-  const heads=advertised(listing);
-  if(heads.has(target))fail(); // target appeared during verification
-  if(!heads.size)return strict();
-  let primary=refs.get('HEAD');
-  if(!primary) {
+  const tip=refs.get(target) || null;
+  let source=tip ? target : 'HEAD';
+  let base=refs.get(source);
+  if(!base) {
     let name;
-    try { name=await defaultBranch(); } catch { return strict(); }
-    primary=typeof name==='string' && heads.get(`refs/heads/${name}`);
-    if(!primary)return strict();
+    try { name=await defaultBranch(); } catch { name=null; }
+    if(typeof name==='string' && name) {
+      source=`refs/heads/${name}`;
+      base=advertised(await run(['ls-remote','--heads','origin',source])).get(source);
+    }
+    if(!base)return {tip:null,base:null};
   }
-  const unique=new Map();
-  for(const [name,oid] of heads) {
-    if(!name.startsWith('refs/heads/'))fail();
-    if(!unique.has(oid))unique.set(oid,name);
-    if(unique.size>MAX_BASES)return strict();
-  }
-  if(!unique.has(primary))fail();
-  const ids=[primary,...[...unique.keys()].filter(id=>id!==primary)];
-  const ns=`refs/mcp-check/${randomBytes(16).toString('hex')}/`;
-  const destinations=ids.map((_,i)=>ns+i);
-  try {
-    const specs=ids.map((id,i)=>`${unique.get(id)}:${destinations[i]}`);
-    const fetch=await run(['fetch','--atomic','--no-tags','--no-recurse-submodules','--no-write-fetch-head','--refmap=','origin',...specs]);
-    if(fetch.code!==0)fail();
-    const fetched=advertised(await run(['for-each-ref','--format=%(objectname)%09%(refname)',ns]));
-    if(fetched.size!==ids.length || ids.some((id,i)=>fetched.get(destinations[i])!==id))fail();
-    // Git's merged filter includes the tip itself. Compare only verified OIDs,
-    // never caller-controlled names or a guessed common ancestor.
-    const merged=advertised(await run(['for-each-ref','--merged=HEAD','--format=%(objectname)%09%(refname)',ns]));
-    const bases=ids.filter((id,i)=>merged.get(destinations[i])===id);
-    return {tip:null,bases};
-  } finally {
-    for(const ref of destinations) await run(['update-ref','-d',ref]);
-  }
+  const spec=tip ? `+${target}:refs/remotes/origin/${branch}` : source;
+  const fetch=await run(['fetch','--no-tags','--no-recurse-submodules','origin',spec]);
+  if(fetch.code!==0)fail();
+  const actual=await run(['rev-parse','--verify','FETCH_HEAD^{commit}']);
+  if(actual.code!==0 || actual.truncated || actual.stdout.trim()!==base)fail();
+  return {tip,base};
+}
+
+export async function defaultMergeBase(run,base) {
+  const r=await run(['merge-base',base,'HEAD']);
+  if(r.code===1 && !r.stdout.trim())return null;
+  if(r.code!==0 || r.truncated || !oid.test(r.stdout.trim()))fail();
+  return r.stdout.trim();
 }
