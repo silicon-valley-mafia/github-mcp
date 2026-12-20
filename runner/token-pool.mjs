@@ -439,6 +439,10 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     observe,
     // Rollover must prove this installation, never the highest-quota reserve.
     // Capture one token for the entire check, even across a background refresh.
+    storageAppLimited() {
+      const app = byName("app");
+      return !!app && (app.remaining === 0 || app.exhaustedUntil > now());
+    },
     pinStorageApp() {
       const app = byName("app");
       if (!app || switchAt() < 0 || !usable(app, now()) || app.remaining === 0) return null;

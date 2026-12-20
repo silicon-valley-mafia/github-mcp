@@ -40,14 +40,23 @@ import { makeUsageReader, withUsage, usageSettings } from "./usage-rollup.mjs";
 
 // Fixed clients for rollover only. Normal writes still use the live pool.
 export function storageProofSources(pool,extras,env,fetchImpl=fetch) {
+  // Preserve quota evidence for allowed 403s without forwarding headers or bodies.
+  const fixed=(token,send,credentialKind='pat')=>makeGh(token,async(url,init)=>{
+    const response=await send(url,init);
+    if(response.status===403 && isRateLimited(403,response.headers,''))
+      throw Object.assign(Error('rate limited'),{status:429});
+    return response;
+  },{credentialKind,retries:0});
   return {
     internalToken:()=>extras.internalToken(),
+    appLimited:()=>pool.storageAppLimited?.()===true,
     pinApp:()=>{
       const pinned=pool.pinStorageApp();
-      return pinned ? makeGh('',pinned,{credentialKind:'app',retries:0}) : null;
+      return pinned ? fixed('',pinned,'app') : null;
     },
-    userPat:makeGh(env.MCP_GH_PAT,fetchImpl,{retries:0}),
-    reservePat:env.RESERVE_PAT ? makeGh(env.RESERVE_PAT,fetchImpl,{retries:0}) : null
+    userPat:fixed(env.MCP_GH_PAT,fetchImpl),
+    auditPat:env.AUDIT_LOG_TOKEN ? fixed(env.AUDIT_LOG_TOKEN,fetchImpl) : null,
+    reservePat:env.RESERVE_PAT ? fixed(env.RESERVE_PAT,fetchImpl) : null
   };
 }
 
@@ -158,7 +167,7 @@ import { gitRunAs } from "./git-user.mjs";
 import { GH_RUN_TOOL, makeGhCli } from "./gh-cli.mjs";
 import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
-import { makeTokenPool, isUserScoped } from "./token-pool.mjs";
+import { makeTokenPool, isUserScoped, isRateLimited } from "./token-pool.mjs";
 import { makeExtraTokens } from "./extra-tokens.mjs";
 import { makeConnectApp, withConnect } from "./connect-app.mjs";
 import { effectOf } from "../worker/src/profiles.js";
