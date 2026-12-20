@@ -133,7 +133,8 @@ export function parseApiCall(args = {}) {
   const raw = args.path;
   if (typeof raw !== "string" || !raw.startsWith("/") || raw.length > 2000) return bad("path must start with / and be at most 2000 characters (for example /repos/OWNER/REPO/releases)");
   if (/[\x00-\x20\\]|:\/\/|%(2e|2f|5c|00)/i.test(raw)) return bad("path must not contain spaces, control characters, backslashes, a scheme or encoded . / \\");
-  const path = raw.split("?")[0];
+  // Canonicalize only the route prefix. Repository, ref and file names retain case.
+  const path = raw.split("?")[0].replace(/^\/[^/]+/, first => first.toLowerCase());
   // Live 2026-12-11 07:36Z: POST path "/graphql" was refused as an account-wide write with no hint of the right form.
   if (/^\/graphql\/?$/i.test(path)) return bad("for GraphQL give graphql (the query text) and optional variables instead of method + path /graphql");
   const segs = path.split("/").slice(1);
@@ -507,7 +508,11 @@ function apiContentsPath(args) {
 }
 // Write calls that change files they don't name (whole commits, merges, moved refs): with protected paths they are
 // refused, like git_push (security review G5).
-const UNCHECKABLE_PATH_WRITERS = new Set(["update_ref", "undo_commit", "merge_pull_request", "update_pull_request_branch",
+// The assignment tools choose their own files and branches. The third name
+// is guarded defensively for versions that expose it (not in this snapshot).
+export const COPILOT_AGENT_WRITERS = new Set(['assign_copilot_to_issue',
+  'assign_copilot_to_issue_with_intent', 'create_pull_request_with_copilot']);
+const UNCHECKABLE_PATH_WRITERS = new Set([...COPILOT_AGENT_WRITERS, "update_ref", "undo_commit", "merge_pull_request", "update_pull_request_branch",
   "enable_pull_request_auto_merge",
   // TODO 376b review (baOC02 2026-12-14): a fork / a repository made from a template gets a whole tree of files
   "fork_repository", "create_repository_from_template"]);
@@ -696,7 +701,7 @@ export function workflowsAllowedFor(profile, tool, args = {}) {
 }
 
 // Tools that write git content to a branch; with write_branches set they must name the branch.
-const BRANCH_WRITERS = new Set(["create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
+const BRANCH_WRITERS = new Set([...COPILOT_AGENT_WRITERS, "create_or_update_file", "push_files", "delete_file", "commit_files", "write_binary",
   "append_text", "patch_text", "copy_path", "concat_parts", "update_ref", "delete_branch", "create_branch", "git_push", "download_folder", "fetch_url",
   "git_branch_transfer", "undo_commit"]);
 
@@ -778,6 +783,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
         : tool === "git_branch_transfer" ? [args.branch || args.source_branch, args.delete_source ? args.source_branch : null]
         : ["branch", "ref"].map((k) => args[k])).filter((v) => typeof v === "string" && v)
         .map((v) => v.replace(/^(refs\/)?heads\//, ""));
+      if (COPILOT_AGENT_WRITERS.has(tool)) return no('branch_not_allowed', 'This connection may write only to listed branches. The Copilot agent chooses its own branch (admin page → write branches).');
       if (tool === "merge_pull_request" || tool === "enable_pull_request_auto_merge") return no("branch_not_allowed", "This connection may write only to listed branches, and merging a pull request writes to its base branch (admin page → write branches).");
       if (!names.length && BRANCH_WRITERS.has(tool)) return no("branch_not_allowed", `This connection may write only to listed branches; give "branch" explicitly (admin page → write branches).`);
       const badB = names.find((b) => !anyGlob(p.write_branches, b));

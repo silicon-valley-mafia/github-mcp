@@ -1049,6 +1049,7 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call") {
     const dp = denyPathsHeader(conn ? conn.profile : null);
     if (dp) auditExtra = { ...auditExtra, "x-mcp-deny-paths": dp };
+    if (conn?.profile?.write_branches?.length) auditExtra = { ...auditExtra, 'x-mcp-branch-limited': '1' };
     // 2026-12-15 copy_needs_workflows: forks / template copies / fork syncs refused on the runner too (second check)
     const cpg = copyGuardHeader(conn ? conn.profile : null, !!((conn && conn.codeGuard) || codeGuardOf(null, env)).lock);
     if (cpg) auditExtra = { ...auditExtra, "x-mcp-copy-guard": cpg };
