@@ -223,6 +223,7 @@ if ($('policyCheck')) {
         const key=JSON.parse(versions.value);
         const r=await fetch('/admin/api/policy/download',{method:'POST',credentials:'same-origin',cache:'no-store',
           headers:{'content-type':'application/json','x-admin':'1'},body:versions.value});
+        if(r.status===401)clearEditorSession();
         if (!r.ok || r.headers.get('content-type')!=='application/octet-stream') throw new Error();
         const a=document.createElement('a');
         a.download='policy-'+key.revision+'-'+key.side+'-'+key[key.side+'_digest']+'.json';

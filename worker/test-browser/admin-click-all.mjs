@@ -849,9 +849,6 @@ try {
     const start = async () => {
       await openLogged('/admin/connections');
       cur = { events: [], http: [], dialogs: [], sent: [] };
-      await page.evaluate(() => {
-        for (const key of Object.keys(sessionStorage)) if (key.startsWith('admin:connection-draft:v1:')) sessionStorage.removeItem(key);
-      });
       await row(id).click();
     };
     const reopen = async (key, savedAlready = false) => {
@@ -864,6 +861,14 @@ try {
     const finish = async (name, expected) => {
       await settle();
       await takeCsp();
+      if(await page.locator('#cp').isVisible()){
+        const mode=dialogMode;dialogMode='accept';
+        try {await page.locator('#cpb [data-a="close"]').click();} finally {dialogMode=mode;}
+        step(name+': editor closes and clears the draft',!await page.locator('#cp').isVisible() && await page.evaluate(()=>{
+          try {return !history.state?.connectionDraft && !Object.keys(sessionStorage).some(k=>k.startsWith('admin:connection-draft:'));}
+          catch {return !history.state?.connectionDraft;}
+        }));
+      }
       const unexpected = cur.events.filter(e => !expected(e));
       step(name + ': no unexpected browser errors', !unexpected.length && cur.http.every(h => h.status === 409 && h.url === '/admin/api/connection'), unexpected.map(e => e.text).join('; '));
       cur = null;

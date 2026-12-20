@@ -403,13 +403,13 @@ Blocked storage recovery continues checking live values, but sends an event and 
 
 ## Incomplete usage after rotation
 
-Usage reads the current audit destination and up to 5 previous repositories. `AUDIT_LOG_REPOS_OLD` can record `owner/repo@branch` (commas separate entries). A bare entry uses `AUDIT_LOG_BRANCH` when configured, otherwise its own default branch. Check read permission and the exact branch on each repository. On split UTC days the runner reads the raw audit files to distinguish copied calls from new calls. If those files are unavailable or counts disagree it cannot establish a full total. Legacy records without IDs are compared by exact normalized content and occurrence number; truly identical legacy calls on different shards cannot be distinguished from copies.
+Usage reads the current audit destination and up to 5 previous repositories. For older destinations it reads only the branch indexes. Days present there are labelled `history_limit`; other days remain usable. A failed or truncated index cannot establish coverage and is reported as incomplete. `AUDIT_LOG_REPOS_OLD` can record `owner/repo@branch` (commas separate entries). A bare entry uses `AUDIT_LOG_BRANCH` when configured, otherwise its own default branch. Check read permission and the exact branch on each repository. On split UTC days the runner reads the raw audit files to distinguish copied calls from new calls. If those files are unavailable or counts disagree it cannot establish a full total. Legacy records without IDs are compared by exact normalized content and occurrence number; truly identical legacy calls on different shards cannot be distinguished from copies.
 
 **Incomplete usage range** means the page cannot verify all requested data. Retry the read; do not interpret a partial count as a period total. A `YYYY-MM-DD.rebuild.json` marker beside a daily rollup means raw audit lines were kept but the summary needs repair. Check access first, then use `usage-rebuild` for the affected day from its original JSONL. Do not remove the marker to hide an error. Verify the destination and branch before rebuilding historical data.
 
 ## Connection draft after reload
 
-Reload in the same browser tab and sign in again if required. The **restored draft** banner identifies unsaved edits; the original comparison baseline is retained. Resolve concurrent changes and Save explicitly. If browser session storage is blocked, copy edits before reloading. Closing the tab ends the session.
+Reload in the same browser tab while still signed in. Logout or an HTTP 401 clears all connection drafts in that tab. Closing the editor, confirming discard, or completing a save or reset removes the submitted draft. Newer edits made during a save are protected. If the stored baseline changed, the page opens conflict review immediately instead of sending a stale write. The **restored draft** banner identifies unsaved edits; the original comparison baseline is retained. Resolve concurrent changes and Save explicitly. If browser session storage is blocked, copy edits before reloading. Closing the tab ends the session.
 
 ## Policy store: BLOCKED versus pending
 
@@ -418,6 +418,10 @@ Choose **Admin → Policy store → Compare copies**. Pending means a saved revi
 1. Review the differing connection IDs against the intended settings and private configuration history. Compare the live and pending digests and revision in **Review and publish pending version**. Cancel if the live changes are intentional or you cannot verify the pending permissions. No automatic merge is attempted.
 2. Confirm only if the pending revision should replace live permissions. This can expand access. The private Policy Book archives both exact documents in `policy_reviews` before KV publication. No policy text is returned by the review action. A stale revision, changed digest, active Stop or failed archive prevents this write. A failed publication leaves the pending revision available for review.
 3. Compare again after a lost reply. Verify the copies agree and publication is no longer pending before relying on the permissions. Resolve an emergency Stop through its existing controls, not this review.
+
+### Download archived policy versions
+
+In the authenticated Policy store panel, choose **List archived versions**, select the revision and side (live or pending), then **Download selected JSON**. The download checks the archived digest and does not restore or publish anything. Treat these files as private permission records.
 
 ## Shadow reconciliation health
 
