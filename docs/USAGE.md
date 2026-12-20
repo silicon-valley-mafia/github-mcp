@@ -625,7 +625,9 @@ The runner creates a private file (0600 on POSIX) per command that may need auth
 it when that command finishes, including on failure. No token or authorization header is passed in the
 Git child environment or command line. Output scrubbing remains enabled. `git config` and `git lfs env`
 are not available via `git_run`. No hooks, no global config, no editor
-(`rebase -i` runs non-interactively). Nothing can be written under `.git/`. `git_push` refuses commits that touch
+(`rebase -i` runs non-interactively). Session writes and renames refuse `.git` at any depth, including case variants, trailing dots or spaces and `GIT~1`. Git stays in the session checkout, with ownership checks enabled and submodule recursion disabled. Direct index entries are not supported.
+
+Use a source-only fetch such as `git_run ["fetch","origin","dev"]`; destination refspecs and refmaps are refused, including for LFS fetch. `git_push` verifies the remote target tip during the call, not from local tracking refs. For a new branch it compares against the remote default tip, or checks the entire tree if the remote is confirmed empty. Missing evidence, a changed fetch tip or an incomplete file listing stops the guarded push. `git_push` refuses commits that touch
 `.github/workflows` (unless the connection's *workflows* setting allows it), never uses plain `--force`, and `force_with_lease` (history rewrite) needs full access **and** the
 variable `GIT_FORCE_PUSH=on`. A rejected push (the branch moved) says so: `git_run ["fetch","origin","BRANCH"]`, then
 merge or rebase, then push again. Sessions are deleted after 15 idle minutes or when the runner stops.

@@ -26,7 +26,7 @@ Creating, changing or deleting files in a git session's work tree before committ
 - 1 to 500 files per call. Each gives one of `text`, `content_base64` or `delete: true`, or only `executable` (then the file must exist).
 - `append: true` needs `text` or `content_base64`; it creates a missing file; with `text` a line break is added first if the file does not end with one.
 - A file may be at most 100 MB (also after appending).
-- Paths must stay inside the work tree (no `..`, no `.git/`, no symbolic link leading out).
+- Paths must stay inside the work tree (no `..`, no `.git` component at any depth, including case variants, trailing dots or spaces and `GIT~1`, no symbolic link leading out).
 - An unknown or expired `session_id` is refused - open a new session.
 
 ## Related
