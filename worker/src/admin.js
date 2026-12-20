@@ -6,7 +6,7 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
-import { PolicyError, hasWriter, replayPolicy, publishing } from './policy-writer.js';
+import { PolicyError, hasWriter, replayPolicy, publishing, bookBase } from './policy-writer.js';
 import { policyOn, followOn, policyPath, policyResponse, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
@@ -538,6 +538,23 @@ async function connectionsView(env, clientKeys) {
     presets: data.presets && typeof data.presets === "object" ? data.presets : {}, builtin_presets: BUILTIN_PRESETS, preset_notes: PRESET_NOTES };
 }
 
+// An unchanged import may match a Book head that never reached KV. Never
+// credit a later, different publication to this deployment.
+async function importPublication(data, expected, commit) {
+  const base = bookBase(data);
+  if (!base && !expected) return { published: true, publish_pending: false };
+  const publication_id = expected || base.digest;
+  let published = false;
+  if (base && publication_id && base.digest === publication_id) {
+    try {
+      const state = commit || await base.book.status();
+      published = state.digest === publication_id && state.publish_pending === false &&
+        (commit ? state.published === true : state.mode === 'book' && state.fenced === false && state.behind === false);
+    } catch { /* Publication is still unconfirmed. */ }
+  }
+  return { publication_id, published, publish_pending: !published };
+}
+
 // Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
 async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
@@ -566,6 +583,11 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     await env.STATE.delete("admin_fail");
     return j({ ok: true, enabled: true, mode: loginMode(s, env), master_password_set: !!env.ADMIN_MASTER_PASSWORD });
   }
+  if (b.action === 'import_profiles_status') {
+    if (typeof b.publication_id !== 'string' || !/^[a-f0-9]{64}$/.test(b.publication_id)) return j({ error: 'publication_id required' }, 400);
+    // Normal writer reads recover the pending outbox, never reapply config.
+    return j({ ok: true, ...await importPublication(await loadForWrite(env), b.publication_id) });
+  }
   if (b.action === "import_profiles") {
     // Config-file route (owner ruling: config file AND admin page, same store). The deploy workflow sends the JSON in
     // the optional secret PROFILES_CONFIG: { "default_tier"?: tier, "connections": { "<16-hex id>": profile, ... } }.
@@ -581,17 +603,18 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
       const t = row.tier;
       if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
     }
-    const result = { ok: true, imported: ids.length };
+    const result = { ok: true, accepted: true, imported: ids.length, published: true, publish_pending: false };
     if (!ids.length) return j({ ...result, changed: 0, snapshot: null });
     const data = clientKeys ? (await seedExistingKeys(env, clientKeys(env))).data : await loadForWrite(env);
     if (data.paused && !Array.isArray(data.paused.ids)) return j({ error: "invalid emergency stop state" }, 409);
     const { widened, heldOff, changed } = applyProfileRows(data, cfg.connections, ids, env, "before PROFILES_CONFIG import", true);
     if (heldOff.length) result.held_off_by_emergency_stop = heldOff;
-    if (!changed) return j({ ...result, changed: 0, snapshot: null });
+    if (!changed) return j({ ...result, ...await importPublication(data), changed: 0, snapshot: null });
     const wider = Object.entries(widened);
     if (wider.length) result.widened = widened;
     data.imported_at = new Date().toISOString();
-    await policyTxn(env, "import", data);
+    const commit = await policyTxn(env, "import", data);
+    Object.assign(result, await importPublication(data, null, commit));
     const s = await env.STATE.get("admin", "json") || (wider.length ? { enabled: false, sessions: [], log: [] } : null);
     if (s) {
       // Do not copy user-supplied rule values into the event archive.
@@ -628,7 +651,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     return j({ ...r, snapshot });
   }
   if (b.action === "backups_catalog") return j(await storeCatalog(env, b));
-  return j({ error: "action must be enable, disable, import_profiles, settings, export_profiles, restore_state or backups_catalog" }, 400);
+  return j({ error: "action must be enable, disable, import_profiles, import_profiles_status, settings, export_profiles, restore_state or backups_catalog" }, 400);
 }
 
 // Phase 0b (gaOA01 review R2, 2026-12-16; owner: admin changes must never interrupt live work): routes that mostly
@@ -670,7 +693,9 @@ export async function handleAdmin(request, env, path, deps) {
       return adminAttempt(request.clone(),scope,path,deps);
     });
     if (publishing(env) && response.ok && response.headers.get('content-type')?.includes('application/json')) {
-      return j({...await response.json(),publish_pending:true,warning:'saved, not yet in force (publishing)'});
+      const body = await response.json();
+      if (body.accepted === true) body.published = false;
+      return j({...body,publish_pending:true,warning:'saved, not yet in force (publishing)'});
     }
     return response;
   } catch (e) {
