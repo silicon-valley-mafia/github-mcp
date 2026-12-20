@@ -170,6 +170,23 @@ export const DOC_KEYS = ["profiles", "admin"]; // KV keys that are loaded, chang
 export const DOC_FRESH_MS = 120000; // KV is consistent everywhere after ~60 s; the object's copy is only used before that
 const DOC_MAX = 1500000; // SQLite object values may be 2 MB
 
+// Metadata fetches, separate from password counters. At most 200 timestamps
+// and address digests; never persist client URLs or attacker-chosen keys.
+export function metadataReservation(entries, caller, now) {
+  const active = entries.filter(row => row.at > now - 600000);
+  if (active.length >= 200 || active.filter(row => row.caller === caller).length >= 20) return null;
+  return [...active, {caller, at:now}];
+}
+const localMetadata = new WeakMap();
+export async function reserveMetadata(env, ip) {
+  const caller = await addressHash(ipKey(ip)) || 'unknown';
+  if (env.AUTH_GUARD) return (await call(env,{op:'metadata_fetch',caller}))?.ok === true;
+  const key = env.__rawState || env.STATE || env;
+  const next = metadataReservation(localMetadata.get(key) || [],caller,Date.now());
+  if (next) localMetadata.set(key,next);
+  return !!next;
+}
+
 export class AuthGuard {
   constructor(state, env) { this.state = state; this.env = env; this.store = memStore(state.storage); this.locks = new Locks(); }
   async fetch(request) {
@@ -177,6 +194,15 @@ export class AuthGuard {
     try { b = await request.json(); } catch {}
     const now = Date.now();
     const kind = b.kind === "admin" ? "admin" : "oauth";
+    if (b.op === 'metadata_fetch') {
+      let ok = false;
+      await this.state.blockConcurrencyWhile(async () => {
+        const key = 'metadata-fetch-window';
+        const next = metadataReservation((await this.store.get(key)) || [],b.caller,Date.now());
+        if (next) { await this.store.put(key,next); ok = true; }
+      });
+      return Response.json({ok});
+    }
     if (b.op === 'login_success') {
       await this.state.blockConcurrencyWhile(() => loginSuccess(this.store,kind,b.ip,now));
       return Response.json({ok:true});
