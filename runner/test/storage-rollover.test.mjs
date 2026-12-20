@@ -5,6 +5,7 @@ import {makeRollover,workerControl} from '../storage-rollover.mjs';
 import {storageConfig,makeStorageWatch} from '../storage-watch.mjs';
 import {makeLogKeeper,logKeepConfig} from '../log-keeper.mjs';
 import {storageProofSources} from '../server.mjs';
+import {makeTokenPool} from '../token-pool.mjs';
 
 const source='me/art-1',next='me/art-3';
 function fixture(extra={}) {
@@ -328,13 +329,13 @@ test('configured App: PAT fallback at the final check aborts before publication'
 
 const appEnv={GH_APP_ID:'123',GH_APP_PRIVATE_KEY:'fixture-key'};
 for(const [name,extra,expectedPins,override] of [
-  ['logs=user',{INTERNAL_TOKEN:'logs=user'},0],
+  ['logs=user',{INTERNAL_TOKEN:'logs=user'},2],
   ['reserve off',{TOKEN_RESERVE_SWITCH_AT:'off'},0],
   ['ID only',{GH_APP_PRIVATE_KEY:''},0],
   ['key only',{GH_APP_ID:''},0],
-  ['fixed audit',{INTERNAL_TOKEN:'logs=user,audit=reserve',AUDIT_LOG_REPO:source,AUDIT_LOG_TOKEN:'fixed'},0],
-  ['reserve audit',{INTERNAL_TOKEN:'logs=user,audit=reserve',AUDIT_LOG_REPO:source},2],
-  ['live user overrides reserve',{},0,'logs=user'],
+  ['fixed audit',{INTERNAL_TOKEN:'logs=user,audit=reserve',AUDIT_LOG_REPO:source,AUDIT_LOG_TOKEN:'fixed'},2],
+  ['reserve audit',{INTERNAL_TOKEN:'logs=user,audit=reserve',AUDIT_LOG_REPO:source},4],
+  ['live user overrides reserve',{},2,'logs=user'],
   ['live reserve overrides user',{INTERNAL_TOKEN:'logs=user'},2,'logs=reserve']
 ])test(`rollover writer detection: ${name}`,async()=>{
   const f=fixture({...appEnv,...extra});
@@ -450,7 +451,7 @@ for(const [name,options,order] of [
   ['auto',{},['user PAT GET','pin','App GET','App POST','reserve PAT GET']],
   ['audit defaults to auto',{role:'audit'},['user PAT GET','pin','App GET','App POST','reserve PAT GET']],
   ['reserve',{route:'reserve'},['pin','App GET','App POST','user PAT GET','reserve PAT GET']],
-  ['user',{route:'user'},['user PAT GET']],
+  ['user',{route:'user'},['user PAT GET','pin','App GET','App POST','reserve PAT GET']],
   ['fixed audit',{role:'audit',fixed:true},['user PAT (audit) GET']],
   ['auto without App',{noApp:true},['user PAT GET','reserve PAT GET']],
   ['reserve without App',{route:'reserve',noApp:true},['user PAT GET','reserve PAT GET']],
@@ -463,3 +464,105 @@ test('reserve PAT denied on final check names push=false',()=>routedCheck({route
 test('fixed audit denial names the dedicated writer',()=>routedCheck({role:'audit',fixed:true,
   failAt:'user PAT (audit)',reason:'no access'}));
 test('default audit route requires the App even with writable PATs',()=>routedCheck({role:'audit',failAt:'App',reason:'no access'}));
+
+for(const kind of ['App','reserve PAT'])test(`user route checks fallback ${kind}`,()=>
+  routedCheck({route:'user',failAt:kind,reason:'no access'}));
+
+for(const mode of ['rule','resolved','none','denied','only unavailable','unsafe label','main rule']) {
+  test(`auto successor routing: ${mode}`,async()=>{
+    const f=fixture({INTERNAL_TOKEN:'logs=auto',MCP_GH_PAT:'primary-fixture'});
+    const calls=[],lookups=[],lines=[];
+    const selected={name:mode==='unsafe label'?'ghp_fixture':'archive',token:'extra-fixture-value'};
+    const extras={
+      internalToken:()=>f.env.INTERNAL_TOKEN,
+      ruleFor:(owner,repo)=>owner==='me' && repo==='art-3' && ['rule','only unavailable','main rule'].includes(mode)?
+        {owner,repo,token:mode==='main rule'?'main':'archive',only:true}:null,
+      useNamed:({owner,repo,write})=>{
+        lookups.push(['rule',owner,repo,write]);
+        return mode==='only unavailable'?{problem:selected.token}:selected;
+      },
+      resolve:async({owner,repo,write,noPrimary})=>{
+        lookups.push(['resolve',owner,repo,write,noPrimary]);
+        return mode==='none'?null:selected;
+      }
+    };
+    const pool=makeTokenPool({primary:f.env.MCP_GH_PAT,env:f.env,extras});
+    const sources=storageProofSources(pool,extras,f.env,async(url,init)=>{
+      const extra=init.headers.authorization==='Bearer '+selected.token;
+      calls.push((extra?'extra':'user')+' '+init.method);
+      if(init.method==='POST')return Response.json({sha:'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'},{status:201});
+      const permissions=!extra?{push:true}:mode==='denied'||mode==='unsafe label'?{push:false}:{};
+      return Response.json({...f.repos.get(next),permissions});
+    });
+    const live=makeRollover({env:f.env,admin:f.admin,control:f.control,credential:()=>f.admin,...sources,
+      log:(...parts)=>lines.push(parts.join(' '))});
+    const ok=['rule','resolved','none','main rule'].includes(mode);
+    assert.equal(await live.rotate(source),ok);
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),ok?next:source);
+    const once=['user GET'];
+    if(!['none','main rule','only unavailable'].includes(mode))once.push('extra GET');
+    if(['rule','resolved'].includes(mode))once.push('extra POST');
+    assert.deepEqual(calls,ok?[...once,...once]:once);
+    const lookup=['rule','only unavailable'].includes(mode)?['rule','me','art-3',true]:['resolve','me','art-3',true,false];
+    assert.deepEqual(lookups,mode==='main rule'?[]:ok?[lookup,lookup]:[lookup]);
+    if(!ok){
+      const label=mode==='unsafe label'?'extra token':'extra token archive';
+      assert.ok(live.stats().error.includes(label+' - no '));
+      assert.ok(lines.some(line=>line.includes('failed='+label+':')));
+    }
+    assert.doesNotMatch([live.stats().error,...lines].join(' '),/ghp_|extra-fixture|primary-fixture/);
+  });
+}
+
+for(const mode of ['admin','role','404','not private','App configured'])test(`existing PAT candidate: ${mode}`,async()=>{
+  const app=mode==='App configured',f=fixture(app?{...appEnv,INTERNAL_TOKEN:'logs=user'}:{});
+  const existing='me/art-2';
+  f.repos.set(existing,{...f.repos.get(source),full_name:existing,size:1,permissions:{push:mode!=='admin'}});
+  const userPat=async(method,url)=>{
+    if(!url.endsWith('art-2'))return f.admin(method,url);
+    if(mode==='404')return {status:404};
+    return {status:200,data:{...f.repos.get(existing),private:mode!=='not private',permissions:{push:false}}};
+  };
+  const live=makeRollover({env:f.env,admin:f.admin,control:f.control,credential:()=>f.admin,userPat});
+  assert.equal(await live.rotate(source),!app);
+  assert.deepEqual(f.creates,app?[]:['art-3']);
+  assert.equal(f.vars.get('LOG_KEEP_REPO'),app?source:next);
+  if(app)assert.match(live.stats().error,/user PAT - no write access/);
+});
+
+for(const denied of [true,false])test(`drill uses only its pinned PAT and one candidate: denied=${denied}`,async()=>{
+  const f=fixture({...appEnv,STORAGE_DRILL_REPO:source,RESERVE_PAT:'unused'}),calls=[];
+  f.vars.set('STORAGE_DRILL_REPO',source);
+  const existing='me/art-2';
+  f.repos.set(existing,{...f.repos.get(source),size:1,full_name:existing});
+  const writer=async(method,url)=>{calls.push(url);return {status:200,credentialKind:'pat',
+    data:{...f.repos.get(existing),permissions:{push:!denied}}};};
+  const unused=()=>{calls.push('unexpected');throw Error('not pinned');};
+  const live=makeRollover({env:f.env,control:f.control,admin:f.admin,drill:true,credential:()=>writer,
+    pinApp:unused,userPat:unused,reservePat:unused,extraWriter:unused});
+  assert.equal(await live.rotate(source),!denied);
+  assert.deepEqual(calls,Array(denied?1:2).fill('/repos/'+existing));
+  assert.deepEqual(f.creates,[]);assert.equal(f.vars.get('STORAGE_DRILL_REPO'),denied?source:existing);
+  assert.equal(f.vars.get('LOG_KEEP_REPO'),source);
+});
+
+test('null installation pin names exhausted App quota after retries',async()=>{
+  const f=fixture(appEnv),waits=[],lines=[];
+  const sources=storageProofSources({pinStorageApp:()=>null,storageAppLimited:()=>true},{internalToken:()=>''},f.env);
+  const live=makeRollover({env:f.env,admin:f.admin,control:f.control,credential:()=>f.admin,...sources,
+    probePause:async ms=>waits.push(ms),log:(...parts)=>lines.push(parts.join(' '))});
+  assert.equal(await live.rotate(source),false);assert.deepEqual(waits,[500,1000,2000]);
+  assert.match(live.stats().error,/App - rate limited$/);assert.match(lines.at(-1),/retries=3 failed=App:rate limited$/);
+});
+
+test('writer deadline attributes timeout to the active writer without exception text',async t=>{
+  const f=fixture(),lines=[],controller=new AbortController(),timeout=AbortSignal.timeout.bind(AbortSignal);
+  t.mock.method(AbortSignal,'timeout',ms=>ms===6500?controller.signal:timeout(ms));
+  const live=makeRollover({env:f.env,control:f.control,admin:f.admin,credential:()=>f.admin,
+    userPat:async()=>{controller.abort(Error('private-fixture'));return {status:200,data:f.repos.get(next)};},
+    log:(...parts)=>lines.push(parts.join(' '))});
+  assert.equal(await live.rotate(source),false);
+  assert.match(live.stats().error,/user PAT - not answering within 6\.5 s$/);
+  assert.match(lines.at(-1),/failed=user PAT:not answering within 6\.5 s$/);
+  assert.doesNotMatch([...lines,live.stats().error].join(' '),/private-fixture/);
+});
