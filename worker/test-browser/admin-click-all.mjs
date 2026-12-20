@@ -829,6 +829,129 @@ try {
   step("login shows the connections list", rows && n === 3, `${n} rows`);
   if (!rows) throw new Error("login failed - no inventory");
 
+  if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin/connections') || CLICK_PAGES.includes('/admin/all'))) {
+    const [id, other] = admin.ids;
+    const row = key => page.locator(`#rows tr[data-id="${key}"]`);
+    const label = page.locator('#cpb [data-k="label"]');
+    const limit = page.locator('#cpb [data-k="calls_per_minute"]');
+    const save = page.locator('#cpb [data-a="save"]');
+    const write = base + '/admin/api/connection', state = base + '/admin/api/state';
+    const profile = () => page.evaluate(async key => {
+      const response = await fetch('/admin/api/state');
+      if (!response.ok) throw new Error('state read failed');
+      return (await response.json()).rows.find(r => r.id === key).profile;
+    }, id);
+    const outcome = pattern => until(async () => {
+      const result = row(id).locator('[data-save-outcome]');
+      return await result.isVisible() && pattern.test(await result.innerText());
+    });
+    const saved = /^(?![\s\S]*\b(?:not saved|still unknown)\b)[\s\S]*\bsaved\b/i;
+    const start = async () => {
+      await openLogged('/admin/connections');
+      cur = { events: [], http: [], dialogs: [], sent: [] };
+      await row(id).click();
+    };
+    const finish = async (name, expected) => {
+      await settle();
+      await takeCsp();
+      const unexpected = cur.events.filter(e => !expected(e));
+      step(name + ': no unexpected browser errors', !unexpected.length && cur.http.every(h => h.status === 409 && h.url === '/admin/api/connection'), unexpected.map(e => e.text).join('; '));
+      cur = null;
+    };
+    const original = admin.m.get('profiles');
+    try {
+      for (const choice of ['mine', 'theirs']) {
+        await start();
+        const before = await profile(), draft = 'local ' + choice;
+        await label.fill(draft);
+        await limit.fill('12');
+        const data = admin.stored();
+        data.connections ||= {};
+        data.connections[id] = { ...before, label: 'other tab', calls_per_minute: 45 };
+        admin.m.set('profiles', JSON.stringify(data));
+        // Refresh as on re-login: the list sees the new row but the draft must keep its opening base.
+        await page.evaluate(() => window.load());
+        const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
+        const stale = await response.json(), sent = response.request().postDataJSON();
+        const conflict = page.locator('[data-conflict-field="calls_per_minute"]');
+        await conflict.waitFor({ timeout: 5000 });
+        step('W2-01 ' + choice + ': refreshed draft submits original base and gets current values',
+          sent.base.label === before.label && sent.base.calls_per_minute === before.calls_per_minute &&
+          response.status() === 409 && stale.code === 'stale' && !!stale.error && stale.current.calls_per_minute === 45 &&
+          stale.current.label === 'other tab' && await page.locator('[data-conflict-field]').count() === 2 &&
+          (await conflict.innerText()).includes('12') && (await conflict.innerText()).includes('45'));
+        await page.locator('[data-conflict-field="label"] [data-choice="mine"]').click();
+        await conflict.locator(`[data-choice="${choice}"]`).click();
+        const selected = choice === 'mine' ? 12 : 45;
+        step('W2-01 ' + choice + ': choices only update the draft', await label.inputValue() === draft &&
+          await limit.inputValue() === String(selected) && (await profile()).label === 'other tab' && cur.sent.filter(s => s === 'POST /admin/api/connection').length === 1);
+        const [retry] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
+        step('W2-01 ' + choice + ': explicit Save rebases and persists both choices', retry.ok() &&
+          retry.request().postDataJSON().base.calls_per_minute === 45 && await outcome(saved) &&
+          (await profile()).label === draft && (await profile()).calls_per_minute === selected);
+        await finish('W2-01', e => e.kind === 'console' && /status of 409/.test(e.text));
+        if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
+      }
+
+      for (const target of [id, other]) {
+        await start();
+        const submitted = 'slow ' + target;
+        let release, waiting = false;
+        const gate = new Promise(resolve => { release = resolve; });
+        await page.route(write, async route => {
+          const response = await route.fetch();
+          waiting = true;
+          await gate;
+          await route.fulfill({ response });
+        });
+        try {
+          await label.fill(submitted);
+          await save.click();
+          if (!await until(async () => waiting)) throw new Error('slow Save never reached the fixture');
+          if (target !== id) await row(other).locator('code').click();
+          await label.fill('newer draft');
+          release();
+          const shown = await outcome(saved);
+          await settle();
+          step('W2-08 delayed response preserves draft on ' + (target === id ? 'same' : 'different') + ' connection',
+            shown && (await profile()).label === submitted && await page.getAttribute('#cpb', 'data-id') === target &&
+            await label.inputValue() === 'newer draft' && !/\bsaved\b/i.test(await page.innerText('#cpb .m')) &&
+            !/\bsaved\b/i.test((await row(other).locator('[data-save-outcome]').allTextContents()).join(' ')));
+        } finally { release(); await page.unroute(write); }
+        await finish('W2-08', () => false);
+      }
+
+      for (const [mode, pattern] of [['committed', saved], ['unchanged', /\bnot saved\b/i], ['unreadable', /\bstill unknown\b/i]]) {
+        await start();
+        const draft = 'lost ' + mode, before = await profile();
+        let posts = 0, reads = 0;
+        await page.route(write, async route => {
+          posts++;
+          if (mode === 'committed') await route.fetch();
+          await route.abort('failed');
+        });
+        await page.route(state, async route => {
+          if (posts && route.request().method() === 'GET') reads++;
+          if (mode === 'unreadable') return route.abort('failed');
+          return route.fallback();
+        });
+        try {
+          await label.fill(draft);
+          await save.click();
+          const shown = await outcome(pattern);
+          await settle();
+          step('W2-09 lost reply: ' + mode, shown && posts === 1 && reads > 0 && await label.inputValue() === draft &&
+            (mode !== 'unreadable' || !/\bnot saved\b/i.test(await row(id).locator('[data-save-outcome]').innerText())));
+        } finally { await page.unroute(write); await page.unroute(state); }
+        step('W2-09 fixture state: ' + mode, (await profile()).label === (mode === 'committed' ? draft : before.label));
+        await finish('W2-09', e => (e.kind === 'console' || e.kind === 'requestfailed') && /ERR_FAILED/.test(e.text));
+      }
+    } finally {
+      cur = null;
+      if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
+    }
+  }
+
   if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin/server') || CLICK_PAGES.includes('/admin/all'))) {
     const viewport=page.viewportSize();
     const rotate='[data-rotate="pc_inbox"]';

@@ -220,10 +220,12 @@ try {
   await P('[data-k="calls_per_minute"]').fill("30");
   expect409 = true;
   await P('[data-a="save"]').click();
-  step("stale save refused with a Reload button", await until(async () => (await P('[data-a="reload"]').count()) === 1), await P(".m").innerText());
+  step("stale save offers the changed label only", await until(async () =>
+    await P('[data-conflict-field="label"]').isVisible() && await P('[data-conflict-field]').count() === 1));
   expect409 = false;
-  await P('[data-a="reload"]').click();
-  step("Reload shows the other tab's label", await until(async () => (await P('[data-k="label"]').inputValue()) === "changed in another tab"));
+  await P('[data-conflict-field="label"] [data-choice="theirs"]').click();
+  step("Take theirs keeps my unrelated limit without saving", await P('[data-k="label"]').inputValue() === "changed in another tab" &&
+    await P('[data-k="calls_per_minute"]').inputValue() === "30" && !stored().connections[id].calls_per_minute);
 
   // admin Phase 1 D11 (review F5): Reset asks first; Cancel sends nothing and keeps the stored settings.
   const rsC = await cancelled(() => P('[data-a="reset"]').click(), "/admin/api/connection");
