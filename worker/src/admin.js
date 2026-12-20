@@ -1514,7 +1514,7 @@ function manifestHandoff() {
     if (pending) {
       const {target,manifest,at}=JSON.parse(pending), url=new URL(target);
       if (url.origin==='https://github.com' && !url.username && !url.password &&
-          /^\u005c\u005c/(?:organizations\u005c\u005c/[a-zA-Z0-9-]+\u005c\u005c/)?settings\u005c\u005c/apps\u005c\u005c/new$/.test(url.pathname) &&
+          new RegExp('^/(?:organizations/[a-zA-Z0-9-]+/)?settings/apps/new$').test(url.pathname) &&
           Date.now()-at < 60000 && manifest) {
         document.getElementById('status').textContent='Continuing to GitHub…';
         const form=document.forms[0]; form.action=url.href;
