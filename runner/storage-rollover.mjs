@@ -1,4 +1,6 @@
 import {setTimeout as delay} from 'node:timers/promises';
+import {parseInternalToken} from '../worker/src/token-rules.js';
+import {parseRunnerSetting} from '../worker/src/runner-settings.js';
 import {roles as productionRoles,drillRole,registry,historyKey as productionHistory,eq,unique,validRepo} from '../worker/src/storage-roles.js';
 
 const check=(ok,message)=>{if(!ok) throw Error(message);};
@@ -44,35 +46,52 @@ async function writableRepo(client,full,d) {
 }
 const sleep=(ms,signal)=>delay(ms,undefined,{signal});
 const hidden=status=>status===403 || status===404;
-async function writerAccess(client,full,pause,allowMissingPat=true) {
-  const path=`/repos/${full}`,signal=AbortSignal.timeout(6500);
+const WRITER_DEADLINE_MS=6500;
+async function writerAccess(client,full,{pause,requireApp,log,allowMissingPat=true}) {
+  const started=performance.now(),path=`/repos/${full}`;
+  const signal=AbortSignal.timeout(WRITER_DEADLINE_MS);
   const opts={allow:[403,404],includeCredential:true,signal};
-  let r=await client('GET',path,undefined,opts);
-  if(r.credentialKind!=='app') {
-    check(r.status!==403 && (allowMissingPat || r.status!==404),'role cannot read successor');
-    return await writableRepo(client,full,r.data) ? r.data : null;
-  }
-  // An installation can report all permissions false and still write;
-  // new repositories can also be temporarily invisible to the installation.
-  for(const backoff of [500,1000,2000,0]) {
-    if(signal.aborted || r.credentialKind!=='app')break;
-    if(!hidden(r.status)) {
-      if(!isPrivateRepo(full,r.data))break;
-      const proof=await client('POST',path+'/git/blobs',blobBody,opts);
-      // A token-pool fallback to a PAT cannot prove App access.
-      if(proof.credentialKind!=='app')break;
-      if(confirmsBlob(proof))return r.data;
-      if(!hidden(proof.status))break;
+  let retries=0;
+  try {
+    let r=await client('GET',path,undefined,opts);
+    if(!requireApp && r.credentialKind!=='app') {
+      check(r.status!==403 && (allowMissingPat || r.status!==404),'role cannot read successor');
+      return await writableRepo(client,full,r.data) ? r.data : null;
     }
-    if(!backoff)break;
-    await pause(backoff,signal);
-    if(signal.aborted)break;
-    if(hidden(r.status))r=await client('GET',path,undefined,opts);
+    // Never use a fallback's permissions or blob as installation proof.
+    for(const backoff of [500,1000,2000,0]) {
+      signal.throwIfAborted();
+      const retryRead=r.credentialKind!=='app' || hidden(r.status);
+      if(!retryRead) {
+        if(!isPrivateRepo(full,r.data))break;
+        const proof=await client('POST',path+'/git/blobs',blobBody,opts);
+        signal.throwIfAborted();
+        if(proof.credentialKind!=='app')break;
+        if(confirmsBlob(proof))return r.data;
+        if(!hidden(proof.status))break;
+      } else if(!requireApp && r.credentialKind!=='app')break;
+      if(!backoff)break;
+      await pause(backoff,signal);
+      signal.throwIfAborted();
+      retries++;
+      if(retryRead)r=await client('GET',path,undefined,opts);
+    }
+    // Abort rather than create more repositories to work around missing access.
+    throw Error('App installation cannot read or write successor');
+  } finally {
+    log(`storage writer check duration_ms=${Math.round(performance.now()-started)} retries=${retries}`);
   }
-  // Do not create more numbered repos to work around missing installation access.
-  throw Error('App installation cannot read or write successor');
 }
-export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep}) {
+export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
+  internalToken=()=>env.INTERNAL_TOKEN||'',log=console.log}) {
+  // Match internal routing, including live Worker overrides, not current quota.
+  const requiresApp=role=>!drill && (role==='logs' || (role==='audit' && !env.AUDIT_LOG_TOKEN)) &&
+    !!(env.GH_APP_ID && env.GH_APP_PRIVATE_KEY) &&
+    parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0 &&
+    parseInternalToken(internalToken()).value[role]==='reserve';
+  const verifyWriter=(role,full,allowMissingPat=true)=>writerAccess(credential(role),full,{
+    pause:probePause,requireApp:requiresApp(role),log,allowMissingPat
+  });
   const roles=drill?drillRole:productionRoles,keys=Object.keys(roles);
   const historyKey=drill?()=> 'STORAGE_DRILL_REPO_OLD':productionHistory;
   const base=registry(env,roles), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
@@ -228,8 +247,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
             listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
           let writable=true;
           for(const role of group) {
-            const client=credential(role);
-            if(!await writerAccess(client,full,probePause)) {writable=false;break;}
+            if(!await verifyWriter(role,full)) {writable=false;break;}
           }
           if(!writable) {
             check(r.status!==201,'grant writer access to created repository');
@@ -256,8 +274,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       check(validRepo(plan.next) && plan.next.split('/')[0]===plan.source.split('/')[0] &&
         Object.keys(plan.changes).every(k=>keys.some(r=>k===roles[r]||k===historyKey(r))),'invalid plan');
       for(const role of Object.keys(plan.after)) {
-        const client=credential(role);
-        const d=await writerAccess(client,plan.next,probePause,false);
+        const d=await verifyWriter(role,plan.next,false);
         check(d,'role cannot write successor');
         if(role==='audit' && env.AUDIT_LOG_BRANCH && env.AUDIT_LOG_BRANCH!==d.default_branch)
           await credential(role)('GET',`/repos/${plan.next}/branches/${encodeURIComponent(env.AUDIT_LOG_BRANCH)}`);

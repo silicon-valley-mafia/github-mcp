@@ -554,6 +554,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     !storageConfig().off && String(process.env.STORAGE_ROLLOVER||'auto').toLowerCase()==='auto'
     ? makeRollover({env:process.env,control:workerControl(process.env),admin:adminGh,
       credential:role=>role==='audit'?auditGh:role==='logs'?logsGh:adminGh,
+      internalToken:()=>extras.internalToken(),
       notify:result=>{
         console.log('storage rollover: '+result);
         if(result==='rotated') fs.writeFileSync(path.join(process.env.RUNNER_TEMP||'/tmp',`.storage-handover-${process.env.GITHUB_RUN_ID}`),'1',{mode:0o600});
