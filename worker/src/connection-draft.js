@@ -4,7 +4,7 @@ export function pageBuild(env) {
   return typeof id === 'string' && /^[a-zA-Z0-9._-]+$/.test(id) ? id : 'local-editor-2';
 }
 // Self-contained: the admin HTML embeds this same implementation.
-export function connectionDraft(formatApp) {
+export function connectionDraft(formatApp, storage = () => globalThis.sessionStorage) {
   const latest = new Map(), outcomes = new Map();
   let generation = 0, current = null, base;
   function freeze(value) {
@@ -18,6 +18,40 @@ export function connectionDraft(formatApp) {
     generation++;
     current = id;
     base = profile && freeze(JSON.parse(JSON.stringify(profile)));
+  }
+  const drafts = new Map();
+  const key = id => 'admin:connection-draft:v1:' + id;
+  function remember(fields, exactExpiry, historyAt) {
+    if (!current || !base) return false;
+    const raw = JSON.stringify({id:current, base, fields, exactExpiry, historyAt});
+    drafts.set(current, raw);
+    try { storage().setItem(key(current), raw); return true; }
+    catch { return false; }
+  }
+  function restore(id, profile, controls) {
+    try {
+      const raw = drafts.get(id) ?? storage().getItem(key(id));
+      if (!raw) return null;
+      const item = JSON.parse(raw);
+      const matches = (obj, model) => obj && typeof obj === 'object' && !Array.isArray(obj) &&
+        Object.keys(model).length === Object.keys(obj).length && Object.keys(model).every(k => Object.hasOwn(obj,k));
+      if (item?.id !== id || !matches(item.base,profile) || !matches(item.fields,controls) ||
+          Object.keys(controls).some(k => typeof controls[k] !== typeof item.fields[k]) ||
+          (item.exactExpiry != null && (typeof item.exactExpiry !== 'string' || !Number.isFinite(Date.parse(item.exactExpiry)))) ||
+          (item.historyAt != null && typeof item.historyAt !== 'string')) return null;
+      open(id,item.base);
+      drafts.set(id,raw);
+      return item;
+    } catch { return null; }
+  }
+  function saved(ticket) {
+    if (!owns(ticket) || !drafts.has(ticket.id)) return;
+    const raw = drafts.get(ticket.id);
+    drafts.delete(ticket.id);
+    try {
+      const store = storage();
+      if (store.getItem(key(ticket.id)) === raw) store.removeItem(key(ticket.id));
+    } catch { /* Storage may be disabled even after a successful write. */ }
   }
   function submit(id) {
     const ticket = {id, generation, base};
@@ -60,6 +94,6 @@ export function connectionDraft(formatApp) {
     else fill({[key]:value});
     return true;
   }
-  return {open, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
+  return {open, remember, restore, saved, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
     latest:ticket=>latest.get(ticket.id)===ticket, get base(){return base;}};
 }

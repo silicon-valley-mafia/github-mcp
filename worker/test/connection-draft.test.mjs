@@ -23,6 +23,32 @@ test('only the latest request for an unchanged editor owns its panel',()=>{
   const b=d.submit('a');assert.ok(!d.latest(a));d.open('b',base);assert.ok(d.latest(b)&&!d.owns(b));
   d.open('a',base);assert.ok(!d.owns(b));
 });
+test('reload restores only matching controls, retains the original frozen base and protects newer edits',()=>{
+  const data=new Map(),storage=()=>({setItem:(k,v)=>data.set(k,v),getItem:k=>data.get(k),removeItem:k=>data.delete(k)});
+  const fields={label:'local',enabled:false,expires_at:'2099-01-01T10:30'},expiry='2099-01-01T10:30:59.999Z';
+  const first=connectionDraft(String,storage);first.open('a',base);
+  assert.ok(first.remember(fields,expiry,'version'));
+  const fresh=()=>connectionDraft(String,storage),next=fresh(),changed={...base,label:'remote'};
+  assert.equal(next.restore('b',changed,fields),null);
+  assert.equal(next.restore('a',changed,{label:''}),null);
+  const restored=next.restore('a',changed,fields);
+  assert.deepEqual(restored.fields,fields);assert.equal(restored.exactExpiry,expiry);assert.equal(restored.historyAt,'version');
+  assert.deepEqual(next.base,base);assert.throws(()=>next.base.repos.push('x'));
+  assert.deepEqual(next.differences(next.base,fields,changed),['label']);
+  const old=next.submit('a');next.edit();next.remember({...fields,label:'new'},undefined);next.saved(old);
+  const newer=fresh().restore('a',changed,fields);assert.equal(newer.fields.label,'new');assert.equal(newer.exactExpiry,undefined);
+  next.saved(next.submit('a'));assert.equal(fresh().restore('a',changed,fields),null);
+});
+test('blocked storage keeps edits in memory; malformed records never replace the opening base',()=>{
+  const editor=connectionDraft(String,()=>{throw Error('blocked')});editor.open('a',base);
+  const fields={label:'mine'};assert.equal(editor.remember(fields,null),false);
+  assert.deepEqual(editor.restore('a',base,fields).fields,fields);
+  editor.saved(editor.submit('a'));assert.equal(editor.restore('a',base,fields),null);
+  for(const raw of ['{','null',JSON.stringify({id:'b',base,fields}),JSON.stringify({id:'a',base,fields:{label:[]}})]){
+    const d=connectionDraft(String,()=>({getItem:()=>raw}));d.open('a',base);
+    assert.equal(d.restore('a',base,fields),null);assert.deepEqual(d.base,base);
+  }
+});
 test('read-back is scoped by id and distinguishes agreement, unchanged, divergent and missing',()=>{
   const d=create(),t=d.submit('a');const reply=profile=>({s:200,d:{rows:[{id:'b',profile:draft},{id:'a',profile}]}});
   assert.equal(d.verify(t,draft,reply({...base,label:'draft'})),'saved');

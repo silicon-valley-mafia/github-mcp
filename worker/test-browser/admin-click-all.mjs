@@ -849,8 +849,16 @@ try {
     const start = async () => {
       await openLogged('/admin/connections');
       cur = { events: [], http: [], dialogs: [], sent: [] };
+      await page.evaluate(() => {
+        for (const key of Object.keys(sessionStorage)) if (key.startsWith('admin:connection-draft:v1:')) sessionStorage.removeItem(key);
+      });
       await row(id).click();
     };
+    const reopen = async key => {
+      await page.reload();
+      await row(key).click();
+    };
+    const banner = page.locator('#cpb [data-restored-draft]');
     const finish = async (name, expected) => {
       await settle();
       await takeCsp();
@@ -871,6 +879,11 @@ try {
         admin.m.set('profiles', JSON.stringify(data));
         // Refresh as on re-login: the list sees the new row but the draft must keep its opening base.
         await page.evaluate(() => window.load());
+        if (choice === 'theirs') {
+          await reopen(id);
+          step('reload restores the draft before stale conflict resolution', await banner.isVisible() &&
+            /restored draft/i.test(await banner.innerText()) && await label.inputValue() === draft && await limit.inputValue() === '12');
+        }
         const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
         const stale = await response.json(), sent = response.request().postDataJSON();
         const conflict = page.locator('[data-conflict-field="calls_per_minute"]');
@@ -889,6 +902,8 @@ try {
         step('W2-01 ' + choice + ': explicit Save rebases and persists both choices', retry.ok() &&
           retry.request().postDataJSON().base.calls_per_minute === 45 && await outcome(saved) &&
           (await profile()).label === draft && (await profile()).calls_per_minute === selected);
+        await reopen(id);
+        step('successful Save clears the matching draft', !await banner.isVisible() && await label.inputValue() === draft);
         await finish('W2-01', e => e.kind === 'console' && /status of 409/.test(e.text));
         if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
       }
@@ -935,6 +950,8 @@ try {
             await label.inputValue() === 'newer draft' && (target === id || !/\bsaved\b/i.test((await page.locator('#cpb .m').allTextContents()).join(' '))) &&
             !/\bsaved\b/i.test((await row(other).locator('[data-save-outcome]').allTextContents()).join(' ')));
         } finally { release(); await page.unroute(write); }
+        await reopen(target);
+        step('delayed Save cannot erase newer tab edits', await banner.isVisible() && await label.inputValue() === 'newer draft');
         await finish('W2-08', () => false);
       }
 
@@ -969,6 +986,8 @@ try {
       admin.m.set('profiles', JSON.stringify(data));
       await start();
       await label.fill('label only');
+      await reopen(id);
+      step('label draft restored with expiry', await banner.isVisible() && await label.inputValue() === 'label only');
       const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
       const sent = response.request().postDataJSON();
       const stored = await profile();

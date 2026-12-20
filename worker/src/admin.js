@@ -1651,7 +1651,26 @@ $('cp').addEventListener('change',expiryInput);
 const editorBuild=${JSON.stringify(buildId)};
 const editor=(${connectionDraft.toString()})(fapT);
 let listGeneration=0;
-function edited(){dirty=true;editor.edit();const notice=$('cpb').querySelector('.m');if(notice)notice.textContent='Unsaved changes.';$('cpb').querySelector('[data-conflicts]')?.remove()}
+function draftFields(box){
+  return Object.fromEntries([...box.querySelectorAll('[data-k]')].map(el=>[el.dataset.k,el.type==='checkbox'?el.checked:el.value]));
+}
+function keepDraft(box){
+  const stored=editor.remember(draftFields(box),exactExpiry,box.dataset.fh);
+  box.querySelector('[data-storage-warning]').hidden=stored;
+}
+function restoreDraft(box,id,profile){
+  const draft=editor.restore(id,profile,draftFields(box));
+  if(!draft)return;
+  for(const el of box.querySelectorAll('[data-k]')){
+    const value=draft.fields[el.dataset.k];
+    if(el.type==='checkbox')el.checked=value;else el.value=value;
+  }
+  exactExpiry=draft.exactExpiry;
+  if(draft.historyAt)box.dataset.fh=draft.historyAt;
+  dirty=true;
+  box.querySelector('[data-restored-draft]').hidden=false;
+}
+function edited(){dirty=true;editor.edit();keepDraft($('cpb'));const notice=$('cpb').querySelector('.m');if(notice)notice.textContent='Unsaved changes.';$('cpb').querySelector('[data-conflicts]')?.remove()}
 function showOutcomes(){
   for(const row of $('rows').querySelectorAll('tr[data-id]')){
     const text=editor.outcomes.get(row.dataset.id);if(!text)continue;
@@ -1667,7 +1686,7 @@ function conflictView(box,id,mine,theirs,reason){
   box.querySelector('[data-conflicts]')?.remove();box.querySelector('.bar').before(section);
   const pending=new Set(fields);
   function resolved(){
-    editor.open(id,theirs);dirty=true;delete box.dataset.ok;section.remove();
+    editor.open(id,theirs);dirty=true;delete box.dataset.ok;section.remove();keepDraft(box);
     box.querySelector('.m').textContent='Review your draft, then press Save.';
   }
   if(!fields.length){resolved();return}
@@ -1691,7 +1710,7 @@ function conflictView(box,id,mine,theirs,reason){
           }
           if(key==='expires_at')exactExpiry=value??null;
         }
-        editor.edit();dirty=true;pending.delete(key);card.remove();if(!pending.size)resolved();
+        editor.edit();dirty=true;pending.delete(key);card.remove();if(!pending.size)resolved();else keepDraft(box);
       };
       card.append(button);
     }
@@ -1725,6 +1744,8 @@ const selRow=()=>{for(const tr of document.querySelectorAll("#rows tr"))tr.class
 function closeP(){editor.open(null,null);cur=null;dirty=false;$("cp").style.display="none";selRow()}
 function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;editor.open(id,p);exactExpiry=p.expires_at??null;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;delete box.dataset.fh;
 box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection</b> <code>'+id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default: nothing stored yet)</span>')+'</p>'
++'<div role="status" data-restored-draft hidden>Restored draft from this tab. Review your changes before saving.</div>'
++'<div role="alert" class="err" data-storage-warning hidden>Tab storage unavailable. Copy your changes before reloading.</div>'
 +F("label","Your name for this connection.",t("label",p.label))+rbox(r)
 +'<fieldset><legend>Preset</legend><select data-p>'+popts()+'</select> <button data-a="preset">Apply</button><div class="h" data-pnote></div><div class="h">Fills the permission fields below. Nothing is saved until you press Save, so the warnings still apply. Label, on/off and expiry stay as they are.</div><input class="w" data-pn placeholder="name for a new preset, e.g. TDrive project"><div class="mt"><button data-a="psave">Save these settings as a preset</button> <button data-a="pdel">Delete the chosen preset</button></div><div class="h">A preset keeps tier, repos, write branches, deny paths, workflows, extra tokens, API rules, tools and calls/min: one per project works well.</div></fieldset>'
 +'<fieldset><legend>Access</legend>'
@@ -1754,8 +1775,9 @@ box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection<
 +'<fieldset><legend>Earlier versions</legend><div class="h">Every earlier version of this connection, newest first (the newest 5 shown; up to 500 kept, older ones stay in the config repo history). Load one to fill the form with it; nothing changes until you press Save, and the warnings still apply.</div>'
 +((r.history||[]).length?'<ol class="hv">'+r.history.map((e,i)=>'<li'+(i>=5?' hidden data-hx':'')+'><span class="muted">'+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC · '+esc(e.reason||"")+(e.stored?'':' · was the default')+'</span><br>'+esc(psum(e.profile))+' <button data-a="hload" data-i="'+i+'">Load</button></li>').join("")+'</ol>'+(r.history.length>5?'<button data-a="hall">Show all '+r.history.length+' earlier versions</button>':''):'<div class="muted">none yet: the first save will keep the version it replaces</div>')+'</fieldset>'
 +'<div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
+restoreDraft(box,id,p);
 $("cp").style.display="block";$("cp").scrollTop=0;pkSync(box);selRow()}
-$("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr||dirty&&cur===tr.dataset.id)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
+$("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr||dirty&&cur===tr.dataset.id)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Leave unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
 $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)edited()});
 $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)edited()});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
@@ -1831,8 +1853,8 @@ $("ldef").onclick=()=>lput("");$("lnone").onclick=()=>lput("none");
 $("cp").addEventListener("click",async(ev)=>{const btn=ev.target.closest("[data-a]");if(!btn)return;const a=btn.dataset.a;const tr=$("cpb");const id=tr.dataset.id;const g=(k)=>tr.querySelector('[data-k="'+k+'"]');
 const rf=()=>({full_app:g("full_app")?(g("full_app").value.trim()||"off"):"off",label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",copy_needs_workflows:g("copy_needs_workflows")?g("copy_needs_workflows").value==="on":false,api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",token_choice:g("token_choice")?g("token_choice").value:"auto",token_access:g("token_access")?(g("token_access").value.trim()||"default"):"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:readExpiry(exactExpiry,g("expires_at")),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null});
 const msg=(h)=>{tr.querySelector(".m").innerHTML=h};
-if(a==="close"){if(dirty&&!confirm("Discard the unsaved changes?"))return;closeP();return}
-if(a==='reload'){if(dirty&&!confirm('Discard the unsaved changes?'))return;editor.edit();dirty=false;load();return}
+if(a==="close"){if(dirty&&!confirm("Leave this editor without saving?"))return;closeP();return}
+if(a==='reload'){if(dirty&&!confirm('Leave this editor without saving?'))return;editor.edit();dirty=false;load();return}
 if(['save','reset','restore','dismiss'].includes(a)&&tr.querySelector('[data-conflicts]')){msg('Choose a value for each conflict first.');return}
 if(a==="test"){const v=(s)=>tr.querySelector(s).value.trim();const rp=v("[data-tr]").split("/");const args={};if(rp.length===2&&rp[0]&&rp[1]){args.owner=rp[0];args.repo=rp[1]}if(v("[data-tb]"))args.branch=v("[data-tb]");if(v("[data-tp]"))args.path=v("[data-tp]");
 const out=tr.querySelector("[data-tres]");const r=await api("/admin/api/test",{id,profile:rf(),tool:v("[data-tt]"),args});out.innerHTML=r.s!==200?'<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>':r.d.allowed?'<span class="ok"><b>ALLOWED</b> ('+esc(r.d.effect)+' action)</span>':'<span class="err"><b>REFUSED</b> ('+esc(r.d.code)+'): '+esc(r.d.reason)+'</span>';return}
@@ -1874,6 +1896,11 @@ if(s===200){
   const detail=esc(text)+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(', '):String(wf))+')')+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':'');
   report(text,detail);
   if(!editor.owns(ticket)||d.publish_pending)return;
+  if(a==='save'){
+    editor.saved(ticket);
+    tr.querySelector('[data-restored-draft]').hidden=true;
+    tr.querySelector('[data-storage-warning]').hidden=true;
+  }
   dirty=false;
   try{await load(ticket,detail)}catch{report(text+'. Refresh unavailable.');return}
   return;
