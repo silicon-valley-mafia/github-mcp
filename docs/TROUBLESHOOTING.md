@@ -410,3 +410,21 @@ Usage reads the current audit destination and up to 5 previous repositories. `AU
 ## Connection draft after reload
 
 Reload in the same browser tab and sign in again if required. The **restored draft** banner identifies unsaved edits; the original comparison baseline is retained. Resolve concurrent changes and Save explicitly. If browser session storage is blocked, copy edits before reloading. Closing the tab ends the session.
+
+## Policy store: BLOCKED versus pending
+
+Choose **Admin → Policy store → Compare copies**. Pending means a saved revision has not been published to live KV. **BLOCKED** means the live copy also differs unexpectedly. Calls still use live permissions. Retry, re-seed and writer switches cannot resolve this conflict. Do not import again to force a result.
+
+1. Review the differing connection IDs against the intended settings and private configuration history. Compare the live and pending digests and revision in **Review and publish pending version**. Cancel if the live changes are intentional or you cannot verify the pending permissions. No automatic merge is attempted.
+2. Confirm only if the pending revision should replace live permissions. This can expand access. The private Policy Book archives both exact documents in `policy_reviews` before KV publication. No policy text is returned by the review action. A stale revision, changed digest, active Stop or failed archive prevents this write. A failed publication leaves the pending revision available for review.
+3. Compare again after a lost reply. Verify the copies agree and publication is no longer pending before relying on the permissions. Resolve an emergency Stop through its existing controls, not this review.
+
+## Shadow reconciliation health
+
+The timed admin status reports `last_reconcile_at` (attempt), `last_attempt_outcome` and `last_success_at` separately. `lag_s` and `late` use the last full success. A failed or partial attempt does not reset age. More than 900 seconds since success is late. With no confirmed success, lag is unknown, not zero. Check the last reconciliation summary and gate state before treating the shadow as current.
+
+## Deployment: absent settings and pending profile imports
+
+When `ADMIN_MASTER_PASSWORD` is removed, deployment checks Worker secret binding names, not values. It lists up to 4 times with waits of 1, 2 and 3 seconds. A still-present binding or an unverifiable listing fails deployment. Check the selected Worker and account permissions before retrying.
+
+`accepted: true` means the import was accepted, not necessarily published. Deployment checks `published` and `publish_pending`, polling the same publication ID up to 4 times, 3 seconds apart, with an 8-second timeout per status request. A pending or unconfirmed result produces a warning in the Actions log and step summary. Check **Compare copies** before relying on the change. The workflow does not replay the import while polling.
