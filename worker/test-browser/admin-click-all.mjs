@@ -893,6 +893,23 @@ try {
         if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
       }
 
+      await start();
+      const previousLabel = (await profile()).label;
+      let sentBuild;
+      await page.route(write, async route => {
+        const body = route.request().postDataJSON();
+        sentBuild = body.page_build;
+        await route.continue({postData: JSON.stringify({...body,page_build:'older-worker-version'})});
+      });
+      try {
+        await label.fill('keep this outdated draft');
+        const [refusal] = await Promise.all([page.waitForResponse(write,{timeout:5000}),save.click()]);
+        step('outdated editor keeps the draft and refuses to write', !!sentBuild && refusal.status()===409 &&
+          (await refusal.json()).error==='page outdated - reload' && await outcome(/page outdated - reload/) &&
+          await label.inputValue()==='keep this outdated draft' && (await profile()).label===previousLabel);
+      } finally { await page.unroute(write); }
+      await finish('outdated editor', e=>e.kind==='console' && /status of 409/.test(e.text));
+
       for (const target of [id, other]) {
         await start();
         const submitted = 'slow ' + target;
