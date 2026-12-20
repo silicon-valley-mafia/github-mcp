@@ -129,6 +129,8 @@ public `/health` page does not show that name.
 3. Give `MCP_GH_PAT` only the repositories and permissions the clients need; set `ALLOWED_OWNERS`.
 4. Leave `RUN_COMMAND_HTTP` off unless every key holder may run programs on that machine.
 5. Watch `server_info` -> `http`: counts of refused keys / origins / oversize calls since start.
+6. With `deny_paths` or `write_branches` set, delegated Copilot writes are refused because the agent chooses files and branches. This covers `assign_copilot_to_issue` and `assign_copilot_to_issue_with_intent`, plus `create_pull_request_with_copilot` if exposed by another version. Ordinary review requests are not agent assignments. `github_api` classifies the first REST path segment case-insensitively without changing repository, branch or file names.
+7. On the hosted Worker, keep profiles enabled and `STATE` bound for OAuth. Grant reads fail closed. Positive checks can be reused for 5 seconds per instance, plus KV propagation delay. Repeat an explicit `redirect_uri` exactly at code exchange. See [OAuth security and sign-in](AUTH.md).
 
 ## Recent SQLite Durable Object migrations
 

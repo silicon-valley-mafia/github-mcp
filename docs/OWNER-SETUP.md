@@ -189,8 +189,9 @@ Everything on the page (each section, status panel, hand-over, emergency stop, c
 - A refused call answers `PERMISSION_DENIED (<code>, connection <id>): <reason>. Nothing was read or changed.` and
   names the setting to change. Too many calls answer `RATE_LIMITED`.
 - **OAuth sign-ins** (`OAUTH=on`): every app you approve is its own connection, shown as `OAuth: <app name>` with the
-  note "(OAuth sign-in)". It starts at `DEFAULT_TIER` and is edited like any other connection. Switching it off ends
-  that sign-in at once. With `PROFILES=off` a sign-in still never gets more than read-only.
+  note "(OAuth sign-in)". It starts at `DEFAULT_TIER` and is edited like any other connection. With `PROFILES=off`
+  or no `STATE`, OAuth access is refused; owner API keys retain their rollback behavior. After revocation, other
+  Workers can reuse an existing positive grant check for up to 5 seconds, plus KV propagation time. See [AUTH.md](AUTH.md).
 
 ## Extra GitHub tokens (optional, #131)
 
