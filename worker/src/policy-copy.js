@@ -109,6 +109,31 @@ export async function policyResponse(env, action, clientKeys) {
   return result;
 }
 
+function reviewKey({revision,live_digest,pending_digest}) {
+  if (!Number.isSafeInteger(revision) || revision<1 || !validHash(live_digest) || !validHash(pending_digest)) throw new Error();
+  return {revision,live_digest,pending_digest};
+}
+export async function policyArchive(env,action,body) {
+  if (!followOn(env)) throw new Error();
+  const headers={'cache-control':'no-store','x-content-type-options':'nosniff'};
+  if (action==='reviews') {
+    const {offset}=body;
+    if (!Number.isSafeInteger(offset) || offset<0) throw new Error();
+    const rows=await book(env).reviews(offset);
+    return Response.json({reviews:rows.slice(0,25).map(reviewKey),more:rows.length>25},{headers});
+  }
+  const {side}=body;
+  if (action!=='download' || !['live','pending'].includes(side)) throw new Error();
+  const key=reviewKey(body), digest=key[side+'_digest'];
+  const bytes=await book(env).reviewBytes(key,side);
+  if (bytes===null) return new Response(null,{status:404,headers});
+  if (!(bytes instanceof ArrayBuffer)) throw new Error();
+  const hash=await crypto.subtle.digest('SHA-256',bytes);
+  if (Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('')!==digest) throw new Error();
+  return new Response(bytes,{headers:{...headers,'content-type':'application/octet-stream',
+    'content-disposition':`attachment; filename="policy-${key.revision}-${side}-${digest}.json"`}});
+}
+
 // Only admin.js calls this, after a fresh session check and the JSON/CSRF checks.
 export async function policyControl(env,action,body,clientKeys) {
   const refused={ok:false,error:'Compare copies again before continuing.'};
@@ -157,7 +182,11 @@ export const writerControls = `<p><button id="policyFlip" type="button" disabled
 <button id="policyBack" type="button" disabled>Flip back to KV</button>
 <button id="policyRetry" type="button" disabled>Retry publication</button>
 <button id="policyReconcile" type="button" hidden disabled>Review and publish pending version</button>
-<button id="policyClear" type="button" disabled>Clear stuck markers</button></p>`;
+<button id="policyClear" type="button" disabled>Clear stuck markers</button></p>
+<p><button id="policyReviews" type="button">List archived versions</button>
+<select id="policyVersion" aria-label="Archived policy version" disabled></select>
+<button id="policyDownload" type="button" disabled>Download selected JSON</button></p>
+<p id="policyArchiveResult" role="status">Private permissions. Keep downloaded files secure. Downloading does not restore a version.</p>`;
 export const policyPanel = `<h3>Policy store</h3>
 <p class="muted">Calls use the live KV copy. Compare before switching writers or re-seeding. Only the owner should change the writer.</p>
 <p><button type="button" id="policyCheck">Compare copies</button> <button type="button" id="policySeed">Re-seed copy</button></p>
@@ -167,6 +196,43 @@ export const policyPanel = `<h3>Policy store</h3>
 export const policyScript = `
 if ($('policyCheck')) {
   const check = $('policyCheck'), seed = $('policySeed'), out = $('policyResult');
+  const list=$('policyReviews'), versions=$('policyVersion'), download=$('policyDownload'), message=$('policyArchiveResult');
+  if (list) {
+    let offset=0;
+    list.addEventListener('click',async()=>{
+      list.disabled=download.disabled=versions.disabled=true;
+      if (!offset) versions.replaceChildren();
+      try {
+        const {s,d}=await api('/admin/api/policy/reviews',{offset});
+        if (s!==200) throw new Error();
+        for (const key of d.reviews) for (const side of ['live','pending']) {
+          const option=document.createElement('option');
+          option.textContent='Revision '+key.revision+' · '+side+' · '+key[side+'_digest'];
+          option.value=JSON.stringify({...key,side});
+          versions.append(option);
+        }
+        offset=d.more?offset+d.reviews.length:0;
+        list.textContent=offset?'Load more archived versions':'List archived versions';
+        message.textContent=versions.length?'Private permissions. Keep downloaded files secure.':'No archived versions.';
+      } catch { message.textContent='Archive unavailable.'; }
+      finally { list.disabled=false;download.disabled=versions.disabled=!versions.length; }
+    });
+    download.addEventListener('click',async()=>{
+      list.disabled=download.disabled=versions.disabled=true;
+      try {
+        const key=JSON.parse(versions.value);
+        const r=await fetch('/admin/api/policy/download',{method:'POST',credentials:'same-origin',cache:'no-store',
+          headers:{'content-type':'application/json','x-admin':'1'},body:versions.value});
+        if (!r.ok || r.headers.get('content-type')!=='application/octet-stream') throw new Error();
+        const a=document.createElement('a');
+        a.download='policy-'+key.revision+'-'+key.side+'-'+key[key.side+'_digest']+'.json';
+        a.href=URL.createObjectURL(await r.blob());
+        try { a.click(); } finally { setTimeout(()=>URL.revokeObjectURL(a.href),1000); }
+        message.textContent='Verified download started. Keep the file secure.';
+      } catch { message.textContent='Download unavailable or could not be verified.'; }
+      finally { list.disabled=download.disabled=versions.disabled=false; }
+    });
+  }
   const compare = async reseed => {
     const flip=$('policyFlip'), back=$('policyBack'), retry=$('policyRetry');
     const clear=$('policyClear');

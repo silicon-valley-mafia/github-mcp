@@ -7,7 +7,7 @@
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, replayPolicy, publishing, bookBase } from './policy-writer.js';
-import { policyOn, followOn, policyPath, policyResponse, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
+import { policyOn, followOn, policyPath, policyResponse, policyArchive, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, loadForWrite, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
@@ -800,6 +800,10 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path.startsWith(policyPath)) {
     const action = path.slice(policyPath.length);
+    if (request.method==='POST' && followOn(env) && ['reviews','download'].includes(action)) {
+      try { return await policyArchive(env,action,await readBody(request)); }
+      catch { return j({error:'Archived policy unavailable or could not be verified.'},503); }
+    }
     if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear','reconcile'].includes(action)) {
       try {
         const result=await policyControl(env,action,await readBody(request),clientKeys);

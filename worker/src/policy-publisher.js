@@ -127,6 +127,25 @@ export class PolicyPublisher {
   }
   status() { return this.#run(()=>this.#inspect([],false)); }
   digests(ids) { return this.#run(()=>this.#inspect(ids,true)); }
+  reviews(offset) {
+    return this.#run(()=>this.#sql.exec(`SELECT DISTINCT revision,live_digest,pending_digest FROM policy_reviews
+      ORDER BY revision DESC,live_digest DESC,pending_digest DESC LIMIT 26 OFFSET ?`,offset).toArray());
+  }
+  reviewBytes({revision,live_digest,pending_digest},side) {
+    return this.#run(()=>{
+      // A retry can archive another live version for the same pending revision.
+      const rows=this.#sql.exec(`SELECT seq,body FROM policy_reviews WHERE revision=? AND live_digest=?
+        AND pending_digest=? AND side=? ORDER BY seq`,revision,live_digest,pending_digest,side).toArray();
+      if (!rows.length) return null;
+      const bytes=new Uint8Array((rows.length-1)*PART_BYTES+rows.at(-1).body.byteLength);
+      for (const [i,{seq,body}] of rows.entries()) {
+        if (seq!==i || !body.byteLength || body.byteLength>PART_BYTES ||
+            (i<rows.length-1 && body.byteLength!==PART_BYTES)) throw new Error('Invalid archive');
+        bytes.set(new Uint8Array(body),i*PART_BYTES);
+      }
+      return bytes.buffer;
+    });
+  }
   // Never discard the outbox or adopt an unfamiliar live document. The owner
   // authorizes publication of exactly the compared pending revision. Preserve
   // both byte strings privately before any KV mutation, including on failure.

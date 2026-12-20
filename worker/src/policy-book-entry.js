@@ -20,6 +20,8 @@ export class PolicyBook extends DurableObject {
   clearMarkers(expected,generation) { return this.#book.clearMarkers(expected,generation); }
   beginClassic(epoch) { return this.#book.beginClassic(epoch); }
   endClassic(token,digest) { return this.#book.endClassic(token,digest); }
+  reviews(offset) { return this.#book.reviews(offset); }
+  reviewBytes(key,side) { return this.#book.reviewBytes(key,side); }
   reconcile(expected,prior,revision) { return this.#book.reconcile(expected,prior,revision); }
   reseed(expected,prior) { return this.#book.reseed(expected,prior); }
   writerRead() { return this.#book.writerRead(); }
