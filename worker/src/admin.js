@@ -21,7 +21,7 @@ import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, res
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES, settingsTable } from "./runner-settings.js";
 import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
 import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
-import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
+import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, configuredAuditBranch, rolledOver, repoOptions } from "./repo-settings.js";
 import {connectionDraft,pageBuild} from './connection-draft.js';
 import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
 import {storageCommand,reconcile,withOwner} from './storage-recovery.js';
@@ -939,7 +939,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const lease=lock && (await command({op:'manual'})).lease;
     if(lock && !lease)return j({error:'A storage change is pending. Refresh first.'},409);
     try {
-    const vars = await getRepoVariables(env, storageNames);
+    const vars = await getRepoVariables(env, [...storageNames,'AUDIT_LOG_BRANCH']);
     if (vars.error) return j({ error: `could not read the repo variables: ${vars.error}` }, 502);
     const results = {};
     const role=Object.keys(roles).find(k=>roles[k]===name);
@@ -958,8 +958,19 @@ async function handleAdminLocked(request, env, path, deps) {
       const live = deps.runnerLive ? await deps.runnerLive(env).catch(() => null) : null;
       const inUse = live?.storage?.roles?.audit?.repo || live?.storage?.repos?.find(r=>r.roles?.some(x=>x==='audit'||x==='audit log'))?.repo || '';
       const prev = vars.values.AUDIT_LOG_REPO || inUse;
-      if (prev && prev !== c.value) {
-        const o = rolledOver(vars.values.AUDIT_LOG_REPOS_OLD || "", prev, c.value);
+      if (prev && !eq(prev,c.value)) {
+        if (!validRepo(prev)) return j({error:'Invalid previous audit repository.'},400);
+        let branch = configuredAuditBranch(vars.values.AUDIT_LOG_BRANCH ?? env.AUDIT_LOG_BRANCH);
+        if (!branch) {
+          try {
+            const res = await fetch(`https://api.github.com/repos/${prev}`, { headers: {
+              authorization: ['Bearer', env.MCP_GH_PAT].join(' '), accept: 'application/vnd.github+json', 'user-agent': 'custom-github-mcp'
+            }, signal: AbortSignal.timeout(10000) });
+            if (res.ok) branch = (await res.json()).default_branch;
+          } catch {}
+          if (!branch) return j({error:'Cannot determine the previous audit branch; repository unchanged.'},502);
+        }
+        const o = rolledOver(vars.values.AUDIT_LOG_REPOS_OLD || "", prev, c.value, branch);
         if (o.error) return j({ error: o.error }, 400);
         results.AUDIT_LOG_REPOS_OLD = await setRepoVariable(env, "AUDIT_LOG_REPOS_OLD", o.value);
         if(results.AUDIT_LOG_REPOS_OLD.startsWith('error'))return j({error:'History was not saved; repository unchanged.'},502);

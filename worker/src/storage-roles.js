@@ -13,6 +13,32 @@ export function unique(names) {
   const seen=new Set();
   return names.filter(n=>validRepo(n) && !seen.has(n.toLowerCase()) && seen.add(n.toLowerCase()));
 }
+// Only audit history accepts owner/repo@branch. Branch names are case-sensitive
+// and may themselves contain @; commas and whitespace separate entries.
+export const historyBranch = b => typeof b==='string' && !!b && !/[\s,\x00-\x1f\x7f~^:?*\[\\]/.test(b) &&
+  !b.includes('..') && !b.includes('@{') && !b.endsWith('.') && !b.startsWith('-') &&
+  b.split('/').every(part=>part && !part.startsWith('.') && !part.endsWith('.lock'));
+export function parseHistory(role,raw,current) {
+  const audit=role==='audit',old=[],oldBranches={},seen=new Set();
+  for(const entry of String(raw||'').split(/[\s,]+/)) {
+    const at=audit?entry.indexOf('@'):-1;
+    const repo=at<0?entry:entry.slice(0,at),key=repo.toLowerCase();
+    if(!validRepo(repo)||eq(repo,current))continue;
+    if(at>=0) {
+      const branch=entry.slice(at+1);
+      if(!historyBranch(branch))continue;
+      oldBranches[key]??=branch;
+    }
+    if(!seen.has(key)){seen.add(key);old.push(repo);}
+  }
+  return audit?{old,oldBranches}:{old};
+}
+export function formatHistory({old,oldBranches={}}) {
+  return old.map(repo=>{
+    const branch=oldBranches[repo.toLowerCase()];
+    return branch?repo+'@'+branch:repo;
+  }).join(',');
+}
 export function registry(env, selected=roles) {
   const owner=String(env.ALLOWED_OWNERS||'').split(/[\s,]+/)[0];
   const result={};
@@ -21,9 +47,9 @@ export function registry(env, selected=roles) {
     const inherits=!repo && ['housekeeping','pc_inbox'].includes(role);
     if (inherits) repo=result.logs.repo;
     if (role==='fetch_url' && owner && !repo.includes('/')) repo=owner+'/'+(repo||'github-mcp-artifacts-1');
-    const old=String(env[role==='drill' ? 'STORAGE_DRILL_REPO_OLD' : historyKey(role)]||'').split(/[\s,]+/);
-    if (inherits) old.push(...result.logs.old);
-    result[role]={repo:validRepo(repo)?repo:null,old:unique(old).filter(x=>!eq(x,repo))};
+    const history=parseHistory(role,env[role==='drill' ? 'STORAGE_DRILL_REPO_OLD' : historyKey(role)],repo);
+    if (inherits) history.old=unique([...history.old,...result.logs.old]).filter(x=>!eq(x,repo));
+    result[role]={repo:validRepo(repo)?repo:null,...history};
   }
   return result;
 }
@@ -38,10 +64,14 @@ export function validPlan(p,drill=!!p?.after?.drill) {
   const snapshot=(x,repo)=>map(x)&&validRepo(x.repo)&&eq(x.repo,repo)&&Array.isArray(x.old)&&x.old.every(validRepo);
   return names.every(role=>{
     if(!Object.hasOwn(table,role)||!snapshot(p.before[role],p.source)||!snapshot(p.after[role],p.next))return false;
+    for(const {old,oldBranches} of [p.before[role],p.after[role]]) {
+      if(oldBranches!==undefined && (role!=='audit'||!map(oldBranches)||!Object.entries(oldBranches).every(
+        ([key,branch])=>old.some(repo=>repo.toLowerCase()===key)&&historyBranch(branch))))return false;
+    }
     const k=table[role],h=drill?'STORAGE_DRILL_REPO_OLD':historyKey(role);
     const pointer=(v,repo)=>typeof v==='string'&&(eq(v,repo)||(role==='fetch_url'&&eq(v,repo.split('/')[1])));
     return (p.vars[k]===null||pointer(p.vars[k],p.source)) && (p.vars[h]===null||typeof p.vars[h]==='string') &&
-      pointer(p.changes[k],p.next)&&p.changes[h]===p.after[role].old.join(',')&&p.after[role].old.some(r=>eq(r,p.source));
+      pointer(p.changes[k],p.next)&&p.changes[h]===formatHistory(p.after[role])&&p.after[role].old.some(r=>eq(r,p.source));
   });
 }
 function remember(s,b) {
