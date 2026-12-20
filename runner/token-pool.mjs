@@ -160,6 +160,16 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   const byName = (n) => sources.find((s) => s.name === n);
   const usable = (s, t) => s.enabled && !!s.token && s.exhaustedUntil <= t && (s.kind !== "app" || s.expiresAt - t > 60000);
 
+  // A stale zero cannot require unrelated traffic to make the installation eligible.
+  function storageApp(t) {
+    const app = byName('app');
+    if (app?.remaining === 0 && app.resetAt > 0 && app.resetAt <= t) {
+      app.remaining = null;
+      app.resetAt = 0;
+    }
+    return app;
+  }
+
   function observe(name, headers, status, text) {
     const s = byName(name);
     if (!s) return false;
@@ -447,12 +457,12 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // Rollover must prove this installation, never the highest-quota reserve.
     // Capture one token for the entire check, even across a background refresh.
     storageAppLimited() {
-      const app = byName("app");
-      return !!app && (app.remaining === 0 || app.exhaustedUntil > now());
+      const t = now(), app = storageApp(t);
+      return !!app && (app.remaining === 0 || app.exhaustedUntil > t);
     },
     pinStorageApp() {
-      const app = byName("app");
-      if (!app || switchAt() < 0 || !usable(app, now()) || app.remaining === 0) return null;
+      const t = now(), app = storageApp(t);
+      if (!app || switchAt() < 0 || !usable(app, t) || app.remaining === 0) return null;
       const token = app.token;
       return async (url, init) => {
         if (!url.startsWith(API + "/repos/")) throw Error("Invalid storage check target");

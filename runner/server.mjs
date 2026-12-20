@@ -595,10 +595,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     ? makeRollover({env:process.env,control:workerControl(process.env),admin:adminGh,
       credential:role=>role==='audit'?auditGh:role==='logs'?logsGh:adminGh,
       ...storageProofSources(pool,extras,process.env),
-      notify:result=>{
-        console.log('storage rollover: '+result);
-        if(result==='rotated') fs.writeFileSync(path.join(process.env.RUNNER_TEMP||'/tmp',`.storage-handover-${process.env.GITHUB_RUN_ID}`),'1',{mode:0o600});
-      }}) : undefined;
+      writeMarker:()=>fs.writeFileSync(path.join(process.env.RUNNER_TEMP||'/tmp',`.storage-handover-${process.env.GITHUB_RUN_ID}`),'1',{mode:0o600}),
+      notify:result=>console.log('storage rollover: '+result)}) : undefined;
   const follow=(role,client,write)=>async args=>{
     if(!liveStorage)return write(args);
     const {repo:spec}=await liveStorage.resolve(role);

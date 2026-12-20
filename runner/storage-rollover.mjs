@@ -1,4 +1,5 @@
 import {setTimeout as delay} from 'node:timers/promises';
+import {auditSettings} from './audit.mjs';
 import {parseInternalToken} from '../worker/src/token-rules.js';
 import {parseRunnerSetting} from '../worker/src/runner-settings.js';
 import {roles as productionRoles,drillRole,registry,historyKey as productionHistory,eq,unique,validRepo} from '../worker/src/storage-roles.js';
@@ -52,7 +53,7 @@ const limited=r=>r?.status===429 || (r?.status===403 &&
   /rate limit|too many requests/i.test(r.data?.message ?? r.message ?? ''));
 const failureReason=r=>limited(r)?'rate limited':
   [401,403,404].includes(r?.status)?'no access':'not answering';
-async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
+async function writerAccess(full,writers,{pause,log,branch,provision,appLimited}) {
   const started=performance.now(),path=`/repos/${full}`;
   const signal=AbortSignal.timeout(WRITER_DEADLINE_MS);
   const opts={allow:[403,404],includeCredential:true,signal};
@@ -96,7 +97,7 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
     }
     fail(reason);
   }
-  let first;
+  let first,expectedHead;
   try {
     for(const source of writers) {
       kind=source.kind;
@@ -134,8 +135,46 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
         } else if(data.permissions.push!==true)fail('no write access (push=false)',true);
       }
       if(branch && branch!==data.default_branch) {
-        const result=await request(client,'GET',path+'/branches/'+encodeURIComponent(branch));
-        if(hidden(result.status))fail('no access');
+        const branchPath=name=>path+'/branches/'+encodeURIComponent(name);
+        const missing=`missing branch ${branch}`;
+        // Normalize thrown and returned GitHub statuses alike. Only a branch
+        // lookup 404 may skip a candidate; the selection loop gates that skip.
+        const branchRequest=async(writer,method,url,body)=>{
+          signal.throwIfAborted();
+          let result;
+          try {result=await writer(method,url,body,opts);}
+          catch(e) {
+            if(signal.aborted || e?.name==='TimeoutError' || e?.name==='AbortError')fail('not answering within 6.5 s');
+            if(e?.status!==404) {
+              if([409,422].includes(e?.status))fail(missing);
+              fail(failureReason(e));
+            }
+            result={status:404};
+          }
+          signal.throwIfAborted();
+          if(limited(result))fail('rate limited');
+          if([401,403].includes(result.status))fail('no access');
+          if([409,422].includes(result.status))fail(missing);
+          if(result.status>=400 && result.status!==404)fail('not answering');
+          return result;
+        };
+        if(provision && !expectedHead) {
+          // Never force-update a branch left by a previous attempt.
+          const roleWriter=provision();
+          const base=await branchRequest(roleWriter,'GET',branchPath(data.default_branch));
+          expectedHead=base.data?.commit?.sha;
+          if(base.status===404 || base.data?.name!==data.default_branch || !/^[a-f0-9]{40}$/i.test(expectedHead))fail(missing);
+          const existing=await branchRequest(roleWriter,'GET',branchPath(branch));
+          if(existing.status===404) {
+            const created=await branchRequest(roleWriter,'POST',path+'/git/refs',{ref:`refs/heads/${branch}`,sha:expectedHead});
+            if(created.status!==201)fail(missing);
+          } else if(existing.data?.commit?.sha!==expectedHead)fail(missing);
+          const verified=await branchRequest(roleWriter,'GET',branchPath(branch));
+          if(verified.status===404 || verified.data?.name!==branch || verified.data.commit?.sha!==expectedHead)fail(missing);
+        }
+        const result=await branchRequest(client,'GET',branchPath(branch));
+        if(result.status===404)fail(missing,true);
+        if(result.data?.name!==branch || !result.data.commit?.sha || (expectedHead && result.data.commit.sha!==expectedHead))fail(missing);
       }
       first??=data;
     }
@@ -166,7 +205,7 @@ function writerHint({kind,reason},repo) {
   if(reason.startsWith('not answering'))return `retrying ${repo} next cycle`;
   return `check the repository ${repo}`;
 }
-export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
+export function makeRollover({env,control,admin,credential,notify=()=>{},writeMarker,now=Date.now,drill=false,probePause=sleep,
   internalToken=()=>env.INTERNAL_TOKEN||'',pinApp=()=>null,userPat,reservePat,auditPat,extraWriter,appLimited=()=>false,log=console.log}) {
   function writersFor(role) {
     if(drill)return [{kind:'user PAT',client:credential(role),detect:true,drill:true}];
@@ -187,14 +226,34 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
     if(route==='auto' && extraWriter)writers.push({kind:'extra token',resolve:full=>extraWriter(role,full)});
     return writers;
   }
-  const verifyWriter=(role,full,selecting=true,writers=writersFor(role))=>writerAccess(full,writers,{
-    pause:probePause,log,appLimited,branch:!selecting && role==='audit' && env.AUDIT_LOG_BRANCH
+  const auditBranch=drill?null:auditSettings(env).branch;
+  const verifyWriter=(role,full,provision=false,writers=writersFor(role))=>writerAccess(full,writers,{
+    pause:probePause,log,appLimited,branch:role==='audit' && auditBranch,
+    provision:provision && role==='audit' ? ()=>credential(role) : null
   });
   const roles=drill?drillRole:productionRoles,keys=Object.keys(roles);
   const historyKey=drill?()=> 'STORAGE_DRILL_REPO_OLD':productionHistory;
   const base=registry(env,roles), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
   const mode=String(env.STORAGE_ROLLOVER||'auto').toLowerCase();
   let state={moves:[]}, alert=null, handover=false;
+  let markerPending=false,markerTimer;
+  // Publication is irreversible. This retry owns no lease and touches no GitHub state.
+  async function signalHandover() {
+    if(markerTimer)clearTimeout(markerTimer);
+    markerTimer=undefined;
+    try {
+      if(writeMarker)await writeMarker();
+      else await notify('rotated'); // combined notifier for existing callers
+      markerPending=false;
+    } catch {
+      if(!markerPending) {
+        try {log('storage rollover: committed, handover pending');} catch {} // diagnostics cannot undo publication
+      }
+      markerPending=true;
+      markerTimer=setTimeout(signalHandover,30000);
+      markerTimer.unref?.();
+    }
+  }
   const deploymentTag=`github-mcp rollover / deployment ${env.GITHUB_REPOSITORY_ID || env.GITHUB_REPOSITORY}`;
   const minutes=Number(env.STORAGE_VIEW_MIN);
   const ttl=(Number.isInteger(minutes)&&minutes>=1&&minutes<=360?minutes:10)*60000;
@@ -329,6 +388,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         const patOnly=!drill && !(env.GH_APP_ID && env.GH_APP_PRIVATE_KEY &&
           parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0 &&
           group.some(role=>role==='logs' || (role==='audit' && !env.AUDIT_LOG_TOKEN)));
+        const provisionAudit=!!auditBranch && group.includes('audit');
         const candidates=Array.from({length:drill?1:20},(_,i)=>owner+'/'+stem+'-'+(Number(suffix||0)+i+1));
         // Inspect the remembered target first. Never reconsider that path as an
         // ordinary candidate after dropping it, even when the name is free.
@@ -358,7 +418,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
             await step('renew');
             created=true;
             r=await admin('POST',org?`/orgs/${owner}/repos`:'/user/repos',
-              {name:candidate,private:true,auto_init:true,...(patOnly && {description:deploymentTag})},{signal:AbortSignal.timeout(20000)});
+              {name:candidate,private:true,auto_init:true,...((patOnly || provisionAudit) && {description:deploymentTag})},{signal:AbortSignal.timeout(20000)});
           }
           const d=remembered?r.data:(await admin('GET','/repos/'+full)).data;
           // A renamed repository may now occupy a later candidate number.
@@ -382,12 +442,17 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           // The deployment PAT screens each candidate before the role checks.
           const checks=group.map(role=>[role,writersFor(role)]);
           const hasApp=checks.some(([,writers])=>writers.some(w=>w.pin));
-          if(patOnly && (creating || remembered))writerRetry={repo:full,id:d.id};
+          if((patOnly || provisionAudit) && (creating || remembered))writerRetry={repo:full,id:d.id};
           try {
             await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
-            for(const [role,writers] of checks)await verifyWriter(role,full,true,writers);
+            for(const [role,writers] of checks)await verifyWriter(role,full,creating || remembered,writers);
           } catch(e) {
             if(hasApp || creating || remembered || !(e instanceof WriterFailure && e.skipCandidate))throw e;
+            if(e.reason.startsWith('missing branch ')) {
+              const message=`${full} skipped: ${e.reason}`;
+              log(message);
+              e.message+='; '+message;
+            }
             lastSkipped=e;
             continue;
           }
@@ -435,7 +500,6 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       view={...snapshot,...plan.after};
       expires=now()+ttl;
       handover=true;alert=null;
-      notify('rotated');return true;
     } catch(e) {
       alert=e instanceof WriterFailure?e.message:'Storage rollover failed; check private repository access and Actions variables';
       const failedWriter=e instanceof WriterFailure && writerRetry;
@@ -455,6 +519,11 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       invalidate();
       notify('failed');return false;
     }
+    if(writeMarker) {
+      try {await notify('rotated');} catch {} // one event, never replayed by marker retries
+    }
+    await signalHandover();
+    return true;
   }
   async function broadcast() {
     invalidate();
@@ -472,5 +541,6 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
   }
   return {current,refresh,rotate,resolve,privateRepo,broadcast,rotateNow,
     async failed(repo,e){invalidate();if(sizeFailure(e))return rotate(repo);await refresh().catch(()=>{});return false;},
-    stats:()=>({last:state.last,lastByRole:state.lastByRole,pending:state.pending,error:alert,handover})};
+    stats:()=>({last:state.last,lastByRole:state.lastByRole,pending:state.pending,error:alert,handover,
+      ...(markerPending?{handoverPending:true,status:'committed, handover pending'}:{})})};
 }

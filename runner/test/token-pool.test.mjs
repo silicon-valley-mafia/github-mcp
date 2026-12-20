@@ -328,3 +328,28 @@ test("a 'rate limit' text with calls left is a refusal: no switch; the limit is 
   assert.equal(st.active, "app");
   assert.equal(r.result.isError, true);
 });
+
+for(const first of ['pin','limited'])test(`idle rollover App zero expires at reset (${first} first)`,async()=>{
+  const g=fakeGitHub();let clock=Date.now();
+  const pool=makeTokenPool({primary:'P',appId:'999',appKey:PEM,fetchImpl:g.fetchImpl,env:{ALLOWED_OWNERS:'alice'},now:()=>clock});
+  await pool.init();const count=g.calls.length;
+  const reset=Math.ceil(clock/1000)+60;
+  pool.observe('app',{'x-ratelimit-remaining':'0','x-ratelimit-reset':String(reset)},403,'');
+  clock=reset*1000-1;
+  assert.equal(pool.pinStorageApp(),null);assert.equal(pool.storageAppLimited(),true);
+  clock++;
+  if(first==='limited')assert.equal(pool.storageAppLimited(),false);
+  assert.equal(typeof pool.pinStorageApp(),'function');assert.equal(pool.storageAppLimited(),false);
+  assert.equal(g.calls.length,count);
+});
+test('reset cannot override active App cooldown or token expiry',async()=>{
+  const g=fakeGitHub();let clock=Date.now();const start=clock;
+  const pool=makeTokenPool({primary:'P',appId:'999',appKey:PEM,fetchImpl:g.fetchImpl,env:{ALLOWED_OWNERS:'alice'},now:()=>clock});
+  await pool.init();const count=g.calls.length;
+  pool.observe('app',{'x-ratelimit-remaining':'0','x-ratelimit-reset':String(Math.floor(start/1000)+10),'retry-after':'90'},429,'');
+  clock=start+20000;assert.equal(pool.pinStorageApp(),null);assert.equal(pool.storageAppLimited(),true);
+  clock=start+90000;assert.equal(typeof pool.pinStorageApp(),'function');assert.equal(pool.storageAppLimited(),false);
+  pool.observe('app',{'x-ratelimit-remaining':'0','x-ratelimit-reset':String(Math.floor(start/1000)+120)},200,'');
+  clock=start+3600001;assert.equal(pool.pinStorageApp(),null);assert.equal(pool.storageAppLimited(),false);
+  assert.equal(g.calls.length,count);
+});
