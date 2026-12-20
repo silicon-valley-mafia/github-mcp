@@ -18,9 +18,9 @@ so the Worker picks it up.
 - The deploy workflow stores it as an encrypted Worker secret; it is never printed or returned by any route.
 - Change: update the secret, re-run deploy. Remove the secret to remove it from the Worker.
 - What a change affects: only **new** admin logins and **new** OAuth approvals ask for the new password. Nothing
-  else uses it: client keys (`MCP_KEY`), signed-in chat apps (OAuth tokens are signed with `RUNNER_KEY`), the
+  else uses it: client keys (`MCP_KEY`), signed-in chat apps (OAuth tokens use the configured signing key), the
   runner and every connection's settings keep working. An admin page already open stays logged in until its session
-  ends (at most 1 hour) or you log out. (What DOES sign every app out: changing `RUNNER_KEY`; what cuts one agent
+  ends (at most 1 hour) or you log out. (What DOES sign every app out: changing the signing key; what cuts one agent
   off: removing its key from `MCP_KEY`.)
 
 ## 2. Private repos for the passcode and the audit log — secrets `AUDIT_LOG_REPO` and `CONFIG_REPO`
@@ -88,6 +88,8 @@ so the Worker picks it up.
 | `GIT_MAX_SESSIONS` / `GIT_SESSION_IDLE_MS` / `GIT_SESSION_MAX_MB` | `1`..`20` (8) / `60000`..`21600000` (900000) / `50`..`10000` (2000) | Git session limits per runner: open sessions, idle time before a session is deleted, disk per session. Invalid = default. Next runner start. |
 | `UPLOAD_IDLE_MS` / `UPLOAD_MAX_OPEN` / `UPLOAD_MAX_TOTAL_MB` / `UPLOAD_MIN_FREE_MB` | `60000`..`604800000` (3600000) / `1`..`1000000` (50) / `50`..`10000000` (2000) / `0`..`1000000` (256); each also `off` = no limit | `upload_chunk` store (runner 0.16.1): an upload not written or read for this long is deleted (checked every 5 min); most uploads kept at once; MB of all uploads together; MB of runner disk that must stay free (`off`/`0` = none, the disk may fill). One pool for the whole runner. A piece over a limit is refused before it is stored. Change them on the **admin page → Runner settings**, here as repo variables, or by an LLM (`gh_run` → `gh variable set UPLOAD_MAX_OPEN --body 500`). Invalid = default, listed in `server_info` → `uploads.config_warnings` (the admin page refuses invalid values). Applied at the next runner start. See "Uploading more" in USAGE.md. |
 | `MEM_REFUSE_PCT` / `MEM_RESTART_PCT` | `30`..`99` (85) / `30`..`99` (92); each also `off` | Memory guard (runner 0.17.0): above the first, new tool calls are refused (retryable, nothing done); above the second with no call running, the runner server restarts itself (tunnel and uploads stay). Admin page → Runner settings, repo variable, or `gh variable set`. Next runner start. See "Memory guard" in USAGE.md. |
+| `SIGNING_KEY_MODE` | `runner_key` (default) or `separate` | Worker deployment variable. Switching signs every OAuth app out once. See [rollout and credential replacement](AUTH.md#optional-worker-only-signing-key). |
+| `MCP_SIGNING_KEY` | optional secret; at least 16 characters | Independent Worker-only secret required for `separate`. Never put it in a variable or runner configuration. |
 | `RUNNER_REGISTER_MAX_BYTES` | `1`..`16777216` (`4194304`) | Worker environment binding in bytes for `/runner/register` only. Defaults to 4 MiB if unset or invalid. Allow room for all tools and their schemas. |
 | `MCP_MAX_BODY_MB` | `1`..`100` (2), or `off` | Largest MCP call the Worker accepts (Worker 0.8.0, work item #79 part 4: request size limit); bigger calls get `REQUEST_TOO_LARGE` before they are read. A Worker setting: admin page → Runner settings (applies at once) or variable + workflow "Worker settings". Free plan: keep 2–4 (10 ms CPU per request). See "Request size limit" in USAGE.md. |
 | `MAX_MINUTES` / `HANDOVER_MINUTES` | `20`..`345` (345) / `3`..`120` (15), or `off` | Runner lifetime and hand-over (runner 0.19.0, work item #79: long sessions): a busy runner starts its successor `HANDOVER_MINUTES` before `MAX_MINUTES` and stops once it took over. Admin page → Runner settings. See "Long sessions" in USAGE.md. |
