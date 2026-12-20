@@ -68,6 +68,7 @@ If the copy worked but deleting the source failed (it moved, or is protected): `
 
 ## Limits and refusals
 
+- Both modes use the `git_push` tree checks, including merge results. Only the verified default tip or its merge base with the outgoing commit can authorize inherited guarded files on a new branch.
 - `history` (default) keeps the same SHAs, authors, dates, executable bits and merges; `snapshot` adds ONE commit with exactly the source tip's files.
 - `source_owner` defaults to `owner`; `branch` defaults to `source_branch`. Both owners must be allowed. Source and target being the same branch is refused; a missing source branch is refused.
 - Never rewrites the target: a target with commits the source lacks is refused in history mode.

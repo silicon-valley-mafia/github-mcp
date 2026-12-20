@@ -21,6 +21,7 @@ With `extra_sources` also `sources` (read-only remotes `src1`, ...) and `sources
 
 ## Limits and refusals
 
+- Only the opening connection can use or close the session. Reopen after a connection or pinned repository credential change; unbound sessions cannot be adopted.
 - At most 8 sessions at a time per runner (`GIT_MAX_SESSIONS`; `git_branch_transfer` uses a slot while it runs), 2000 MB each (`GIT_SESSION_MAX_MB`; a bigger session is deleted); deleted after 15 idle minutes (`GIT_SESSION_IDLE_MS`); lost when the runner stops or hands over. At the limit the error lists the open sessions and when they expire.
 - The owner (and every `extra_sources` owner) must be allowed. `extra_sources`: at most 5, no repeats. A missing repository is refused (`not found (or the token cannot see it)`).
 - History and file contents load on demand (partial clone); `depth` (1 to 100000) makes it shallower.
