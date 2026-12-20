@@ -183,14 +183,90 @@ test('all attempts must verify, including across part boundaries', async () => {
   assert.deepEqual(result.logs_missing, [3]);
 });
 
-test('drain verified group after deadline, never re-download archived attempts', async t => {
-  let now = 100;
-  t.mock.method(Date, 'now', () => now);
-  const f = fake({ onCommit: () => { now += 90000; } });
-  assert.equal((await f.clean()).deleted_runs, 3);
-  assert.equal((await f.clean()).deleted_runs, 3);
-  assert.equal(f.downloads.length, 3);
-  assert.equal(f.files.size, 2);
+test('runs: lost commit response at hard deadline retains group; reconcile from matching live parts', async t => {
+  let now=100;
+  t.mock.method(Date,'now',()=>now);
+  const f=fake({onCommit:()=>{now+=90000;}});
+  const first=await f.clean();
+  assert.equal(first.done,false);
+  assert.equal(first.deadline_reached,true);
+  assert.equal(first.remaining,3);
+  assert.deepEqual(first.processed_ids,[]);
+  assert.deepEqual(f.events,['commit']);
+  assert.equal((await f.clean()).deleted_runs,3);
+  assert.equal(f.downloads.length,3);
+  assert.equal(f.files.size,2);
+});
+
+test('runs: timeout in read-back cannot authorize delete or reuse a changed ZIP',async t=>{
+  let now=0, expire=true;
+  t.mock.method(Date,'now',()=>now);
+  const f=fake({intercept:async(gh,m,url,b,o)=>{
+    assert.ok(o.signal instanceof AbortSignal);
+    if(expire && url.includes('?ref=saved')) { now=80001; expire=false; }
+    return gh(m,url,b,o);
+  }});
+  const first=await f.clean();
+  assert.equal(first.remaining,3);
+  assert.deepEqual(f.events,['commit','verify']);
+  f.files.set([...f.files.keys()].find(p=>p.endsWith('.zip')),Buffer.from('changed'));
+  assert.equal((await f.clean()).deleted_runs,3);
+  assert.equal(f.downloads.length,6);
+  assert.deepEqual(f.events.slice(2,5),['commit','verify','verify']);
+});
+
+test('runs: hard deadline during second recheck resumes there, not after pending group',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const f=fake({intercept:async(gh,m,url,b,o)=>{
+    if(m==='GET' && url.endsWith('/runs/2'))now=80000;
+    if(m==='DELETE')assert.ok(o.signal instanceof AbortSignal);
+    return gh(m,url,b,o);
+  }});
+  const first=await f.clean();
+  assert.deepEqual(first.processed_ids,[3]);
+  assert.equal(first.remaining,2);
+  const next=await f.clean({below_run_id:first.below_run_id,below_created_at:first.below_created_at});
+  assert.deepEqual(next.processed_ids,[2,1]);
+  assert.deepEqual(f.events.slice(-3),['delete 3','delete 2','delete 1']);
+  assert.equal(f.downloads.length,3);
+});
+
+test('logs_artifacts: retry across 3,001 rows and a split second; fresh keep is global',async()=>{
+  const rows=Array.from({length:3001},(_,i)=>({id:9000-i,status:'completed',run_attempt:1,
+    created_at:new Date(Date.UTC(2026,11,15)-1000*i).toISOString()}));
+  rows[3000].created_at=rows[2999].created_at;
+  rows[3000].id=9900; // older but larger ID, hidden behind the last page
+  const searches=[];
+  const f=fake({intercept:async(gh,m,url,b,o)=>{
+    if(url.includes('/runs?')) {
+      const q=new URLSearchParams(url.split('?')[1]),at=q.get('created'),page=Number(q.get('page'));
+      if(at)searches.push(at);
+      const list=at ? rows.filter(r=>Date.parse(r.created_at)<=Date.parse(at.slice(2))) : rows;
+      return {data:{total_count:list.length,workflow_runs:list.slice((page-1)*50,page*50)}};
+    }
+    if(url.endsWith('/runs/9900'))return {data:rows.at(-1)};
+    if(url.includes('/artifacts?'))return {data:{artifacts:[]}};
+    return gh(m,url,b,o);
+  }});
+  const options={mode:'logs_artifacts',keep_latest:2,retry_run_ids:[9000,9900],backed_attempts:['9000:1','9900:1']};
+  const first=await f.clean(options);
+  assert.equal(first.done,false);
+  assert.deepEqual(first.processed_ids,[]);
+  assert.equal(first.below_run_id,rows[2998].id);
+  rows.unshift({...rows[0],id:10001,created_at:'2026-12-16T00:00:00Z'});
+  const next=await f.clean({...options,below_run_id:first.below_run_id,below_created_at:first.below_created_at});
+  assert.deepEqual(searches,['<='+first.below_created_at]);
+  assert.deepEqual(next.kept,[10001,9000]);
+  assert.deepEqual(next.processed_ids,[9900]);
+  assert.equal(next.deleted_logs,1);
+  assert.equal(next.done,true);
+});
+
+test('repeated Actions listing fails closed before any write',async()=>{
+  const f=fake({intercept:async()=>({data:{total_count:4000,workflow_runs:[{id:7,created_at:'2026-12-15T00:00:00Z'}]}})});
+  await assert.rejects(f.clean({mode:'logs_artifacts'}),/no progress/);
+  assert.deepEqual(f.events,[]);
 });
 
 test('logs_artifacts verifies before deleting artifacts or logs; repeat uses manifests', async () => {

@@ -38,6 +38,14 @@ function run(replies,exit=0,extra={}) {
   return {calls,log:child.stdout};
 }
 
+test('logs-only client keeps the timestamp and ID over empty windows and refuses loops',()=>{
+  const edge={done:false,remaining:0,not_listed:2,below_created_at:'2026-12-01T00:00:00Z',below_run_id:7};
+  const opts={MODE:'logs_artifacts'};
+  const {calls}=run([edge,{}],0,opts);
+  assert.equal(calls[1].below_created_at,edge.below_created_at);
+  assert.equal(calls[1].below_run_id,7);
+  assert.match(run([edge,edge],1,opts).log,/no progress/);
+});
 for(const mode of ['runs','logs_artifacts'])test(`${mode}: retry only unique failed runs after the main pass`,()=>{
   const {calls,log}=run([
     {...failed(987654321,123,123),done:false,below_run_id:110,deleted_runs:3,archived_logs:4,expired_logs:2},
