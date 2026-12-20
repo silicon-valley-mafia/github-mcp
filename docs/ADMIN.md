@@ -41,7 +41,8 @@ Each ON run makes a new passcode and ends every open admin session.
   - **both** (the default): you need the passcode **and** the master password (secret `ADMIN_MASTER_PASSWORD`).
   - **either**: one of the two is enough.
   - See [Login mode](#login-mode) to change it.
-- 5 wrong logins lock the login for 15 minutes.
+- 5 failed logins lock that address (IPv6 /64) for the rest of its 15-minute window. At 50 failures across addresses, wrong attempts receive HTTP 429. Correct credentials still work from an unlocked address; `both` still requires both factors. Admin login and OAuth approval counters are separate. AuthGuard counts refusals without rewriting the admin KV document. If unavailable, counters are local to the Worker instance and can reset when it restarts. The threshold warning contains no addresses or credentials.
+- Admin writes reject a supplied `Origin` other than the Worker origin or a supplied `Sec-Fetch-Site` other than `same-origin` or `none`. The admin interface does not allow cross-origin access. Its forms can submit only to the same origin. GitHub App creation uses a separate authenticated manifest-only page with no password fields and a single-use, 60-second handoff in this tab’s session storage.
 - A session lasts 60 minutes. After that, log in again. The passcode stays the same while the page stays on.
 - **Log out** ends the session at once.
 - The page has two tabs: **Settings** (`/admin`) and **Usage statistics** (`/admin/usage`). One login covers both.
@@ -929,7 +930,7 @@ Run it after changing the page script or its HTML. The page's Content-Security-P
 | Symptom | Cause | Fix |
 |---|---|---|
 | `/admin` answers 404 | The page is off, or the timer ran out. | Run "admin: turn admin page ON". |
-| "too many failed logins" | 5 wrong tries. | Wait 15 minutes. |
+| "too many failed logins" | 5 failures at this address or 50 overall in 15 minutes. | Respect the retry time for a locked address. Correct credentials still work from an unlocked address. |
 | The page shows the login again | The session ended (60 min) or a new ON run happened. | Log in again. |
 | Hand-over: "GitHub answered 403/404" | `MCP_GH_PAT` lacks Actions write, or `GH_REPO` is wrong. | Fix the token permission. Meanwhile, run the hand-over by hand; the error shows the command. |
 | Hand-over: "one per 10 minutes" | One was started recently. | Wait. Check the Actions tab for the new run. |
