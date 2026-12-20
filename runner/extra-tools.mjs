@@ -664,10 +664,13 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         // Never pace or list artifacts between this check and the run-wide DELETE.
         if(stage!=='artifact_delete' && !await unchanged(run))return false;
         if(timeUp()){exhausted=true;return false;}
+        if(a.backup_repo && archiveOptions?.live?.current && archiveOptions.live.current().housekeeping.repo!==a.backup_repo){
+          out.destination_changed=true;exhausted=true;return false;
+        }
         used++;
         try {
           const r=await gh('DELETE',url,undefined,{allow:[404,410],...drainOpts()});
-          if(r.status===404 && sink && stage==='run_delete')gone(run.id);
+
           return r.status<400;
         } catch(e) {
           if(e.status===404 || e.status===410)return false;

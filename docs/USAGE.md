@@ -368,7 +368,8 @@ Deletes old workflow runs of one repository, or only their logs and artifacts.
 | keep_latest | newest runs never touched (default 5; counted over all runs, or over `workflow` when given) |
 | workflow | optional workflow file name or id, e.g. `ci.yml` |
 | dry_run | **default true**: only reports what would go. Pass `false` to delete |
-Both modes require a private backup and verified archives. The scheduled job restricts every batch and retry to the committed ID and attempt snapshot. New completions and reruns wait for the next backup. Each new manifest also contains the run record. The initial and final counts are listing snapshots, not the cumulative distinct processed count. A partial audit result means the call returned but some work was retained; check the target summary for reason counts.
+| archive_logs | Both modes require a private backup and verified logs and metadata. False refuses deletion. |
+| backed_attempts | Scheduled batches and retries only process committed `id:attempt` pairs. New completions and reruns wait for a fresh snapshot. |
 | backup_repo | Optional assertion: must match the runner's configured destination; cannot redirect logs. |
 | max_deletes | delete calls per batch (default 40, max 150) |
 | below_run_id | Continue below this run ID when returned in `logs_artifacts` or in `runs` mode with archiving. |
