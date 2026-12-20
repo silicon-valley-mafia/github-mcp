@@ -27,10 +27,19 @@ export function installStore({file,contents}) {
   fs.writeFileSync(file,contents,{flag:'wx',mode:0o600});
 }
 export function removeStore(file) {
-  for(const name of [file,file+'.lock']) fs.rmSync(name,{force:true,maxRetries:3});
+  // Cleanup must never mask a completed push or the original Git error.
+  for(const name of [file,file+'.lock']) {
+    try { fs.rmSync(name,{force:true,maxRetries:3}); }
+    catch {
+      // Do not log paths, contents or the filesystem exception.
+      try { console.warn('Git credential cleanup deferred to stale sweep'); } catch { /* best effort */ }
+    }
+  }
 }
 
 export async function withGitCredential(root,token,repos,options,execute) {
+  // Includes local commands without credentials and carrier-ref cleanup.
+  sweepGitCredentials(root);
   if(!token || !repos.length) return execute(options);
   if(typeof token!=='string' || /[\r\n\0]/.test(token)) throw Error('Invalid Git credential');
   const paths=new Set();

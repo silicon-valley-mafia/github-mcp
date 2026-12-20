@@ -350,6 +350,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   let lfsPre = null;
   async function lfsArgs() {
     if (lfsPre === null) {
+      sweepGitCredentials(root); // the version probe bypasses withGitCredential
       const v = await exec(["lfs", "version"], { cwd: root, env: { ...childEnvBase(env), HOME: root }, timeoutMs: 10000, runAs }).catch(() => ({ code: 1 }));
       lfsPre = v.code === 0 ? ["-c", "filter.lfs.clean=git-lfs clean -- %f", "-c", "filter.lfs.smudge=git-lfs smudge -- %f",
         "-c", "filter.lfs.process=git-lfs filter-process", "-c", "filter.lfs.required=true"] : [];
@@ -439,6 +440,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_open(a = {}) {
+    sweepGitCredentials(root);
     const owner = String(a.owner || ""), repo = String(a.repo || "");
     if (!NAME_RE.test(owner) || !REPO_RE.test(repo) || repo === "." || repo === "..") refuse("bad owner or repo");
     const allowed = allowedOwners();
