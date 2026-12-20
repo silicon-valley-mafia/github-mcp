@@ -679,6 +679,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
               bad=await changes('HEAD',candidate,'a commit to push',true);
               return !bad;
             });
+          if(!selected && !bad) refuse('git_push: cannot verify guarded tree; nothing pushed');
         } else {
           selected=base;
           bad=await changes('HEAD',base,'a commit to push');

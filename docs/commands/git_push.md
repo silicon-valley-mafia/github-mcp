@@ -54,7 +54,7 @@ Publishing a session's commits (and tags) to a branch on GitHub - all commits of
 - `branch` defaults to the branch checked out in the session (refused on a detached HEAD; then pass `branch`). A missing branch is created.
 - `tags`: at most 50; each must exist in the session.
 - Normal (fast-forward) pushes only; a rejected push (the branch moved) says to `git_run` fetch + merge/rebase and push again; `force_with_lease` needs full access AND the server variable `GIT_FORCE_PUSH=on`.
-- Commits touching `.github/workflows` are refused unless the connection may write workflows. Existing branches use the verified remote target. New branches may inherit guarded files from a verified remote ancestor (up to 50 distinct tips). Unknown default, excess tips or no ancestor means a full tree and history check. Tags also get a tree comparison, including merges. Local tracking refs are not proof.
+- With workflow writes off, an existing branch is checked against its verified remote target. For a new branch, workflow and guarded-code trees must match the default tip or its merge base with the proposed commit, just as for API ref creation. Other branch tips never qualify. If HEAD is absent, the runner tries the API default, then checks the full tree and history if no default can be verified. Tags also get a tree comparison, including merges.
 - Git LFS objects are uploaded first.
 - Nothing new to push (e.g. the commit wasn't made yet): `pushed: false`, `up_to_date: true` and a `note` - not an error. Always run `git_run commit` and `git_push` one after the other, never in the same parallel batch.
 
