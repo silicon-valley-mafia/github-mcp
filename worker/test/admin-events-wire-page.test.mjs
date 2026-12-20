@@ -996,3 +996,32 @@ test("card S12 (piece 8e): settings with a LOWER revision than the one shown are
   assert.equal(c.$("evmsg").innerHTML, '<span class="ok">saved</span>');
   assert.equal(c.run("evD.cfg.branch"), "later"); assert.equal(c.run("evD.cfg.rev"), 3);
 });
+
+test('Older years follows the returned cursor, deduplicates paths and resets on destination change',async()=>{
+  const {env,cookie}=await setup();const c=await card(env,cookie);
+  c.run(`const recent={key:'2026-W01',path:'events/2026/W01.jsonl'},old={key:'2021-W01',path:'events/2021/W01.jsonl'};
+    const cfg={repo:'me/site',branch:'main',identity:'main',rev:2};let urls=[];
+    api=async p=>{urls.push(p);return {s:200,d:p.includes('?')?{cfg,weeks:[recent,old,old],weeks_more:'2017'}:{cfg,weeks:[recent],weeks_more:'2022'}}}`);
+  await c.run('evLoad()');assert.equal(c.$('evyears').hidden,false);
+  await c.$('evyears').onclick();assert.equal(c.run('urls.at(-1)'),'/admin/api/events?years_before=2022');
+  assert.equal((c.$('evweeks').innerHTML.match(/data-evw=/g)||[]).length,2);
+  const pending=c.run('let finish;api=()=>new Promise(r=>finish=r);$("evyears").onclick()');
+  c.run(`api=async()=>({s:200,d:{cfg:{...cfg,repo:'me/new',rev:3},weeks:[]}})`);
+  await c.run('evLoad(true)');c.run('finish({s:200,d:{cfg,weeks:[old]}})');await pending;
+  assert.equal(c.$('evyears').hidden,true);assert.equal(c.$('evweeks').innerHTML,'');
+});
+
+test('same week reopened: late pages, duplicate cursors and changed revisions cannot append',async()=>{
+  const {env,cookie}=await setup();const c=await card(env,cookie);
+  c.run(`const cfg={repo:'me/site',branch:'main',identity:'main',rev:2};const path='events/2026/W01.jsonl';
+    api=async()=>({s:200,d:{cfg,weeks:[]}});const held=[];
+    const send=(i,text,rev=2)=>held[i]({s:200,d:{path,rev,total:2,events:[{text}],more:i<2,next:i<2?'o1':null}})`);
+  await c.run('evLoad()');c.run('api=()=>new Promise(resolve=>held.push(resolve))');
+  const first=c.run('evOpen(path)'),second=c.run('evOpen(path)');
+  c.run('send(1,"new")');await second;c.run('send(0,"obsolete")');await first;
+  assert.equal(c.run('evW.n'),1);assert.doesNotMatch(c.$('evvl').innerHTML,/obsolete/);
+  const more=c.run('evOpen(path,"o1")');await c.run('evOpen(path,"o1")');assert.equal(c.run('held.length'),3);
+  c.run('send(2,"last")');await more;assert.equal(c.run('evW.n'),2);
+  const wrong=c.run('evOpen(path)');c.run('send(3,"wrong",99)');await wrong;
+  assert.equal(c.run('evW.n'),0);assert.equal(c.$('evvl').innerHTML,'');
+});
