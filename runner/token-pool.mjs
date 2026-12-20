@@ -138,6 +138,15 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   const src = (name, kind, token) => ({ name, kind, token, enabled: !!token, reason: token ? null : "not configured",
     login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0, patExpiry: null });
   const sources = [src("primary", "pat", primary)];
+  // Keep the effective kind on the response out-of-band. A quota retry can
+  // use a different credential from the initial choice. Never expose tokens.
+  const responseKinds = new WeakMap();
+  async function fetchWithKind(url, init, kind) {
+    const response = await fetchImpl(url, init);
+    responseKinds.set(response, kind);
+    return response;
+  }
+  const kindOf = (source, token) => source?.kind === "app" || String(token).startsWith("ghs_") ? "app" : "pat";
   if (reservePat) sources.push(src("reserve_pat", "pat", reservePat));
   if (appId || appKey) {
     const a = src("app", "app", "");
@@ -431,6 +440,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     hasReserve() { const t = now(); return switchAt() >= 0 && sources.slice(1).some((s) => usable(s, t)); },
     // fetch wrapper for makeGh: puts the chosen token in, records the rate-limit headers, and repeats a request that
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
+    credentialKind: response => responseKinds.get(response),
     async fetch(url, init = {}) {
       // Live 2026-12-11 (#187 test): POST /graphql names no repository, so a GraphQL ref update for another account's
       // repo went out with the main token ("Could not resolve to a node"). Callers that know the repository send the
@@ -445,7 +455,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         const s = pickFor({ url: route });
         noteExtraTokenUsed(s.name);
         noteRequest(s.name);
-        const res = await fetchImpl(url, await unsign(s, url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + s.token } }));
+        const res = await fetchWithKind(url, await unsign(s, url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + s.token } }), kindOf(s, s.token));
         const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : "";
         observe(s.name, res.headers, res.status, text);
         return res;
@@ -461,7 +471,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         if (rt) {
           if (rt.src) noteExtraTokenUsed(rt.src.name);
           noteRequest(rt.src ? rt.src.name : rt.name);
-          const res = await fetchImpl(url, await unsign(rt.src, url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + rt.token } }));
+          const res = await fetchWithKind(url, await unsign(rt.src, url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + rt.token } }), kindOf(rt.src, rt.token));
           if (rt.src) { const text = res.status === 403 || res.status === 429 ? await res.clone().text().catch(() => "") : ""; observe(rt.src.name, res.headers, res.status, text); }
           else extras.noteReply(rt.name, res.status, res.headers);
           return res;
@@ -474,7 +484,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         const ex = rr ? await extras.resolve({ owner: rr.owner, repo: rr.repo, write: m !== "GET" && m !== "HEAD", noPrimary: !tokenAccess().main }) : null;
         if (ex) {
           noteRequest(ex.name);
-          const res = await fetchImpl(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + ex.token } });
+          const res = await fetchWithKind(url, { ...init, headers: { ...(init.headers || {}), authorization: "Bearer " + ex.token } }, kindOf(null, ex.token));
           extras.noteReply(ex.name, res.status, res.headers);
           return res;
         }
@@ -486,7 +496,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
         else { try { s = restrict(pick()); } catch { return prev; } if (s.name === prev.__src) return prev; }
         const headers = { ...(init.headers || {}), authorization: "Bearer " + s.token };
         noteRequest(s.name);
-        const res = await fetchImpl(url, await unsign(s, url, { ...init, headers }));
+        const res = await fetchWithKind(url, await unsign(s, url, { ...init, headers }), kindOf(s, s.token));
         if (res.status !== 403 && res.status !== 429) { observe(s.name, res.headers, res.status, ""); return res; }
         const text = await res.clone().text().catch(() => "");
         const limited = observe(s.name, res.headers, res.status, text);

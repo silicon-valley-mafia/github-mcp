@@ -30,6 +30,19 @@ function fakeGitHub({ accounts = { P: "alice", B: "alice" }, remaining = {}, ins
   return { fetchImpl, calls, remaining };
 }
 
+test("opt-in REST credential metadata reports the actual App or PAT after fallback", async () => {
+  const g = fakeGitHub();
+  const pool = makeTokenPool({ primary: "P", appId: "999", appKey: PEM, fetchImpl: g.fetchImpl,
+    env: { ALLOWED_OWNERS: "alice" } });
+  await pool.init();
+  const gh = makeGh("P", (u,i) => pool.fetch(u,i), { credentialKind: pool.credentialKind });
+  const get = () => gh("GET", "/repos/o/r", undefined, { includeCredential: true });
+  assert.equal((await get()).credentialKind, "pat");
+  g.remaining.P = 0;
+  assert.deepEqual(await get(), { status: 200, data: { ok: true, by: "APPTOKEN" }, credentialKind: "app" });
+  assert.equal((await gh("GET", "/repos/o/r")).credentialKind, undefined);
+});
+
 test("appJwt is a valid RS256 JWT for the app id, 9 minutes, iat in the past", () => {
   const t = appJwt(12345, PEM, 1_000_000);
   const [h, b, s] = t.split(".");

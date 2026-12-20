@@ -212,7 +212,7 @@ test('manual switch back to a past source repo is honoured',async()=>{
   assert.equal((await f.runner().resolve('logs')).repo,source);
   assert.equal((await f.live.resolve('housekeeping')).repo,next);
 });
-test('installation metadata without push needs successful empty-blob proof; explicit denial never probes',async()=>{
+test('PAT metadata without push needs successful empty-blob proof; explicit denial never probes',async()=>{
   for(const access of ['write','read','denied']) {
     const f=fixture();let probes=0;
     const app=async(method,url,body)=>{
@@ -232,3 +232,41 @@ test('installation metadata without push needs successful empty-blob proof; expl
     assert.equal(probes,access==='denied'?0:access==='write'?2:1);
   }
 });
+
+for(const mode of ['all false','transient probe 404','transient metadata 404','persistent probe 403',
+  'persistent probe 404','persistent metadata 404','PAT fallback','wrong blob SHA']) {
+  test(`App successor verification: ${mode}`,async()=>{
+    const f=fixture(),waits=[];
+    const permissions={admin:false,maintain:false,push:false,triage:false,pull:false};
+    let probes=0,reads=0;
+    const app=async(method,url,body,opts)=>{
+      assert.ok(opts.signal instanceof AbortSignal);
+      assert.equal(opts.includeCredential,true);
+      if(method==='GET') {
+        assert.equal(url,'/repos/'+next);
+        if((++reads===1 && mode==='transient metadata 404') || mode==='persistent metadata 404')
+          return {status:404,credentialKind:'app'};
+        return {status:200,data:{...f.repos.get(next),permissions},credentialKind:'app'};
+      }
+      assert.equal(url,`/repos/${next}/git/blobs`);
+      assert.deepEqual(body,{content:'',encoding:'utf-8'});
+      probes++;
+      if(mode==='persistent probe 403')return {status:403,credentialKind:'app'};
+      if(mode==='persistent probe 404' || (mode==='transient probe 404' && probes<=3))
+        return {status:404,credentialKind:'app'};
+      return {status:201,credentialKind:mode==='PAT fallback'?'pat':'app',
+        data:{sha:mode==='wrong blob SHA'?'wrong':'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'}};
+    };
+    const live=makeRollover({env:f.env,control:f.control,admin:f.admin,credential:role=>role==='logs'?app:f.admin,
+      probePause:async ms=>{waits.push(ms);assert.equal(f.vars.get('LOG_KEEP_REPO'),source);}});
+    const ok=mode==='all false' || mode.startsWith('transient');
+    assert.equal(await live.rotate(source),ok);
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),ok?next:source);
+    assert.equal(live.stats().error,ok?null:'Storage rollover failed; check private repository access and Actions variables');
+    assert.deepEqual(f.creates,['art-3']);
+    assert.equal(probes,mode==='transient probe 404'?5:mode.startsWith('persistent probe')?4:
+      mode==='persistent metadata 404'?0:ok?2:1);
+    assert.deepEqual(waits,mode.startsWith('persistent') || mode==='transient probe 404'?[500,1000,2000]:
+      mode==='transient metadata 404'?[500]:[]);
+  });
+}

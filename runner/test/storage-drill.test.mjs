@@ -57,13 +57,15 @@ function fixture() {
   };
   const writer=async(...args)=>{
     const r=await api(...args);
-    return r.data?.full_name?ok({...r.data,permissions:undefined}):r;
+    const data=r.data?.full_name?{...r.data,permissions:{
+      admin:false,maintain:false,push:false,triage:false,pull:false}}:r.data;
+    return args[3]?.raw?r:{...r,data,credentialKind:'app'};
   };
   const commit=async({owner,repo,files:items})=>{
     for(const f of items)files.set(`${owner}/${repo}/${f.path}`,f.bytes);
     return {commit:'fixture'};
   };
-  const ctx={env,control,admin:api,writer,commit,pass:s=>lines.push(s)};
+  const ctx={env,control,admin:api,writer,commit,probePause:async()=>{},pass:s=>lines.push(s)};
   // Abandon the first call at the plan boundary, never throwing through
   // rotate's rollback handler. Only durable state survives in the next engine.
   const plan=async()=>{
@@ -101,7 +103,7 @@ test('real watch, contention, crash, fresh follower, App probe, history and arch
 for(const failure of ['App','Variables'])test(`retry after ${failure} denial adopts the same successor and reprobes`,async()=>{
   const f=fixture(),writer=f.ctx.writer;
   if(failure==='App') {
-    f.ctx.writer=async(...args)=>args[1]==='/repos/'+repo(2)?{status:404}:writer(...args);
+    f.ctx.writer=async(...args)=>args[1]===`/repos/${repo(2)}/git/blobs`?{status:403,credentialKind:'app'}:writer(...args);
     await assert.rejects(f.plan(),/writer Contents/);
   } else {
     await f.plan();f.expire();
@@ -110,7 +112,10 @@ for(const failure of ['App','Variables'])test(`retry after ${failure} denial ado
   }
   assert.equal((await f.ctx.control({op:'read'})).pending,undefined);
   const id=f.repos.get(repo(2)).id;
-  f.ctx.admin=f.api;f.ctx.writer=writer;f.ctx.env.GITHUB_RUN_ID='56';
+  f.ctx.admin=f.api;f.ctx.env.GITHUB_RUN_ID='56';
+  let left=2;
+  f.ctx.writer=async(...args)=>failure==='App' && args[1]===`/repos/${repo(2)}/git/blobs` && left-- > 0?
+    {status:404,credentialKind:'app'}:writer(...args);
   f.events.length=0;
   await f.plan();
   assert.ok(f.events.some(e=>e.url.endsWith('/git/blobs')));

@@ -154,7 +154,7 @@ export function transientWaitMs(attempt, retryAfter) {
   return attempt === 0 ? 500 : 1500;
 }
 const realSleep = (ms) => new Promise((r) => setTimeout(r, ms));
-export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = ghReadRetries() } = {}) {
+export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = ghReadRetries(), credentialKind } = {}) {
   return async function gh(method, url, body, opts = {}) {
     const headers = {
       authorization: `Bearer ${token}`,
@@ -225,7 +225,9 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text; }
     if (!res.ok && !opts.allow?.includes(res.status)) throw fiveXX(ghError(res.status, data, res.headers));
-    return { status: res.status, data };
+    return { status: res.status, data, ...(opts.includeCredential ?
+      { credentialKind: typeof credentialKind === "function" ? credentialKind(res) :
+        credentialKind ?? (String(token).startsWith("ghs_") ? "app" : "pat") } : {}) };
   };
 }
 // Bug hunt 2026-12-10: update_repository with a bad topic said only "GitHub API 422: Validation Failed" - GitHub's
