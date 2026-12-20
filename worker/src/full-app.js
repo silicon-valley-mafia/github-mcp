@@ -295,9 +295,21 @@ export function ownersOfRepos(repos) {
   if (!Array.isArray(repos) || !repos.length) return null;
   return [...new Set(repos.map((r) => String(r).split("/")[0].toLowerCase()).filter(Boolean))].slice(0, 200);
 }
-export function fullAppHeader(cfg, policy, readOnly = false, owners = null) {
+// Deployment owners are literal logins, never connection glob patterns. Empty denies all.
+export function deploymentOwners(env) {
+  const raw = env.ALLOWED_OWNERS || env.GH_REPO?.split('/')[0] || '';
+  return [...new Set(String(raw).toLowerCase().split(/[\s,]+/).filter(Boolean))];
+}
+export function appOwnerProblem(allowed, args = {}) {
+  const cmd = args.command && catalog().get(String(args.command));
+  const target = cmd && actionOf(args) === 'run' ? accountOf(cmd,args) : null;
+  if ([target,args.account].some(x => x && !allowed.includes(String(x).toLowerCase())))
+    return 'full_app: target account is not in ALLOWED_OWNERS';
+  return null;
+}
+export function fullAppHeader(cfg, policy, readOnly = false, owners = null, allowed = null) {
   if (!cfg || !cfg.on || !policy || policy === "off") return "";
-  return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0, t: policy.tokens ? 1 : 0, ...(owners ? { o: owners } : {}) }));
+  return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0, t: policy.tokens ? 1 : 0, ...(owners ? { o: owners } : {}), ...(allowed ? { deployment: allowed } : {}) }));
 }
 const ownerGlob = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$", "i");
 export function accountVisible(owners, login) {
@@ -310,7 +322,8 @@ export function parseFullAppHeader(h) {
     const p = parseFullAppPolicy({ max_risk: j.r, allow: j.a, deny: j.d, tokens: j.t === 1 });
     if (!p || p === "off") return null;
     const owners = Array.isArray(j.o) ? j.o.filter((x) => typeof x === "string" && x).slice(0, 200) : null;
-    return { app: typeof j.app === "string" ? j.app : "", policy: p, readOnly: j.ro === 1, owners };
+    return { app: typeof j.app === "string" ? j.app : "", policy: p, readOnly: j.ro === 1, owners,
+      ...(j.deployment !== undefined ? {deployment: Array.isArray(j.deployment) ? j.deployment.map(x=>String(x).toLowerCase()) : []} : {}) };
   } catch { return null; }
 }
 export function normFullAppCfg(v) {

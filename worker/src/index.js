@@ -30,7 +30,7 @@ import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader, copyGuardHeader } from "./profiles.js";
-import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos } from "./full-app.js";
+import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos, deploymentOwners, appOwnerProblem } from "./full-app.js";
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
 export async function loadFullAppCfg(env) {
   const cfg = normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null);
@@ -1061,7 +1061,10 @@ async function handleMcp(request, env, ctx) {
   // the runner refuses). Built here only; a client's own x-mcp-* headers are never forwarded.
   if (method === "tools/call" && params && params.name === "full_app") {
     const fa = await loadFullAppCfg(env);
-    const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"), conn ? ownersOfRepos(conn.profile.repos) : null);
+    const allowed = deploymentOwners(env);
+    const problem = appOwnerProblem(allowed, params.arguments || {});
+    if (problem) return tt(`PERMISSION_DENIED: ${problem}`, true);
+    const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"), conn ? ownersOfRepos(conn.profile.repos) : null, allowed);
     if (h) auditExtra = { ...auditExtra, "x-mcp-full-app": h };
   }
   // Trusted identity for Git sessions and idempotency, including wrapped
@@ -1439,9 +1442,12 @@ export function usageQuery(period) {
 // 2026-12-15 App commands page: run one full_app command on the runner as the owner (risk up to 5, no connection
 // limits: the admin page is the owner). The audit log names the connection "admin".
 export async function runnerFullApp(env, args, cfg) {
+  const allowed = deploymentOwners(env);
+  const problem = appOwnerProblem(allowed,args);
+  if (problem) return {error:problem};
   const runner = await getRunner(env);
   if (!runner) { await wake(env).catch(() => {}); return { error: "runner asleep: started it, try again in about a minute" }; }
-  const h = fullAppHeader(cfg, { max_risk: 5, allow: [], deny: [], tokens: true }, false);
+  const h = fullAppHeader(cfg, { max_risk: 5, allow: [], deny: [], tokens: true }, false, null, allowed);
   const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "full_app", arguments: args } });
   // admin Phase 1 (gaAA01 review F1/F2, 2026-12-16): every error after the request went to the runner carries
   // outcome_unknown: true (additive field; the command may have run), and a reply with no result is an error, not "done".

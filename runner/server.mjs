@@ -353,7 +353,7 @@ export const tokenChoiceStats = { user: 0, reserve: 0, refused: 0 };
 
 export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(token), liveStorage, audit = null, queue = null, idem = null, shaper = makeShaper(),
   pager = makePager(undefined, () => (shaper && shaper.config.enabled ? shaper.config.maxChars : 0)),
-  verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null, tally = null, logKeeper = null, storageWatch = null, heartbeat = null, liveLog = null, appTokens = null }) {
+  verbosity = makeVerbosity(), git = null, wikiGit = null, ghcli = null, memory = null, pool = null, callOfficial = null, extras = [], redactor = null, tally = null, logKeeper = null, storageWatch = null, heartbeat = null, liveLog = null, appTokens = null, fullAppOwners = process.env.ALLOWED_OWNERS }) {
   // #83 item 34: every reply is scanned for this server's own secrets (+ secret shapes per REDACT_PATTERNS).
   // #83 item 33: _meta.ifc labels on our own tools' results (official tools are labelled by the official server).
   const ifcL = makeLabeler({ gh });
@@ -373,7 +373,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const urlT = makeUrlTools({ gh, liveStorage });
   Object.assign(tools, urlT.tools);
   // full_app (owner 2026-12-15): any REST command of the full-permission App (admin page -> App commands).
-  const faT = makeFullAppTool({ appTokens });
+  const faT = makeFullAppTool({ appTokens, allowedOwners: fullAppOwners || '' });
   Object.assign(tools, faT.tools);
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
   // #164: its polls are internal area "polling" (default: the reserve App), keeping the caller's token limits.
@@ -592,7 +592,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const liveLog = makeLiveLog({ gh: logsGh, redact: (t) => liveRedactor.redact(t, "live_log"), log: (m) => console.log(m),
     commit: follow('logs',logsGh,({ owner, repo, branch, message, files }) => commitChanges(logsGh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true })) });
   liveLog.start();
-  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, liveStorage, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog, appTokens: extras0 });
+  const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, liveStorage, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog, appTokens: extras0, fullAppOwners: baseOwners.join(',') });
   auditRef = audit;
   // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
