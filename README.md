@@ -86,3 +86,4 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 ## License
 
 [MIT](LICENSE). The official GitHub MCP server that the runner starts is a separate project under its own license.
+Third-party material and attributions: [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
