@@ -1,3 +1,5 @@
+import { BACKSTOP_TITLE, weeklyCompletion, weekStartUTC } from './housekeeping-week.js';
+export { weekStartUTC };
 import {runnerBlocked} from './pc-fallback.js';
 // Weekly housekeeping backstop (2026-12-13). GitHub's own "schedule" trigger for housekeeping.yml did not fire on
 // Sunday 2026-12-13 (no run, no backup commit): a cron is only (re)armed by a push from a user, and the file was last
@@ -8,12 +10,7 @@ import {runnerBlocked} from './pc-fallback.js';
 // Off switch: Worker variable HOUSEKEEPING_BACKSTOP=off. Workflow file: HOUSEKEEPING_WORKFLOW (default housekeeping.yml).
 export const HK_KEY = "housekeeping_backstop";
 const HOUR = 3600e3;
-const DUE_AFTER = 3.5 * HOUR; // Sunday 03:30 UTC
-
-export function weekStartUTC(now) {
-  const d = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()));
-  return d.getTime() - d.getUTCDay() * 24 * HOUR; // getUTCDay(): 0 = Sunday
-}
+const DUE_AFTER = (6 * 24 + 3.5) * HOUR; // Sunday 03:30 UTC
 
 // f: the fetch to use for every call to GitHub. Default: the global fetch, as always. The cron hands in one that counts its calls.
 function gh(env, path, init = {}, f = fetch) {
@@ -31,19 +28,28 @@ export function scheduleTargets(value) {
   return String(value || "").split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#"));
 }
 
-// Returns "off" | "not due" | "done" | "wait" | "no schedule" | "ran" | "dispatched" | "error: ..".
+// Returns "off" | "not due" | "done" | "wait" | "no schedule" | "ran" | "dispatched" | "capped" | "error: ..".
 export async function housekeepingTick(env, now = new Date(), f = fetch) {
   if (String(env.HOUSEKEEPING_BACKSTOP || "on").toLowerCase() === "off") return "off";
-  const ws = weekStartUTC(now);
-  if (now.getTime() < ws + DUE_AFTER) return "not due";
+  let ws = weekStartUTC(now);
+  const due = now.getTime() >= ws + DUE_AFTER;
+  // Never treat a KV outage as a fresh dispatch budget.
+  const st = (await env.STATE.get(HK_KEY, "json")) || {};
+  if (!due) {
+    // Observe late Sunday completions without spending next week's budget before its slot.
+    ws -= 168 * HOUR;
+    if (st.week !== new Date(ws).toISOString().slice(0, 10) || st.done || !st.starts || st.result === 'capped') return 'not due';
+  }
   const week = new Date(ws).toISOString().slice(0, 10);
-  const st = (await env.STATE.get(HK_KEY, "json").catch(() => null)) || {};
+  const configured = Number(env.HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK);
+  const limit = Number.isInteger(configured) && configured >= 1 && configured <= 5 ? configured : 2;
   const current = st.week === week ? st : {};
   // Old versions cached even a dispatch as done. Only trust verified results.
   if (current.done && current.verified_run_id) return "done";
   if (now.getTime() - Date.parse(current.checked_at) < HOUR) return "wait";
   const at = now.toISOString();
   const state = { week, checked_at: at, done: false, dispatch_id: current.dispatch_id,
+    starts: current.starts ?? (current.dispatch_id ? 1 : 0), dispatched_at: current.dispatched_at,
     last: st.last, failed_at: st.failed_at || (st.last && st.checked_at), tries: current.tries || 0 };
   const save = async (result, extra = {}) => {
     await env.STATE.put(HK_KEY, JSON.stringify({ ...state, result, at, ...extra }));
@@ -74,14 +80,21 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
     if (!targets.some(line => line.split("#")[0].trim().split(/\s+/)[3] !== "dry")) return save("no schedule");
 
     const since = Math.max(ws, Date.parse(plan.updated_at) || 0);
-    const created = encodeURIComponent(">=" + new Date(since).toISOString());
+    const created = encodeURIComponent(">=" + new Date(ws).toISOString());
+    const backstops = new Set();
     let pending = false, problem;
     for (let page = 1; page <= 10; page++) {
       const { workflow_runs: runs } = await get(`${workflow}/runs?per_page=100&created=${created}&page=${page}`, "runs");
       if (!Array.isArray(runs)) return fail("runs: invalid response");
       for (const run of runs) {
-        if (!Number.isSafeInteger(run.id) || !(Date.parse(run.created_at) >= since)) continue;
-        if (run.event !== "schedule" && !(run.event === "workflow_dispatch" && run.id === current.dispatch_id)) continue;
+        const time = Date.parse(run.created_at);
+        if (!Number.isSafeInteger(run.id) || !(time >= ws && time < ws + 168 * HOUR)) continue;
+        const tagged = run.event === 'workflow_dispatch' && run.display_title === BACKSTOP_TITLE;
+        if (tagged) backstops.add(run.id);
+        if (time < since) continue;
+        if (run.event !== 'schedule' && !tagged && !(run.event === 'workflow_dispatch' &&
+            (run.id === current.dispatch_id || (!current.dispatch_id && !run.display_title &&
+              time >= Math.floor(Date.parse(current.dispatched_at) / 1000) * 1000)))) continue;
         if (run.status !== "completed") {
           pending = true;
           continue;
@@ -93,26 +106,31 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
         // Step conclusions are available via REST; the Markdown summary isn't.
         const { jobs } = await get(`/actions/runs/${run.id}/attempts/${run.run_attempt}/jobs`, "jobs");
         if (!Array.isArray(jobs)) return fail("jobs: invalid response");
-        for (const job of jobs) {
-          if (job.conclusion !== "success") continue;
-          const marker = job.steps?.find(step => step.conclusion === "success" &&
-            (step.name === "Weekly live complete" || step.name === "Weekly live partial with reasons"));
-          if (marker) return save("ran", { done: true, verified_run_id: run.id, partial: marker.name !== "Weekly live complete" });
-        }
+        const completion = weeklyCompletion(jobs);
+        if (completion) return save('ran', { done: true, verified_run_id: run.id, ...completion });
         problem ??= `weekly run ${run.id}: no full live completion summary`;
       }
       if (runs.length < 100) break;
     }
+    state.starts = Math.max(state.starts, backstops.size);
     if (pending) return save("wait");
+    if (state.starts >= limit || !due) {
+      const message = `${problem || 'weekly completion not verified'}; ${due ? 'weekly backstop limit reached' : 'week ended'} (${state.starts}/${limit} starts)`;
+      if (state.last !== message) failure(message);
+      return save('capped');
+    }
     if (await runnerBlocked(env, wf)) return fail("PC offline");
     const d = await gh(env, `${workflow}/dispatches`, { method: "POST",
-      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { repo: "", dry_run: false }, return_run_details: true }) }, f);
+      body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { repo: "", dry_run: false, backstop: true }, return_run_details: true }) }, f);
     if (d.status !== 200 && d.status !== 204) {
       await d.body?.cancel();
       return fail(`dispatch: GitHub answered ${d.status}`);
     }
-    const { workflow_run_id: id } = await d.json().catch(() => ({}));
-    if (!Number.isSafeInteger(id) || id <= 0) return fail("dispatch: no run ID returned");
+    state.starts++;
+    state.dispatched_at = at;
+    state.dispatch_id = undefined;
+    const id = (await d.json().catch(() => null))?.workflow_run_id;
+    if (!Number.isSafeInteger(id) || id <= 0) return save('dispatched');
     if (problem) failure(problem);
     return save("dispatched", { dispatch_id: id });
   } catch (e) {
