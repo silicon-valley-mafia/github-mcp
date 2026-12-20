@@ -219,7 +219,9 @@ test("gh_run reads the token per call (follows a switch) and scrubs every pool t
   const fs = await import("node:fs"), os = await import("node:os"), path = await import("node:path");
   let current = "ghp_primary_token_123";
   const envs = [];
-  const exec = async (args, o) => { envs.push(o.env.GH_TOKEN); return { code: 0, stdout: "x ghp_primary_token_123 y ghs_app_token_456 z", stderr: "" }; };
+  const exec = async (args, o) => { assert.equal(o.env.GH_TOKEN,undefined);
+    const config=fs.readFileSync(path.join(o.env.GH_CONFIG_DIR,'hosts.yml'),'utf8');
+    envs.push(JSON.parse(config.match(/^ +oauth_token: (.+)$/m)[1])); return { code: 0, stdout: "x ghp_primary_token_123 y ghs_app_token_456 z", stderr: "" }; };
   const c = makeGhCli({ token: () => current, secrets: () => ["ghp_primary_token_123", "ghs_app_token_456"],
     env: { ALLOWED_OWNERS: "me", PATH: "/usr/bin:/bin" }, root: fs.mkdtempSync(path.join(os.tmpdir(), "tp-")), exec });
   const r1 = await c.tools.gh_run({ owner: "me", repo: "r", args: ["release", "list"] });

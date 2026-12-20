@@ -35,12 +35,39 @@ test("release create: files in an empty folder, env fixed to the repo, folder re
   // 2026-12-10: gh repo view (no argument) needs a git remote - origin points at owner/repo, outside the files folder.
   assert.ok(k.env.GIT_DIR && !k.env.GIT_DIR.startsWith(k.env.GIT_WORK_TREE), "git dir is not inside the files folder");
   assert.match(k.gitConfig, /\[remote "origin"\]\n\turl = https:\/\/github\.com\/me\/sandbox\.git\n/);
-  assert.equal(k.env.GH_TOKEN, TOKEN);
+  assert.equal(k.env.GH_TOKEN, undefined);
+  assert.ok(!JSON.stringify(k.env).includes(TOKEN));
+  assert.equal(fs.existsSync(path.join(k.env.GH_CONFIG_DIR,'hosts.yml')),false);
   assert.equal(k.env.GH_HOST, "github.com");
   assert.equal(k.env.GH_PROMPT_DISABLED, "1");
   assert.ok(k.env.GH_CONFIG_DIR.startsWith(root));
   assert.equal(k.env.GITHUB_TOKEN, undefined);
   assert.deepEqual(fs.readdirSync(root), []); // per-call folder deleted
+});
+
+for (const outcome of ['success','failure','throw']) test(`gh config is private and removed on ${outcome}`,async t=>{
+  let snapshot;
+  const {c,root}=rig((argv,{env,cwd})=>{
+    const config=env.GH_CONFIG_DIR, file=path.join(config,'hosts.yml');
+    const contents=fs.readFileSync(file,'utf8');
+    snapshot={file, outside:!file.startsWith(cwd+path.sep),
+      valid:contents.startsWith('github.com:\n') && contents.includes(`oauth_token: ${JSON.stringify(TOKEN)}`),
+      dirMode:fs.statSync(config).mode & 0o777, fileMode:fs.statSync(file).mode & 0o777,
+      clean:!JSON.stringify([argv,env]).includes(TOKEN)};
+    if(outcome==='throw') throw Error('fixture error');
+    return {code:outcome==='success'?0:1,stdout:'',stderr:''};
+  });
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const result=run(c,{args:['issue','list']});
+  if(outcome==='throw') await assert.rejects(result,/CLI execution failed/);
+  else assert.equal((await result).exit_code,outcome==='success'?0:1);
+  assert.ok(snapshot.valid && snapshot.outside && snapshot.clean);
+  if(process.platform!=='win32') {
+    assert.equal(snapshot.dirMode,0o700);
+    assert.equal(snapshot.fileMode,0o600);
+  }
+  assert.equal(fs.existsSync(snapshot.file),false);
+  assert.deepEqual(fs.readdirSync(root),[]);
 });
 
 test("secret set: value only via stdin, scrubbed from output; token scrubbed", async () => {

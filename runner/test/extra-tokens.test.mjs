@@ -264,7 +264,10 @@ test("#176: an accepted token with a GitHub limit below 5,000 gets a warning (st
 test("gh_run uses tokenFor's token for the repository", async () => {
   let seen = null;
   const cli = makeGhCli({ token: "P", env: { ALLOWED_OWNERS: "friend" }, tokenFor: async (o, r, w) => (o === "friend" ? `F:${w}` : null),
-    exec: async (args, o) => { seen = o.env.GH_TOKEN; return { code: 0, stdout: `tok ${o.env.GH_TOKEN}`, stderr: "" }; } });
+    exec: async (args, o) => { assert.equal(o.env.GH_TOKEN,undefined);
+      const config=(await import('node:fs')).readFileSync((await import('node:path')).join(o.env.GH_CONFIG_DIR,'hosts.yml'),'utf8');
+      seen=JSON.parse(config.match(/^ +oauth_token: (.+)$/m)[1]);
+      return { code: 0, stdout: `tok ${seen}`, stderr: "" }; } });
   const r = await cli.tools.gh_run({ owner: "friend", repo: "priv", args: ["issue", "list"] });
   assert.equal(seen, "F:false");
   assert.ok(!r.stdout.includes("F:false"), "the extra token is scrubbed from the output");
