@@ -77,3 +77,29 @@ test('Status displays failure reason and UTC time after recovery too',()=>{
   assert.deepEqual(backstopAlerts(null),[]);
   for(const done of [true,false])assert.match(backstopAlerts({done,last:'dispatch 403',failed_at:'2026-12-20T10:00:00Z'})[0].text,/10:00:00Z: dispatch 403/);
 });
+
+test('blocked event and refresh repeat at one hour, immediately on reason or outcome change',async()=>{
+  const f=await fixture();await f.stage();f.expire();
+  f.io.read=()=>({error:'offline'});
+  await reconcile(f.io);assert.equal(f.events.length,2);
+  f.expire(3599999);await reconcile(f.io);assert.equal(f.events.length,2);
+  f.expire(1);await reconcile(f.io);assert.equal(f.events.length,4);
+  f.io.read=()=>({values:{LOG_KEEP_REPO:next}});f.io.write=()=> 'error: denied';
+  await reconcile(f.io);assert.equal(f.events.length,6);assert.match(f.events[4],/restore/);
+  await reconcile(f.io);assert.equal(f.events.length,6);
+  f.io.read=()=>({values:plan.changes});await reconcile(f.io);
+  assert.equal(f.events.length,8);assert.match(f.events[6],/committed/);
+  assert.equal(f.events.filter(x=>x==='refresh').length,4);
+});
+for(const op of ['commit','fail'])test('late report arriving after newer '+op+' cannot replace last',async()=>{
+  const f=await fixture();f.expire();const {lease}=await f.command({op:'claim',revision:0,source});
+  if(op==='commit')await f.command({op:'plan',lease,plan});
+  await f.command({op,lease,source});const last=f.state().last;f.expire();
+  const result=await lateFailure(f.command,{}, {source,lease:f.lease},()=>{});
+  assert.ok(result.late);assert.deepEqual(result.last,last);assert.ok(f.state().lastLateFailure.at>last.at);
+});
+test('green partial shows each persistent reason count; cap remains a warning',()=>{
+  const [a]=backstopAlerts({done:true,partial:true,reason_counts:{'metadata:timeout':2,'run_delete:http_403':1}});
+  assert.equal(a.level,'warn');assert.match(a.text,/partial.*metadata:timeout: 2.*run_delete:http_403: 1/);
+  assert.equal(backstopAlerts({done:false,result:'capped',failed_at:'2026-12-20T01:00Z',last:'weekly backstop limit reached'})[0].level,'warn');
+});
