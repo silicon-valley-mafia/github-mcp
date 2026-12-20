@@ -19,7 +19,7 @@ globalThis.fetch=async(_,init)=>{
   if(name==='wake_runner')return reply({});
   if(name==='github_api')return reply(a.path.includes('/actions/')?{workflow_runs:[]}:{private:true});
   if(name!=='actions_cleanup')throw Error('unexpected tool');
-  if(a.dry_run && process.env.DRY_RUN==='false')return reply({archive_version:2,allow_unarchived:true});
+  if(a.dry_run && process.env.DRY_RUN==='false')return reply({archive_version:2,metadata_scope:true});
   console.error('ARGS:'+JSON.stringify(a));
   const d=replies[index++]||{error:'unexpected batch'};
   if(d.error)return reply(d.error,true);
@@ -119,7 +119,7 @@ test('artifact-list and artifact-delete failures identify the run and leave its 
       if(method===failOn)throw Object.assign(Error('failed'),{status:500});
       return {data:{artifacts:[{id:1001}]}};
     };
-    const r=await makeExtraTools({gh,sleep:async()=>{}}).actions_cleanup({owner:'me',repo:'source',
+    const r=await makeExtraTools({gh,resolveArchive:async()=>null,sleep:async()=>{}}).actions_cleanup({owner:'me',repo:'source',
       confirm:'me/source',keep_latest:0,mode:'logs_artifacts',archive_logs:false,dry_run:false});
     assert.deepEqual(r.errored,[77]);
     assert.ok(!calls.some(url=>url.endsWith('/logs')));
@@ -141,7 +141,7 @@ test('tool filtering cannot broaden retention or cross into an adjacent run',asy
     if(method==='DELETE') {deleted.push(url);throw Object.assign(Error('transient'),{status:502});}
     throw Error('unexpected request');
   };
-  const tool=makeExtraTools({gh,sleep:async()=>{}}).actions_cleanup;
+  const tool=makeExtraTools({gh,resolveArchive:async()=>null,sleep:async()=>{}}).actions_cleanup;
   const args={owner:'me',repo:'source',confirm:'me/source',keep_latest:1,dry_run:false,archive_logs:false,max_deletes:100};
   for(const ids of [[],[0],[1.5],['5'],Array(51).fill(1)])await assert.rejects(tool({...args,retry_run_ids:ids}),/retry_run_ids/);
   const result=await tool({...args,retry_run_ids:[55,54,500,11]});
@@ -167,6 +167,19 @@ test('schedule runs subsequent targets and propagates only actual client failure
           REPLIES:JSON.stringify(replies)}});
       assert.equal(child.status,exit,child.stdout+child.stderr);
       assert.match(child.stdout,/2 target\(s\)/);
+      assert.ok(child.stdout.includes('failed: '+(exit?2:0)));
       if(!exit)assert.equal(child.stdout.match(/continues next run/g).length,2);
     }
   });
+
+test('partial retries aggregate only safe reason counts and distinct processed IDs',()=>{
+  const {log}=run([{...failed(123,456),processed_ids:[123,456,789],failure_reasons:{123:'log_download:http_502',456:'private-fixture'}},
+    {...failed(123,456),total_runs:19,processed_ids:[123,456]}],1);
+  assert.match(log,/initial snapshot: 22/);assert.match(log,/final snapshot: 19/);
+  assert.match(log,/distinct runs processed: 3/);assert.match(log,/persistent log_download:http_502: 1/);
+  assert.match(log,/persistent unknown: 1/);assert.doesNotMatch(log,/private-fixture/);
+});
+test('destination change stops the job before another destructive batch',()=>{
+  const {calls,log}=run([{destination_changed:true,done:false}],1);
+  assert.equal(calls.length,1);assert.match(log,/destination_changed/);
+});

@@ -24,8 +24,7 @@ export async function archiveTarget(gh, args, live) {
   if (!target && (process.env.HOUSEKEEPING_BACKUP_REPO || process.env.LOG_KEEP_REPO) && args.archive_logs!==false)
     throw new Error('Expected backup owner/repo');
   if (!target || args.archive_logs === false) {
-    if (args.archive_logs !== true && process.env.HOUSEKEEPING_ALLOW_UNARCHIVED === 'on') return null;
-    throw new Error('Deletion refused: both cleanup modes require a private backup repository and archive_logs enabled. Only the owner can enable HOUSEKEEPING_ALLOW_UNARCHIVED=on (deletes logs without a copy).');
+    throw new Error('Deletion refused: both cleanup modes require a private backup repository and archive_logs enabled.');
   }
   const [owner, repo] = target.split('/');
   checkRepo(owner, repo);

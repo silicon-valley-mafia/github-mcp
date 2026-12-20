@@ -54,7 +54,7 @@ function fake({ failures = {}, limit, corrupt, publicRepo, changed, rejectCommit
     onCommit?.();
     return { commit: 'saved' };
   };
-  const tools = makeExtraTools({ gh, sleep, archiveOptions: { limit, commit } });
+  const tools = makeExtraTools({ gh, sleep, archiveOptions: { limit, commit },resolveArchive:arguments[0]?.resolveArchive });
   return { clean: opts => tools.actions_cleanup({ ...args, ...opts }), events, rows, files, downloads };
 }
 
@@ -107,7 +107,7 @@ test('known archive runs across five groups use one resolution and one listing p
   const calls={resolve:0,current:0,old:0,lists:0,downloads:0};
   const runs=Array.from({length:60},(_,i)=>({id:i+1,status:'completed',created_at:'2026-12-01',run_attempt:1}));
   const part='e'.repeat(40);
-  const bytes=Buffer.from(runs.map(r=>JSON.stringify({run_id:r.id,run_attempt:1,part_blob_sha:part,logs:'expired'})).join('\n'));
+  const bytes=Buffer.from(runs.map(r=>JSON.stringify({run_id:r.id,run_attempt:1,record:r,part_blob_sha:part,logs:'expired'})).join('\n'));
   const live={resolve:async()=>{calls.resolve++;return {repo:'me/new',old:['me/old']};}};
   const gh=async(method,url)=>{
     if(url.includes('/runs?'))return {data:{workflow_runs:runs,total_count:runs.length}};
@@ -368,8 +368,9 @@ for (const failures of [2, 3]) {
       globalThis.fetch = async (_, init) => {
         const { name, arguments: args } = JSON.parse(init.body).params;
         let data = {};
+        if(name==='github_api')data=args.path.includes('/actions/')?{workflow_runs:[]}:{private:true};
         if (name === 'actions_cleanup') {
-          if (args.dry_run) data = { allow_unarchived: true };
+          if (args.dry_run) data = { archive_version:2,metadata_scope:true };
           else {
             console.log('CALL:' + JSON.stringify(args));
             const cold = ++calls <= ${failures};
@@ -384,7 +385,7 @@ for (const failures of [2, 3]) {
     `;
     const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], {
       encoding: 'utf8', timeout: 10000,
-      env: { WORKER_URL: 'https://example.invalid', TARGET: 'me/src', MCP_KEY: 'test-only-placeholder', DRY_RUN: 'false', RETRY_MS: '1' },
+      env: { BACKUP_REPO:'me/store', WORKER_URL: 'https://example.invalid', TARGET: 'me/src', MCP_KEY: 'test-only-placeholder', DRY_RUN: 'false', RETRY_MS: '1' },
     });
     const calls = child.stdout.split('\n').filter(line => line.startsWith('CALL:'));
     assert.equal(calls.length, 3, child.stderr);

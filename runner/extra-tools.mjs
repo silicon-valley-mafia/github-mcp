@@ -319,7 +319,7 @@ export const EXTRA_TOOLS = [
       keep_latest: num("Newest runs to keep untouched (default 5, counted over all runs or the chosen workflow)"),
       workflow: str("Optional: only runs of this workflow file name or id (e.g. ci.yml)"),
       dry_run: bool("Only report (default true); pass false to delete"),
-      archive_logs: bool("Verify all attempts before deletion (default on). False requires HOUSEKEEPING_ALLOW_UNARCHIVED=on and deletes logs without a copy"),
+      archive_logs: bool("Verify logs and metadata before deletion (default on). False refuses deletion."),
       backup_repo: str("Require this exact deployment backup owner/repo"),
       max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
       below_run_id: num("Continue below this run ID when returned in logs_artifacts or in runs mode with archiving"),
@@ -401,7 +401,7 @@ const restNote = (what) => `GitHub's GraphQL ref write failed with a server erro
 
 // ---------- implementations ----------
 const GAP_MS = 600; // between delete calls (GitHub asks for spacing between writes)
-export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
+export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarget, sleep = (ms) => new Promise((r) => setTimeout(r, ms)) }) {
   return {
     async read_blob(a) {
       checkRepo(a.owner, a.repo);
@@ -606,7 +606,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       };
       let sink;
       if(!dry || a.archive_logs===true) {
-        try { sink=await archiveTarget(gh,a,archiveOptions?.live); }
+        try { sink=await resolveArchive(gh,a,archiveOptions?.live); }
         catch(e) {
           if(e.code!=='destination_changed')throw e;
           return {...out,done:false,destination_changed:true};
@@ -614,7 +614,7 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       }
       if (dry) {
         if (sink) Object.assign(out,{archive_ready:true,archive_version:2,metadata_scope:true});
-        if (a.archive_logs === false) out.allow_unarchived = process.env.HOUSEKEEPING_ALLOW_UNARCHIVED === 'on';
+        if (a.archive_logs === false) out.allow_unarchived = false;
         out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
         out.done = !unseen;
         if (unseen) { out.not_listed = unseen; out.next = `${unseen} older runs were not listed in this call (limit 3000); delete these first, then call again`; }

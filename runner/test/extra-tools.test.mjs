@@ -2,12 +2,12 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import zlib from "node:zlib";
 import { gitBlobSha, sha256, CUSTOM_TOOLS } from "../aggregator.mjs";
-import { EXTRA_TOOLS, makeExtraTools, untar } from "../extra-tools.mjs";
+import { EXTRA_TOOLS, makeExtraTools as createTools, untar } from "../extra-tools.mjs";
 import { addExtraTools, buildHandler } from "../server.mjs";
 
 process.env.ALLOWED_OWNERS = "me";
-// These legacy cleanup fixtures exercise the explicit owner opt-out; default refusal is tested separately.
-process.env.HOUSEKEEPING_ALLOW_UNARCHIVED = 'on';
+// Unit-test the drain in isolation. Archive integration has dedicated tests.
+const makeExtraTools=options=>createTools({...options,resolveArchive:async()=>null});
 delete process.env.HOUSEKEEPING_BACKUP_REPO; delete process.env.LOG_KEEP_REPO;
 
 // Fake GitHub: routes = [[method, regex, handler(url, body, opts)]]; unknown calls fail like a 404.
