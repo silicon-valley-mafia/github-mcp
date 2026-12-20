@@ -179,6 +179,10 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
   const base=registry(env,roles), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
   const mode=String(env.STORAGE_ROLLOVER||'auto').toLowerCase();
   let state={moves:[]}, alert=null, handover=false;
+  const rawCap=drill?'':String(env.STORAGE_ROLLOVER_MAX_CREATES??'').trim();
+  const maxCreates=/^[1-5]$/.test(rawCap)?Number(rawCap):1;
+  if(rawCap && !/^[1-5]$/.test(rawCap))log('Warning: invalid STORAGE_ROLLOVER_MAX_CREATES; expected 1-5, using 1');
+  const deploymentTag=`github-mcp rollover / deployment ${env.GITHUB_REPOSITORY_ID || env.GITHUB_REPOSITORY}`;
   const minutes=Number(env.STORAGE_VIEW_MIN);
   const ttl=(Number.isInteger(minutes)&&minutes>=1&&minutes<=360?minutes:10)*60000;
   let view=base,expires=0,flight,epoch=0;
@@ -254,7 +258,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
   };
   async function rotate(source) {
     if(mode!=='auto' || !validRepo(source)) return false;
-    let lease,plan,committing=false;
+    let lease,plan,committing=false,writerRetry,creates=0;
     const step=async(op,extra={})=>{
       const r=await control({op,lease,...extra});
       check(!r.stale,'storage leader expired');
@@ -272,7 +276,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       const snapshot=await refresh();
       const group=keys.filter(k=>eq(snapshot[k].repo,source));
       if(!group.length && !state.pending) return false;
-      const claim=await step('claim',{revision:state.revision});
+      const claim=await step('claim',{revision:state.revision,...(!drill && {source})});
       if(claim.busy)return false;
       lease=claim.lease;
       check(lease,'storage lock missing');
@@ -308,36 +312,44 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         const info=(await admin('GET','/repos/'+source)).data;
         check(eq(info.full_name,source) && info.private===true,'source not private');
         let next,lastSkipped;
+        const retry=drill?null:claim.writerRetry;
+        const patOnly=!drill && !(env.GH_APP_ID && env.GH_APP_PRIVATE_KEY &&
+          parseRunnerSetting('TOKEN_RESERVE_SWITCH_AT',env.TOKEN_RESERVE_SWITCH_AT).value>=0 &&
+          group.some(role=>role==='logs' || (role==='audit' && !env.AUDIT_LOG_TOKEN)));
         for(let i=1;i<=(drill?1:20);i++) {
           const candidate=stem+'-'+(Number(suffix||0)+i),full=owner+'/'+candidate;
           check(validRepo(full),'invalid successor name');
+          // Retry only the failed successor, even if a lower number is now free.
+          if(retry && !eq(full,retry.repo))continue;
           if(used.some(r=>eq(r,full)) || eq(full,env.GITHUB_REPOSITORY))continue;
           let r=await admin('GET','/repos/'+full,undefined,{allow:[404]});
-          if(r.status===404) {
-            if(retryable.has(full.toLowerCase()))continue;
+          const creating=r.status===404;
+          if(creating) {
+            if(retry || retryable.has(full.toLowerCase()) || creates>=maxCreates)continue;
             const org=info.owner?.type==='Organization';
             check(org || eq((await admin('GET','/user')).data.login,owner),'wrong creation account');
             await step('renew');
+            creates++;
             r=await admin('POST',org?`/orgs/${owner}/repos`:'/user/repos',
-              {name:candidate,private:true,auto_init:true},{signal:AbortSignal.timeout(20000)});
+              {name:candidate,private:true,auto_init:true,...(patOnly && {description:deploymentTag})},{signal:AbortSignal.timeout(20000)});
           }
           const d=(await admin('GET','/repos/'+full)).data;
+          if(retry)check(d.id===retry.id && d.description===deploymentTag,'successor identity changed');
+          if(creating && r.data?.id)check(d.id===r.data.id,'created successor identity changed');
           if(!eq(d.full_name,full)||!d.private||d.visibility!=='private'||d.archived||d.disabled||
             !Number.isFinite(d.size)||d.size>64)continue;
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
           if(!Array.isArray(listing.data)||listing.data.length!==1||
             listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
-          // The deployment PAT screens even a new candidate. Role PATs can
-          // reject an existing candidate, but must not trigger repeated creation.
+          // The deployment PAT screens each candidate before the role checks.
           const checks=group.map(role=>[role,writersFor(role)]);
           const hasApp=checks.some(([,writers])=>writers.some(w=>w.pin));
-          let screening=true;
+          if(patOnly && (creating || retry))writerRetry={repo:full,id:d.id};
           try {
             await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
-            screening=false;
             for(const [role,writers] of checks)await verifyWriter(role,full,true,writers);
           } catch(e) {
-            if(hasApp || (!screening && r.status===201) || !(e instanceof WriterFailure && e.skipCandidate))throw e;
+            if(hasApp || creating || retry || !(e instanceof WriterFailure && e.skipCandidate))throw e;
             lastSkipped=e;
             continue;
           }
@@ -388,6 +400,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
       notify('rotated');return true;
     } catch(e) {
       alert=e instanceof WriterFailure?e.message:'Storage rollover failed; check private repository access and Actions variables';
+      const failedWriter=e instanceof WriterFailure && writerRetry;
+      if(failedWriter)alert+=`; grant write access to ${writerRetry.repo} for ${e.kind}`;
       if(lease && !committing) {
         let rolledBack=true;
         for(const [key,value] of Object.entries(plan?.changes||{}).reverse()) {
@@ -397,7 +411,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
             else if(found!==plan.vars[key])rolledBack=false;
           } catch {rolledBack=false;}
         }
-        await step('fail',{source,rolledBack}).catch(()=>{});
+        await step('fail',{source,rolledBack,...(failedWriter && {writerRetry})}).catch(()=>{});
       }
       invalidate();
       notify('failed');return false;

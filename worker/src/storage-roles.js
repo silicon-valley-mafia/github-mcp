@@ -49,6 +49,7 @@ export async function coordinate(storage,b,now=Date.now()) {
       s.plan=b.plan;
     } else if (b.op==='commit' && s.plan) {
       const {source,next,after}=s.plan;
+      if(s.writerRetries)delete s.writerRetries[source.toLowerCase()];
       s.moves.push({source,next,after});
       s.moves=s.moves.slice(-32);
       s.last={source,next,at:now,ok:true};
@@ -61,6 +62,13 @@ export async function coordinate(storage,b,now=Date.now()) {
       delete s.lease;
     } else if (b.op==='fail') {
       s.last={source:s.plan?.source||b.source,at:now,ok:false};
+      // A failed writer check can precede plan storage. Keep only the identity,
+      // never credentials, and never expose the candidate as a published move.
+      if(validRepo(s.last.source) && validRepo(b.writerRetry?.repo) &&
+        Number.isSafeInteger(b.writerRetry.id) && b.writerRetry.id>0) {
+        s.writerRetries??={};
+        s.writerRetries[s.last.source.toLowerCase()]={repo:b.writerRetry.repo,id:b.writerRetry.id};
+      }
       if (b.rolledBack && s.plan) {
         // A runner starting during compensation may have used the successor.
         // Keep it for reads only, never as evidence authorizing a redirect.
@@ -74,6 +82,7 @@ export async function coordinate(storage,b,now=Date.now()) {
     } else if (b.op!=='renew') return {stale:true};
     s.until=s.lease ? now+120000 : 0;
     await tx.put('rollover',s);
-    return {...view(),lease:s.lease,plan:s.plan};
+    const retry=b.op==='claim' && validRepo(b.source) && s.writerRetries?.[b.source.toLowerCase()];
+    return {...view(),lease:s.lease,plan:s.plan,...(retry?{writerRetry:retry}:{})};
   });
 }
