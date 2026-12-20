@@ -1,7 +1,6 @@
-import {roles,registry,historyKey,eq,unique,validRepo} from '../worker/src/storage-roles.js';
+import {roles as productionRoles,drillRole,registry,historyKey as productionHistory,eq,unique,validRepo} from '../worker/src/storage-roles.js';
 
 const check=(ok,message)=>{if(!ok) throw Error(message);};
-const keys=Object.keys(roles);
 export const sizeFailure=e=>[403,413,422,507].includes(e?.status) &&
   !/rate limit|file size|single file/i.test(e.message) &&
   /repository (?:is )?too large|repository size|exceed(?:ed|s)?.{0,30}(?:storage quota|repository limit)|storage quota exceeded/i.test(e.message);
@@ -18,14 +17,16 @@ export function resolveRoles(base,state,history={}) {
   }
   return view;
 }
-export function workerControl(env,fetchImpl=fetch) {
+export function workerControl(env,fetchImpl=fetch,drill=false) {
   return async body=>{
-    const r=await fetchImpl(env.WORKER_URL.replace(/\/+$/,'')+'/runner/storage',{
+    const r=await fetchImpl(env.WORKER_URL.replace(/\/+$/,'')+(drill?'/runner/storage/drill':'/runner/storage'),{
       method:'POST',redirect:'error',signal:AbortSignal.timeout(10000),
       headers:{'content-type':'application/json','x-runner-key':env.RUNNER_KEY},body:JSON.stringify(body)
     });
     check(r.ok,'storage coordinator unavailable');
-    return r.json();
+    const result=await r.json();
+    if(drill)check(result.drill===true,'isolated drill coordinator unavailable');
+    return result;
   };
 }
 // Installation tokens can omit permissions. A loose empty blob proves Contents
@@ -36,8 +37,10 @@ async function writableRepo(client,full,d) {
   const probe=await client('POST',`/repos/${full}/git/blobs`,{content:'',encoding:'utf-8'});
   return probe.status===201 && probe.data?.sha==='e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
 }
-export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now}) {
-  const base=registry(env), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
+export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false}) {
+  const roles=drill?drillRole:productionRoles,keys=Object.keys(roles);
+  const historyKey=drill?()=> 'STORAGE_DRILL_REPO_OLD':productionHistory;
+  const base=registry(env,roles), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
   const mode=String(env.STORAGE_ROLLOVER||'auto').toLowerCase();
   let state={moves:[]}, alert=null, handover=false;
   const minutes=Number(env.STORAGE_VIEW_MIN);
@@ -82,8 +85,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         const rolledBack=names.some(n=>eq(n,d.repo));
         if(rolledBack) {
           const value=await read(roles[role]);
-          const actual=registry({...env,[roles[role]]:value||'',LOG_KEEP_REPO:await read('LOG_KEEP_REPO'),
-            [historyKey(role)]:await read(historyKey(role))})[role];
+          const actual=registry({...env,[roles[role]]:value||'',LOG_KEEP_REPO:drill?'':await read('LOG_KEEP_REPO'),
+            [historyKey(role)]:await read(historyKey(role))},roles)[role];
           if(actual.repo)Object.assign(d,actual);
         }
         resolved[role]={...d,old:unique([...d.old,...names]).filter(n=>!eq(n,d.repo))};
@@ -156,7 +159,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         const info=(await admin('GET','/repos/'+source)).data;
         check(eq(info.full_name,source) && info.private===true,'source not private');
         let next;
-        for(let i=1;i<=20;i++) {
+        for(let i=1;i<=(drill?1:20);i++) {
           const candidate=stem+'-'+(Number(suffix||0)+i),full=owner+'/'+candidate;
           check(validRepo(full),'invalid successor name');
           if(used.some(r=>eq(r,full)) || eq(full,env.GITHUB_REPOSITORY))continue;

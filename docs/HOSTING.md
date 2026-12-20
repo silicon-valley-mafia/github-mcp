@@ -183,6 +183,12 @@ Soft thresholds report `archive_due` and are capped at the hard settings. There 
 Bodies are limited to 2,048 bytes. Pages hold at most 128 records and 256 KiB. Waking reads metadata and the two sequence endpoints, not all queued bodies. Workers Free quotas are shared across objects. The local PC probe restarts workerd on the same state directory and checks persistence, retry, release and SQL cursor reads with 1,000 waiting records.
 ## Hosted storage rollover
 
+### Opt-in hosted proof
+
+`ops: storage rollover drill` runs on main by dispatch or at 06:17 UTC on day 1 of each month, only with `STORAGE_DRILL_ENABLED=on`. One Actions job (10 minutes maximum) uses the hosted runner modules and the deployed Worker's runner-key-only `/runner/storage/drill` route. The separate `storage-rollover-drill` WakeLock uses the normal coordinator, without production broadcasts. Only the drill watch forces full at 0 MB. Neither the serving registry nor PC routing changes.
+
+The job writes synthetic markers with the log commit helper, checks a competing claim, exits the leader after the private auto-initialized successor plan is stored, waits 125 seconds for the 120-second lease and starts a fresh process. PASS lines cover variable read-back, follower writes, historical log lookup and archival. Only the latest two numbered repositories stay active; earlier deployment-tagged private repositories are archived, never deleted. See [owner setup](OWNER-SETUP.md#storage-drill) for permissions.
+
 The runner groups `AUDIT_LOG_REPO`, `LOG_KEEP_REPO`, `HOUSEKEEPING_BACKUP_REPO`, `FETCH_URL_REPO` and `PC_INBOX_REPO` by repository, ignoring case. Housekeeping and the PC pointer default to logs. The download default is a repository name under the first allowed owner. Previous destinations are comma-separated, newest first: `AUDIT_LOG_REPOS_OLD` (maximum 5), `LOG_KEEP_REPO_OLD`, `HOUSEKEEPING_BACKUP_REPO_OLD`, `FETCH_URL_REPO_OLD`, `PC_INBOX_REPO_OLD`. Retain read access.
 
 Role-based archive discovery adds up to 3 variable pages of 100 and 1 coordinator read to the 36 publication calls (40 total). Fixed targets and sealed retries skip discovery. Server → Repos can request the same rotation before the full threshold. Commit and failure broadcasts invalidate live runner caches and recheck audit and log privacy immediately. Unreachable runners rely on normal refresh. After rollback, the coordinator remembers possible successor writes as per-role orphan history for monitoring and duplicate checks, not as redirects.

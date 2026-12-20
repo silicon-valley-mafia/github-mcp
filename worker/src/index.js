@@ -1568,14 +1568,18 @@ export default {
         return pcError(null);
       }
       if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path, ctx); // F3
-      if (path==='/runner/storage' && request.method==='POST') {
+      if ((path==='/runner/storage' || path==='/runner/storage/drill') && request.method==='POST') {
         if (!(await runnerKeyOk(request,env))) return json({error:'unauthorized'},401);
         if (!env.WAKE_LOCK) return json({error:'storage lock unavailable'},503);
         const body=await request.text();
         if(body.length>64000)return json({error:'too large'},413);
         const {op}=JSON.parse(body);
-        const stub=env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName('storage-rollover'));
+        const drill=path==='/runner/storage/drill';
+        const stub=env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName(drill?'storage-rollover-drill':'storage-rollover'));
         const result=await (await stub.fetch('https://lock/storage',{method:'POST',body})).json();
+        // Same coordinator implementation, separate lease, history and plan.
+        // Do not broadcast, hand over or invalidate a real writer during a drill.
+        if(drill)return json({...result,drill:true});
         if (!result.stale && (op==='commit'||op==='fail')) {
           ctx.waitUntil(Promise.allSettled(['a','b'].map(layer=>storageCall(env,'refresh',null,null,layer))));
           ctx.waitUntil(storageEvent(env,op==='commit'?'Storage rollover completed; runner handover requested':'Storage rollover failed; check storage status').catch(()=>{}));
