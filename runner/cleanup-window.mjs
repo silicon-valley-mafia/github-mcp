@@ -10,7 +10,7 @@ export async function cleanupWindow(getPage, keep, below, created) {
   const cursor = paired && {created_at:created,id:below};
   async function scan(boundary, prefixOnly=false) {
     // Created searches are limited to 1,000 results. Never request page 21.
-    const cap=boundary ? 20 : 60, seen=new Map();
+    const cap=boundary ? 20 : prefixOnly ? 120 : 60, seen=new Map();
     let total, more=false;
     for(let page=1; page<=cap; page++) {
       const {data}=await getPage(page,boundary);
@@ -46,10 +46,10 @@ export async function cleanupWindow(getPage, keep, below, created) {
     return {rows,unseen:more ? Math.max(1,(total||seen.size)-rows.length) : 0};
   }
   // Recompute keep on the original workflow, NEVER on the narrowed search.
-  const prefix=paired && keep ? await scan(null,true) : null;
   const {rows,unseen}=await scan(created);
+  const prefix=keep && (paired || (unseen && rows.length<keep)) ? await scan(null,true) : null;
   const kept=(prefix?.rows ?? rows).slice(0,keep);
-  if((prefix?.unseen || (!paired && unseen)) && kept.length<keep) stalled();
+  if(prefix?.unseen && kept.length<keep) stalled();
   const fence=kept.at(-1);
   const older=paired ? rows.filter(r=>newest(r,cursor)>0 && (!keep ||
     (kept.length===keep && newest(r,fence)>0 && !kept.some(k=>k.id===r.id)))) : rows.slice(keep);
@@ -76,5 +76,5 @@ export function cleanupIO(transport,until) {
   const request=(method,path,body,options={})=>wait(()=>transport(method,path,body,{
     ...options,signal:options.signal ? AbortSignal.any([signal,options.signal]) : signal
   }));
-  return {signal,expired,wait,request};
+  return {signal,until,expired,wait,request};
 }

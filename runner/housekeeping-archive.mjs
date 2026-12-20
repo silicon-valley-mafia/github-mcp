@@ -239,7 +239,7 @@ async function persist(gh, sink, dir, entries, rows, commit, io) {
   // gh is deadline-fenced, including every commitChanges retry. A lost ref
   // response never releases pending runs: next call re-lists the live branch
   // and verifies manifest bytes and the sibling ZIP blob ID in archived().
-  const write = () => commit(gh, { ...sink, signal:io?.signal, message: `Archive ${rows.length} Actions log records`, build: async head => {
+  const write = () => commit(gh, { ...sink, signal:io?.signal, until:io?.until, message: `Archive ${rows.length} Actions log records`, build: async head => {
     const names = await directory(gh, sink, dir, head);
     let n = 1;
     for (const name of names.keys()) {

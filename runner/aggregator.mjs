@@ -487,7 +487,7 @@ export function checkMessage(message) {
   }
 }
 
-export async function commitChanges(gh, { owner, repo, branch, message, build, expectedHead, attempts = 4, dryRun = false, plan = null, skipUnchanged = false }) {
+export async function commitChanges(gh, { owner, repo, branch, message, build, signal, until, expectedHead, attempts = 4, dryRun = false, plan = null, skipUnchanged = false }) {
   if (!branch || /[\s~^:?*[\\]|\.\.|^\/|\/$|@\{/.test(branch)) throw new Error("bad branch name");
   checkMessage(message);
   const planned = plan ? parsePlan(plan) : null;
@@ -502,7 +502,8 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, e
   const viaGit = async (bufs) => {
     const p = bigBlobPusher();
     if (!p) throw new Error("file too large for GitHub's REST blob API and no git pusher is set up");
-    const c = await p({ owner, repo, blobs: bufs });
+    signal?.throwIfAborted();
+    const c = await p({ owner, repo, blobs: bufs, ...(signal ? {signal,until} : {}) });
     carriers.push(c);
     for (const b of bufs) carried.add(gitBlobSha(b));
   };

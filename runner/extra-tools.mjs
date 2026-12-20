@@ -732,7 +732,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         // Do not advance over an unverified, interrupted or partially drained run.
         const edge=out.remaining ? byId.get(last) : runs.at(-1);
         continuation(out,edge || (paired ? {id:below,created_at:a.below_created_at} : null));
-        if(timeUp())out.deadline_reached=true;
+        if(timeUp() || Date.now()>=deadline)out.deadline_reached=true;
       }
       return out;
     },

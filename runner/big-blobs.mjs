@@ -39,12 +39,17 @@ export function makeGitBlobPusher({ token, exec = spawnGit, root = path.join(scr
   }
   const PRE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=" + (env.GIT_ALLOW_PROTOCOL_TEST ? "always" : "never")];
   // -> { ref, cleanup() } once every blob is on GitHub. blobs: [Buffer]
-  return async function push({ owner, repo, blobs }) {
+  return async function push({ owner, repo, blobs, signal, until }) {
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const dir = fs.mkdtempSync(path.join(root, "bb-"));
     const e = gitEnv(dir);
     const git = async (args, what) => {
-      const r = await exec([...PRE, ...args], { cwd: dir, env: e, timeoutMs });
+      // A completed temporary carrier still needs cleanup even after cancellation.
+      const uploading = !ref;
+      if (uploading) signal?.throwIfAborted();
+      const remaining = uploading && until != null ? until - Date.now() : timeoutMs;
+      if (remaining <= 0) throw new DOMException('Archive upload deadline', 'TimeoutError');
+      const r = await exec([...PRE, ...args], { cwd: dir, env: e, timeoutMs: Math.min(timeoutMs, remaining) });
       if (r.code !== 0) { const err = new Error(`${what}: ${scrub(r.stderr || r.stdout)}`); err.gitCode = r.code; throw err; }
       return r;
     };
