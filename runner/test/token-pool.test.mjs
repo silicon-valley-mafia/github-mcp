@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { makeTokenPool, appJwt, isRateLimited, secondaryRetrySeconds } from "../token-pool.mjs";
 import { makeGh } from "../aggregator.mjs";
-import { makeCallOfficial } from "../server.mjs";
+import { makeCallOfficial, storageProofSources } from "../server.mjs";
+import { runInternal } from "../call-context.mjs";
 
 // TODO-6 #103: a reserve token with its OWN rate-limit bucket (GitHub App, or a PAT of another account).
 const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -29,6 +30,25 @@ function fakeGitHub({ accounts = { P: "alice", B: "alice" }, remaining = {}, ins
   };
   return { fetchImpl, calls, remaining };
 }
+
+test('rollover pins the installation even when the reserve PAT has more calls left',async()=>{
+  const g=fakeGitHub({accounts:{P:'alice',B:'bob'},remaining:{APPTOKEN:100,B:4000}});
+  const env={ALLOWED_OWNERS:'alice',RESERVE_PAT:'B',MCP_GH_PAT:'P'};
+  const pool=makeTokenPool({primary:'P',reservePat:'B',appId:'999',appKey:PEM,env,fetchImpl:g.fetchImpl});
+  await pool.init();
+  assert.equal(runInternal('logs',()=>pool.current(),{inherit:false}),'B');
+  const sources=storageProofSources(pool,{internalToken:()=>''},env,g.fetchImpl);
+  const app=sources.pinApp(),path='/repos/alice/next';
+  g.calls.length=0;
+  const meta=await app('GET',path,undefined,{includeCredential:true});
+  assert.equal(meta.credentialKind,'app');
+  await app('POST',path+'/git/blobs',{content:'',encoding:'utf-8'});
+  await sources.userPat('GET',path);
+  await sources.reservePat('GET',path);
+  assert.deepEqual(g.calls.map(c=>c.tok),['APPTOKEN','APPTOKEN','P','B']);
+  pool.observe('app',{'x-ratelimit-remaining':'0'},403,'API rate limit exceeded');
+  assert.equal(sources.pinApp(),null);
+});
 
 test("opt-in REST credential metadata reports the actual App or PAT after fallback", async () => {
   const g = fakeGitHub();
