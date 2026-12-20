@@ -297,8 +297,10 @@ export function ownersOfRepos(repos) {
 }
 // Deployment owners are literal logins, never connection glob patterns. Empty denies all.
 export function deploymentOwners(env) {
-  const raw = env.ALLOWED_OWNERS || env.GH_REPO?.split('/')[0] || '';
-  return [...new Set(String(raw).toLowerCase().split(/[\s,]+/).filter(Boolean))];
+  const names = String(env.ALLOWED_OWNERS || '').toLowerCase().split(/[\s,]+/).filter(Boolean);
+  if (names.length) return [...new Set(names)];
+  const owner = String(env.GH_REPO || '').split('/')[0].trim().toLowerCase();
+  return owner ? [owner] : [];
 }
 export function appOwnerProblem(allowed, args = {}) {
   const cmd = args.command && catalog().get(String(args.command));

@@ -185,7 +185,7 @@ jobs:
           AUDIT: ${{ vars.AUDIT }}
           ADMIN_DISABLE_WORKFLOW: ${{ vars.ADMIN_DISABLE_WORKFLOW }}
           ALLOWED_OWNERS: ${{ vars.ALLOWED_OWNERS }}
-          SIGNING_KEY_MODE: ${{ vars.SIGNING_KEY_MODE || 'runner_key' }}
+          SIGNING_KEY_MODE: ${{ vars.SIGNING_KEY_MODE }}
           BRANCH_LOCK_WAIT_MS: ${{ vars.BRANCH_LOCK_WAIT_MS }}
           CODE_GUARD: ${{ vars.CODE_GUARD }}
           CONFIRM_DESTRUCTIVE: ${{ vars.CONFIRM_DESTRUCTIVE }}

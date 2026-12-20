@@ -7,7 +7,7 @@
 // connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
-import { catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
+import { deploymentOwners, catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
 import { parseApiCall, graphqlIsWrite, COPY_API_RE, pathMatches } from "../worker/src/profiles.js";
 import { noteRisk, fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
@@ -107,7 +107,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
   const stats = { calls: 0, refused: 0, runs: 0, dry_runs: 0, by_risk: {}, last: null };
   const fail = (msg) => { stats.refused++; throw new Error(`full_app: ${msg}. Nothing was read or changed.`); };
   // Never use the pool's extra-owner expansion as deployment authorization.
-  const base = new Set(String(allowedOwners || '').toLowerCase().split(/[\s,]+/).filter(Boolean));
+  const base = new Set(deploymentOwners({ALLOWED_OWNERS: allowedOwners, GH_REPO: env.GH_REPO}));
   const allowed = (ctx, login) => {
     const id = String(login || '').toLowerCase();
     return base.has(id) && (!ctx.deployment || ctx.deployment.includes(id));

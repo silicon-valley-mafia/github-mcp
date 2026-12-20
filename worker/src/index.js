@@ -1657,7 +1657,6 @@ export default {
       }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        if (signingStatus(env).error) return json({error:'Worker signing unavailable'},503);
         return json(await runnerTokens(env));
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {
