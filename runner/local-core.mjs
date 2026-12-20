@@ -94,6 +94,9 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
       return { jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text }] } };
     }
     if (policy?.headers) Object.assign(headers, policy.headers);
+    // Even with rules and audit off, bind Git sessions to the authenticated
+    // transport (HTTP key hash, PC connection or single stdio client).
+    if(msg.method==='tools/call') headers['x-mcp-conn'] ??= conn;
     if (ev) headers["x-audit"] = Buffer.from(JSON.stringify([ev]), "utf8").toString("base64url");
     const x = fakeExchange(JSON.stringify(msg), headers);
     let r;

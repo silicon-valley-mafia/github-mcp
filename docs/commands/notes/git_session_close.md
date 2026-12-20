@@ -18,7 +18,7 @@ When you are done with a git session - frees the runner's disk and session slot 
 ## Limits and refusals
 
 - Unpushed commits are lost.
-- Closing a session that is already gone (closed, expired, or opened on an earlier runner) is not an error: `"closed": true, "already_gone": true` and a `note` saying why.
+- If the runner remembers a closed or expired session, its opener gets `"closed": true, "already_gone": true` and a `note` saying why. Unknown IDs, including sessions from earlier runners, and sessions belonging to another connection all return the same “not found” error.
 - Read class (it only deletes the temporary workspace).
 
 ## Related

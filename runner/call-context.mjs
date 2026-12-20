@@ -33,6 +33,8 @@ export function parseTokenAccess(v) {
 }
 
 export function contextFromHeaders(headers = {}) {
+  const id=headers['x-mcp-conn'];
+  const connectionId=typeof id==='string' && /^[A-Za-z0-9_.:-]{1,100}$/.test(id) ? id : null;
   const t = headers["x-mcp-tokens"];
   let tokens = null;
   if (typeof t === "string") {
@@ -42,9 +44,18 @@ export function contextFromHeaders(headers = {}) {
   const c = String(headers[TOKEN_CHOICE_HEADER] || "").trim().toLowerCase();
   const cg = headers[CODE_GUARD_HEADER];
   return { workflows: String(headers["x-mcp-workflows"] || "") === "1", ...(typeof cg === "string" ? { codeGuard: parseCodeGuard(cg) } : {}), tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
+    connectionId,
     ...(headers['x-mcp-branch-limited'] !== undefined ? { branchLimited:true } : {}),
     access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]), denyPaths: parseDenyPaths(headers[DENY_PATHS_HEADER]),
     readOnly: String(headers["x-mcp-read-only"] || "") === "1", copyGuard: String(headers["x-mcp-copy-guard"] || "") === "1", fullApp: parseFullAppHeader(headers["x-mcp-full-app"]) };
+}
+
+// Only direct, in-process calls have this private identity. Every transport
+// context explicitly carries either a validated identity or null (fail closed).
+const directGitConnection=Symbol('direct Git client');
+export function gitConnection() {
+  const ctx=als.getStore();
+  return ctx && Object.hasOwn(ctx,'connectionId') ? ctx.connectionId : directGitConnection;
 }
 
 // Wraps an http-style handler so everything it runs sees the context of its own request.

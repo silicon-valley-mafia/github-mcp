@@ -5,6 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { checkRunArgs, checkWorkPath, gitConfig, makeGitSessions, GIT_TOOLS, RUN_ALLOWED } from "../git-sessions.mjs";
+import {contextFromHeaders,runWithContext} from '../call-context.mjs';
+import {sessionBindingError} from '../git-sessions.mjs';
 
 const ENV = { ALLOWED_OWNERS: "me", PATH: process.env.PATH };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "gs-"));
@@ -108,6 +110,47 @@ function fakeExec(log, { failClone = false, missingRepo = false, stdout = "" } =
     return { code: 0, stdout: stdout || "abc123\n", stderr: "" };
   };
 }
+
+test('only the opening connection may run, write, push or close; revoked extra tokens fail closed',async t=>{
+  const root=tmp(), log=[], exec=fakeExec(log);
+  let selected={name:'app-entry',token:'synthetic-initial'}, resolutions=0;
+  const used=[];
+  const g=makeGitSessions({root,env:ENV,runAs:null,exec,sourceOf:value=>{used.push(value);return 'app-entry';},
+    tokenFor:async()=>{resolutions++;return selected;}});
+  t.after(()=>{g.closeAll();fs.rmSync(root,{recursive:true,force:true});});
+  const invoke=(id,name,args)=>runWithContext(contextFromHeaders({'x-mcp-conn':id}),()=>g.tools[name](args));
+  const repo={owner:'me',repo:'r'};
+  for(const id of [undefined,'','a,b',['a','b']]) await assert.rejects(invoke(id,'git_session_open',repo),/trusted connection/);
+  const missing=sessionBindingError(null,'b');
+  assert.match(missing,/not found/);
+  assert.equal(sessionBindingError({},'a'),missing);
+  const {session_id}=await invoke('a','git_session_open',repo);
+  const before=log.length;
+  for(const [name,args] of [['git_run',{args:['status']}],['git_session_write',{files:[{path:'blocked',text:'no'}]}],['git_push',{...repo,branch:'dev'}],['git_session_close',{}]]) {
+    for (const id of [session_id,'unknown','0'.repeat(24)]) {
+      await assert.rejects(invoke('b',name,{session_id:id,connectionId:'a',...args}),{message:`${missing}. Nothing was changed.`});
+    }
+    await assert.rejects(invoke(undefined,name,{session_id,...args}),/trusted connection/);
+  }
+  assert.equal(log.length,before);
+  assert.equal(resolutions,1);
+  assert.equal(fs.existsSync(path.join(root,session_id,'w','blocked')),false);
+  await invoke('a','git_session_write',{session_id,files:[{path:'allowed',text:'yes'}]});
+  assert.equal((await invoke('a','git_run',{session_id,args:['status']})).exit_code,0);
+  // Renewal must reach the network command, not merely pass the session check.
+  selected={name:'app-entry',token:'synthetic-renewal'};
+  const fetchArgs={session_id,args:['fetch','origin']};
+  assert.equal((await invoke('a','git_run',fetchArgs)).exit_code,0);
+  assert.equal(used.at(-1),selected.token);
+  const commands=log.length;
+  selected={...selected,name:'another-entry'}; // even equal token text cannot authorize a different source
+  await assert.rejects(invoke('a','git_run',fetchArgs),/credential changed/);
+  assert.equal(log.length,commands);
+  selected=null;
+  await assert.rejects(invoke('a','git_run',{session_id,args:['fetch','origin']}),/credential changed/);
+  assert.equal((await invoke('a','git_session_close',{session_id})).closed,true);
+  await assert.rejects(invoke('b','git_session_close',{session_id}),{message:`${missing}. Nothing was changed.`});
+});
 
 test("open: owner checks, token absent from env and argv, session limit, unknown session", async () => {
   const log = [];
@@ -497,6 +540,29 @@ function fixture2() {
   return { dir, tgt, src, g, T };
 }
 
+test('real git: transfers check Unicode workflow names and merge trees before publishing new refs', {skip:!hasGit},async t=>{
+  const {dir,bare,seed,g}=fixture();
+  t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
+  G(seed,'checkout','-b','side');
+  fs.writeFileSync(path.join(seed,'ordinary'),'side');
+  G(seed,'add','-A');G(seed,'commit','-m','ordinary');
+  G(seed,'checkout','-b','merged','main');
+  G(seed,'merge','--no-ff','--no-commit','side');
+  const wf=path.join(seed,'.github','workflows');
+  fs.mkdirSync(wf,{recursive:true});
+  fs.writeFileSync(path.join(wf,'déploiement.yml'),'fixture');
+  G(seed,'add','-A');G(seed,'commit','-m','merge-only workflow');G(seed,'push',bare,'merged');
+  G(seed,'checkout','-b','unicode','main');
+  fs.mkdirSync(wf,{recursive:true});
+  fs.writeFileSync(path.join(wf,'検証.yml'),'fixture');
+  G(seed,'add','-A');G(seed,'commit','-m','workflow');G(seed,'push',bare,'unicode');
+  for(const source_branch of ['merged','unicode'])for(const mode of ['history','snapshot']) {
+    const branch=`copy-${source_branch}-${mode}`;
+    await assert.rejects(g.tools.git_branch_transfer({owner:'me',repo:'r',source_repo:'r',source_branch,branch,mode}),/workflow files are off limits/);
+    assert.equal(G(dir,'--git-dir',bare,'branch','--list',branch),'');
+  }
+});
+
 test("real git: branch transfer - history (same SHAs, exec bit), idempotent, snapshot, diverged refused, move", { skip: !hasGit && "git not installed" }, async () => {
   const { tgt, src, g, T } = fixture2();
   const X = g.tools.git_branch_transfer;
@@ -579,8 +645,9 @@ test("#172: session ids carry the runner tag; gone sessions say why; closing a g
   assert.equal(again.already_gone, true); assert.match(again.note, /already closed/);
   await assert.rejects(g.tools.git_run({ session_id: s.session_id, args: ["status"] }), /was already closed/);
   const other = (tag === "0000" ? "0001" : "0000") + "a".repeat(20);
-  await assert.rejects(g.tools.git_run({ session_id: other, args: ["status"] }), /was opened on an earlier runner/);
-  assert.match((await g.tools.git_session_close({ session_id: other })).note, /was opened on an earlier runner/);
+  // A different runner prefix does not prove ownership; no session history is disclosed.
+  await assert.rejects(g.tools.git_run({session_id:other,args:['status']}),/not found/);
+  await assert.rejects(g.tools.git_session_close({session_id:other}),/not found/);
   await assert.rejects(g.tools.git_session_close({}), /session_id is required/);
   const r2 = makeGitSessions({ token: "t", env: { ...env, RUNNER_RESTARTS: "1" }, root: tmp(), exec: fakeExec([]) });
   const s2 = await r2.tools.git_session_open({ owner: "me", repo: "r" });

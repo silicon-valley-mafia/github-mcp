@@ -404,7 +404,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
   // #131: git sessions / gh CLI on a repository an extra token serves use that token.
   const tokenFor = pool && pool.extraFor ? async (owner, repo, write) => { const ex = await pool.extraFor({ owner, repo, write }); return ex ? ex.token : null; } : null;
-  const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
+  const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null,
+    // Keep the pool entry name and current secret together; gh CLI still takes a bare token.
+    tokenFor: pool?.extraFor ? (owner, repo, write) => pool.extraFor({ owner, repo, write }) : null, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
   Object.assign(tools, gitS.tools);
   // wiki (research #83 item 18): a repository's wiki through its own git sessions on <repo>.wiki.git.
   // TODO 376b step 2: with git as a separate user its sessions live in the shared folder (git-user.mjs)

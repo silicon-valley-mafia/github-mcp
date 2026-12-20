@@ -14,7 +14,7 @@ function advertised(reply) {
   return refs;
 }
 
-export async function remotePushBase(run,branch,defaultBranch=async()=>null) {
+export async function remotePushBase(run,branch,defaultBranch=async()=>null,privateRef=null) {
   const target=`refs/heads/${branch}`;
   const refs=advertised(await run(['ls-remote','origin','HEAD',target]));
   const tip=refs.get(target) || null;
@@ -29,16 +29,16 @@ export async function remotePushBase(run,branch,defaultBranch=async()=>null) {
     }
     if(!base)return {tip:null,base:null};
   }
-  const spec=tip ? `+${target}:refs/remotes/origin/${branch}` : source;
-  const fetch=await run(['fetch','--no-tags','--no-recurse-submodules','origin',spec]);
+  const spec=privateRef ? `+${source}:${privateRef}` : tip ? `+${target}:refs/remotes/origin/${branch}` : source;
+  const fetch=await run(['fetch','--no-tags','--no-recurse-submodules',...(privateRef?['--refmap=','--filter=blob:none']:[]),'origin',spec]);
   if(fetch.code!==0)fail();
-  const actual=await run(['rev-parse','--verify','FETCH_HEAD^{commit}']);
+  const actual=await run(['rev-parse','--verify',`${privateRef || 'FETCH_HEAD'}^{commit}`]);
   if(actual.code!==0 || actual.truncated || actual.stdout.trim()!==base)fail();
   return {tip,base};
 }
 
-export async function defaultMergeBase(run,base) {
-  const r=await run(['merge-base',base,'HEAD']);
+export async function defaultMergeBase(run,base,ref='HEAD') {
+  const r=await run(['merge-base',base,ref]);
   if(r.code===1 && !r.stdout.trim())return null;
   if(r.code!==0 || r.truncated || !oid.test(r.stdout.trim()))fail();
   return r.stdout.trim();

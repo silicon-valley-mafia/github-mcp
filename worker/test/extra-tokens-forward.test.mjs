@@ -30,10 +30,10 @@ async function setup(profile) {
   env.STATE.m.set("profiles", JSON.stringify({ version: 1, seeded: "x", connections: { [await keyId(MCP_KEY)]: profile } }));
   return env;
 }
-const call = (env, extraHeaders = {}) => worker.fetch(new Request("https://w.example.workers.dev/mcp", {
+const call = (env, extraHeaders = {}, name='get_file_contents', args={owner:'friend',repo:'x',path:'a'}) => worker.fetch(new Request("https://w.example.workers.dev/mcp", {
   method: "POST",
   headers: { "content-type": "application/json", authorization: `Bearer ${MCP_KEY}`, "mcp-protocol-version": "2025-06-18", ...extraHeaders },
-  body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name: "get_file_contents", arguments: { owner: "friend", repo: "x", path: "a" } } }),
+  body: JSON.stringify({ jsonrpc: "2.0", id: 9, method: "tools/call", params: { name, arguments: args } }),
 }), env, { waitUntil() {} });
 
 test("x-mcp-tokens: read-write -> *, read-only -> -, a list -> names; the client's own header is replaced", async () => {
@@ -85,4 +85,16 @@ test("G-F (agent review low list): x-mcp-conn = the connection id (idempotency k
   await call(env, { "x-mcp-conn": "someone-else" });
   assert.equal(forwarded.length, 1);
   assert.equal(forwarded[0].headers["x-mcp-conn"], await keyId(MCP_KEY));
+});
+
+test('all Git calls forward the authenticated connection even with audit off; ignore client header',async()=>{
+  const env=await setup({tier:'full',workflows:'on'});
+  const repo={owner:'friend',repo:'x'}, session_id='a'.repeat(24);
+  for(const [name,args] of [['git_session_open',repo],['git_run',{session_id,args:['status']}],
+    ['git_session_write',{session_id,files:[{path:'a',text:'ok'}]}],['git_push',{...repo,session_id,branch:'dev'}],
+    ['git_session_close',{session_id}],['git_branch_transfer',{...repo,source_repo:'y',source_branch:'main',branch:'dev'}]]) {
+    forwarded=[];
+    await call(env,{'x-mcp-conn':'spoofed'},name,args);
+    assert.equal(forwarded.at(-1)?.headers['x-mcp-conn'],await keyId(MCP_KEY),name);
+  }
 });

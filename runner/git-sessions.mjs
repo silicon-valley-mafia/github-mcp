@@ -28,7 +28,7 @@ import { remotePushBase, defaultMergeBase } from './git-push-base.mjs';
 import { matchingRefBase } from './ref-base-policy.mjs';
 import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { scratchRoot, childEnvBase } from "./paths.mjs";
-import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
+import { gitConnection, workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
 // #160: git subcommands that talk to the remote (counted as GitHub requests for the usage page).
 const NET_GIT = new Set(["clone", "fetch", "push", "pull", "ls-remote"]);
 const NET_LFS = new Set(["push", "fetch", "pull"]);
@@ -315,12 +315,24 @@ export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git", runAs = null,
   });
 }
 
+const SESSION_MISSING = 'git session not found for this connection; open a new one with git_session_open';
+export function sessionBindingError(session,caller) {
+  return session?.connection && session.connection === caller ? null : SESSION_MISSING;
+}
+
 export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, runAs = gitRunAs(env),
   root = path.join(runAs ? runAs.root : scratchRoot(env), "git-sessions"),
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null,
   sourceOf = null } = {}) {
   const DIR_MODE = dirMode(runAs); // TODO 376b step 2 (git-user.mjs)
-  // #131 tokenFor(owner, repo, write) -> an extra account's token for that repository (kept on the session as s.tok).
+  // Resolve name and token atomically. Never infer identity from a possibly expired secret.
+  async function repositoryCredential(owner, repo) {
+    const entry = tokenFor ? await tokenFor(owner, repo, true) : null;
+    if (entry == null) return null;
+    if (typeof entry.name !== 'string' || !entry.name.trim() || typeof entry.token !== 'string' || !entry.token)
+      refuse('git session repository credential unavailable; open a new session');
+    return entry;
+  }
   const sessions = new Map();
   const gone = new Map(); // #172: id -> why it was dropped
   // #172: first 4 hex of every session id name this runner (from GITHUB_RUN_ID, else random per process), so an id from
@@ -409,33 +421,56 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   function drop(id, reason = "deleted") {
     const s = sessions.get(id);
     if (!s) return;
-    if (!s.internal) { gone.set(id, reason); if (gone.size > 500) gone.delete(gone.keys().next().value); }
+    if (!s.internal) { gone.set(id, {reason, connection:s.connection}); if (gone.size > 500) gone.delete(gone.keys().next().value); }
     sessions.delete(id);
     try { fs.rmSync(s.base, { recursive: true, force: true }); } catch {}
+  }
+  function binding() {
+    const id=gitConnection();
+    if(!id) refuse('git session requires a trusted connection identity; reconnect and open a new session');
+    return id;
   }
   function get(id) {
     sweep();
     const found = typeof id === "string" ? sessions.get(id) : null;
     const s = found && !found.internal ? found : null; // git_branch_transfer's own workspaces are not reachable
-    if (!s) refuse(`git session "${id}" ${goneWhy(id)}; open a new one with git_session_open (unpushed changes in it are lost)`);
+    const caller = binding();
+    // Only the opener can see a tombstone. Never reveal another connection's session.
+    if (!s) {
+      const why = goneWhy(id, caller);
+      if (why) refuse(`git session ${why}; open a new one with git_session_open (unpushed changes in it are lost)`);
+    }
+    const problem = sessionBindingError(s, caller);
+    if (problem) refuse(problem);
     s.last = now();
     return s;
   }
-  function goneWhy(id) {
-    const r = typeof id === "string" ? gone.get(id) : undefined;
+  async function getForUse(id) {
+    const s=get(id);
+    // A changed selection or withdrawn extra-token grant must not silently
+    // switch identities or reuse a credential the opener can no longer use.
+    if (s.credentialSource) {
+      const current = await repositoryCredential(s.owner, s.repo).catch(() => null);
+      if (current?.name !== s.credentialSource) refuse('git session repository credential changed or unavailable; open a new session');
+      if (sessions.get(id) !== s) refuse(SESSION_MISSING);
+      s.tok = current.token; // same pool entry, possibly a renewed installation token
+    }
+    return s;
+  }
+  function goneWhy(id, caller) {
+    const entry = typeof id === 'string' ? gone.get(id) : undefined;
+    const r = entry?.connection === caller ? entry.reason : null;
     if (r === "closed") return "was already closed";
     if (r === "expired") return `expired after ${cfg.idleMs / 60000} idle minutes`;
     if (r) return `was deleted (${r})`;
-    if (typeof id === "string" && /^[0-9a-f]{24}$/.test(id) && id.slice(0, 4) !== runTag) {
-      return "was opened on an earlier runner: sessions live on one runner and do not move with a hand-over or restart";
-    }
-    return `not found (closed, expired after ${cfg.idleMs / 60000} idle minutes, or opened on an earlier runner)`;
+    // A prior runner tag alone is not evidence that the caller owned the session.
+    return null;
   }
   // 2026-12-09: at the limit, say WHICH sessions are open and when they free up (several agents share the runner; a
   // bare "close one" left callers stuck). Session ids are never shown: only their owner may close them.
   function fullMessage() {
     const t = now();
-    const rows = [...sessions.values()].map((s) => {
+    const rows = [...sessions.values()].filter(s=>!s.internal && s.connection===gitConnection()).map((s) => {
       const idle = Math.max(0, t - s.last);
       const left = Math.max(1, Math.ceil((cfg.idleMs - idle) / 60000));
       const what = s.busy ? "running a command" : `idle ${Math.floor(idle / 60000)} min, expires in ~${left} min`;
@@ -460,6 +495,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_open(a = {}) {
+    const connection=binding();
     sweepGitCredentials(root);
     const owner = String(a.owner || ""), repo = String(a.repo || "");
     if (!NAME_RE.test(owner) || !REPO_RE.test(repo) || repo === "." || repo === "..") refuse("bad owner or repo");
@@ -484,9 +520,12 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     await ensureIdentity();
     const id = runTag + crypto.randomBytes(10).toString("hex"); // 24 hex: 4 = this runner (#172), 20 random
     const base = path.join(root, id);
-    const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
+    const s = { id, connection, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
     // #131: a repository an extra token serves is cloned and pushed with it (write = a session may push).
-    s.tok = tokenFor ? await tokenFor(owner, repo, true).catch(() => null) : null;
+    // The pinned repository credential is accessible only via the bound session.
+    const credential = await repositoryCredential(owner, repo);
+    s.credentialSource = credential?.name ?? null;
+    s.tok = credential?.token ?? null;
     fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
     const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
@@ -515,7 +554,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_write(a = {}) {
-    const s = get(a.session_id);
+    const s = await getForUse(a.session_id);
     if (!Array.isArray(a.files) || !a.files.length || a.files.length > 500) refuse("files must list 1-500 entries");
     for (const f of a.files) {
       const why = checkWorkPath(f && f.path);
@@ -601,7 +640,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_run(a = {}) {
-    const s = get(a.session_id);
+    const s = await getForUse(a.session_id);
     const why = checkRunArgs(a.args);
     if (why) refuse(`git_run: ${why}`);
     stats.runs++;
@@ -627,10 +666,47 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     });
   }
 
+  // Both entry points verify the actual remote before comparing any paths.
+  async function pushEvidence(s,branch) {
+    return remotePushBase(argv=>git(s,argv),branch,async()=>{
+      if(!gh || s.repo.endsWith('.wiki'))return null;
+      return (await gh('GET',`/repos/${s.owner}/${s.repo}`)).data?.default_branch;
+    },s.internal ? 'refs/mcp/verified-target' : null);
+  }
+
+  // Compare the actual outgoing commit, not HEAD (transfer has no checkout).
+  // Guard checks never trim, line-split or accept incomplete Git output.
+  async function verifyLanding(s,ref,{tip,base},what,tag=false) {
+    if(workflowsAllowed())return base;
+    const tool=s.internal?'git_branch_transfer':'git_push';
+    const guarded=async argv=>{
+      const result=await git(s,argv);
+      if(result.code!==0 || result.truncated || (result.stdout && !result.stdout.endsWith('\0')))
+        refuse(`${tool}: cannot verify ${what}; nothing pushed`);
+      return result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
+    };
+    const changes=async (candidate,treeOnly=false)=>{
+      const tree=candidate ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',candidate,ref,'--']
+        : ['ls-tree','-r','--name-only','-z',ref,'--'];
+      const changed=await guarded(tree);
+      if(changed || treeOnly)return changed;
+      return guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(candidate?['--not',candidate]:[]),'--']);
+    };
+    let selected=base, bad;
+    if(!tag && !tip && base) {
+      selected=await matchingRefBase(base,
+        def=>defaultMergeBase(argv=>git(s,argv),def,ref),
+        async candidate=>{bad=await changes(candidate,true);return !bad;});
+      if(!selected && !bad)refuse(`${tool}: cannot verify guarded tree; nothing pushed`);
+    } else bad=await changes(base);
+    if(bad)refuse(`${tool}: ${what} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+    return selected;
+  }
+
   async function git_push(a = {}) {
     const denied = uncheckableWriteRefusal("git_push"); // TODO 376b: like the Worker (protected paths)
     if (denied) refuse(denied);
-    const s = get(a.session_id);
+    const s = await getForUse(a.session_id);
     // owner / repo stay required: the Worker checks repository-scoped access from them before the call arrives.
     if (!a.owner || !a.repo) refuse(`git_push: give owner and repo too (this session is owner "${s.owner}", repo "${s.repo}")`);
     if (String(a.owner).toLowerCase() !== s.owner.toLowerCase() || String(a.repo).toLowerCase() !== s.repo.toLowerCase()) {
@@ -648,51 +724,13 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
     return locked(s, async () => {
-      const {tip,base}=await remotePushBase(argv=>git(s,argv),branch,async()=>{
-        if(!gh || s.repo.endsWith('.wiki'))return null;
-        return (await gh('GET',`/repos/${s.owner}/${s.repo}`)).data?.default_branch;
-      });
-      const wfOk=workflowsAllowed();
-      const guarded=async (argv,what)=>{
-        const result=await git(s,argv);
-        if(result.code!==0 || result.truncated) refuse(`git_push: cannot verify ${what}; nothing pushed`);
-        return result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
-      };
-      // A merge can introduce paths absent from ordinary per-commit name lists.
-      // Existing branches, tags and unknown defaults retain history checks.
-      const changes=async (ref,base,what,treeOnly=false)=>{
-        const tree=base ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',base,ref,'--']
-          : ['ls-tree','-r','--name-only','-z',ref,'--'];
-        const changed=await guarded(tree,what);
-        if(changed || treeOnly)return changed;
-        return await guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(base?['--not',base]:[]),'--'],what);
-      };
-      let selected=null;
-      if(!wfOk) {
-        let bad;
-        if(!tip && base) {
-          // API parity: the guarded landing tree, not the history of the
-          // source branch, decides whether the new ref is permitted.
-          selected=await matchingRefBase(base,
-            def=>defaultMergeBase(argv=>git(s,argv),def),
-            async candidate=>{
-              bad=await changes('HEAD',candidate,'a commit to push',true);
-              return !bad;
-            });
-          if(!selected && !bad) refuse('git_push: cannot verify guarded tree; nothing pushed');
-        } else {
-          selected=base;
-          bad=await changes('HEAD',base,'a commit to push');
-        }
-        if(bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
-      }
+      const evidence=await pushEvidence(s,branch);
+      const {tip}=evidence;
+      const selected=await verifyLanding(s,'HEAD',evidence,'a commit to push');
       for(const t of tags) {
         const ref=`refs/tags/${t}^{commit}`;
         if((await git(s,['rev-parse','--verify','-q',ref])).code!==0) refuse(`git_push: tag ${t} not found in this session`);
-        if(!wfOk) {
-          const bad=await changes(ref,selected,`tag ${t}`);
-          if(bad) refuse(`git_push: tag ${t} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
-        }
+        await verifyLanding(s,ref,{base:selected},`tag ${t}`,true);
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
       let lfsPushed = false;
@@ -751,7 +789,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const id = `x${crypto.randomBytes(11).toString("hex")}`;
     const base = path.join(root, id);
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner: to, repo: tr, last: now(), busy: false, chain: Promise.resolve(), internal: true };
-    s.tok = tokenFor ? await tokenFor(to, tr, true).catch(() => null) : null; // #131: the target's token (pushes there)
+    s.tok = (await repositoryCredential(to, tr))?.token ?? null; // target credential, single call
     s.scopes=[`${to}/${tr}`,`${so}/${sr}`];
     fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
@@ -777,18 +815,14 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         checkSize(s);
         await step(["config", "remote.origin.promisor", "true"], "preparing the target fetch");
         await step(["config", "remote.origin.partialclonefilter", "blob:none"], "preparing the target fetch");
-        const tf = await git(s, ["fetch", "--no-tags", "--filter=blob:none", "origin", "+refs/heads/*:refs/remotes/origin/*"], 110000);
+        const tf = await git(s, ["fetch", "--no-tags", "--filter=blob:none", "origin", "+refs/heads/*:refs/mcp/count/*"], 110000);
         if (tf.code !== 0) throw fail(`fetching the target ${to}/${tr}`, tf);
         checkSize(s);
         const srcSha = await step(["rev-parse", "refs/mcp/source^{commit}"], "reading the source tip");
-        const tv = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${tb}^{commit}`]);
-        const prev = tv.code === 0 && /^[0-9a-f]{40,64}$/.test(tv.stdout.trim()) ? tv.stdout.trim() : null;
+        const evidence=await pushEvidence(s,tb);
+        const prev=evidence.tip;
+        checkSize(s);
         const result = (extra) => ({ mode, source: { owner: so, repo: sr, branch: sb, commit: srcSha }, target: { owner: to, repo: tr, branch: tb, previous: prev, ...extra.target }, ...extra.rest });
-        const wfCheck = (names, what) => {
-          if (workflowsAllowed()) return;
-          const bad = names.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(to, tr, p)); // + G8
-          if (bad) refuse(`git_branch_transfer: ${what} changes ${bad}; ${guardedText(to, tr, bad)}`);
-        };
         let newSha, commits;
         if (mode === "history") {
           if (prev === srcSha) {
@@ -799,10 +833,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
             if (anc.code === 1) refuse(`git_branch_transfer: target branch "${tb}" already exists in ${to}/${tr} with commits that are not in the source; history mode never rewrites a branch (pick another target branch, or use mode "snapshot" to add one commit on top)`);
             if (anc.code !== 0) throw fail("comparing the branches", anc);
           }
-          wfCheck(await step(["log", "--format=", "--name-only", srcSha, "--not", "--remotes=origin"], "listing the commits to push"), "a commit to push");
-          // G8 review: commits already on another target branch are not listed above; the target's real change is prev..src
-          if (prev) wfCheck(await step(["diff", "--name-only", "--no-renames", prev, srcSha], "comparing with the target branch"), "the transfer");
-          commits = Number(await step(["rev-list", "--count", srcSha, "--not", "--remotes=origin"], "counting the commits"));
+          // The all-head snapshot is for counts only, never permission evidence.
+          commits = Number(await step(['rev-list','--count',srcSha,'--not','--glob=refs/mcp/count/*'],'counting the commits'));
           newSha = srcSha;
         } else {
           const tree = await step(["rev-parse", `${srcSha}^{tree}`], "reading the source tree");
@@ -810,11 +842,11 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
           if (baseTree === tree) {
             return result({ target: { commit: prev, tree }, rest: { transferred: false, note: "the target branch already has exactly these files; nothing to do", commits_pushed: 0, source_deleted: false } });
           }
-          wfCheck(await step(["diff-tree", "-r", "--name-only", "--no-renames", baseTree, tree], "comparing the trees"), "the snapshot");
           const msg = a.message || `Snapshot of ${so}/${sr} ${sb} (${srcSha.slice(0, 12)})`;
           newSha = await step(["commit-tree", tree, ...(prev ? ["-p", prev] : []), "-m", msg], "creating the snapshot commit");
           commits = 1;
         }
+        await verifyLanding(s,newSha,evidence,mode==='history'?'a commit to push':'the snapshot');
         // Git LFS: download from the source, upload to the target, before the push (GitHub needs the objects first).
         const pre = await lfsArgs();
         let wantLfs = a.lfs === true;
@@ -832,7 +864,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
           await step(["lfs", "push", "origin", "refs/heads/mcp-transfer-out"], "uploading Git LFS objects", 110000);
           lfsDone = true;
         }
-        const p = await git(s, ["push", "--porcelain", "origin", `${newSha}:refs/heads/${tb}`], 110000);
+        const p = await git(s, ['push','--porcelain',`--force-with-lease=refs/heads/${tb}:${prev || ''}`,'origin',`${newSha}:refs/heads/${tb}`], 110000);
         stats.pushes++;
         if (p.code !== 0) {
           const msg = `${p.stdout}\n${p.stderr}`.trim();
@@ -858,13 +890,12 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_close(a = {}) {
-    // Closing a session that is already gone is done, not an error (#172: 41% of live closes failed this way).
-    const found = typeof a.session_id === "string" ? sessions.get(a.session_id) : null;
-    if (!found || found.internal) {
-      if (typeof a.session_id !== "string" || !a.session_id) refuse("session_id is required");
-      return { closed: true, session_id: a.session_id, already_gone: true, note: `nothing to close: the session ${goneWhy(a.session_id)}` };
-    }
-    const s = get(a.session_id);
+    // Repeat close is idempotent only for a known tombstone owned by this connection.
+    if (typeof a.session_id !== 'string' || !a.session_id) refuse('session_id is required');
+    sweep();
+    const why = goneWhy(a.session_id, binding());
+    if (why) return { closed:true, session_id:a.session_id, already_gone:true, note:`nothing to close: the session ${why}` };
+    const s = get(a.session_id); // opener can still discard a revoked session
     // owner / repo accepted (audit 2026-12-15: agents pass them because git_push requires them); never close another repo's session.
     if ((a.owner !== undefined && String(a.owner).toLowerCase() !== s.owner.toLowerCase()) || (a.repo !== undefined && String(a.repo).toLowerCase() !== s.repo.toLowerCase())) {
       refuse(`git_session_close: this session is ${s.owner}/${s.repo}, not ${a.owner ?? s.owner}/${a.repo ?? s.repo}. Nothing was closed.`);

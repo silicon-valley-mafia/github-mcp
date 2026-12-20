@@ -611,6 +611,10 @@ Example - executable script + annotated tag:
 {"tool": "git_session_close", "args": {"session_id": "…"}}
 ```
 
+**Session ownership.** Use the same connection for `git_session_open`, `git_run`, `git_session_write`, `git_push` and `git_session_close`. A session ID alone is not authorization. If your connection changes or an old session has no binding, open a new session. With `PROFILES=off`, all clients using the same shared key count as one connection and can use or close one another’s sessions. A renewed App token from the same named pool entry works without reopening. A changed or withdrawn entry blocks reuse, but the opener can still close the session. Unknown and other connections’ session IDs both return “not found”, including on close. Only the opener can get an already-closed confirmation while the runner remembers it.
+
+**Branch transfers.** Both history and snapshot mode check the outgoing tree before LFS upload or push, including merge results and non-ASCII names. The runner verifies the destination tip in a private ref. On a new branch, only the verified default tip or its merge base with the outgoing commit can establish matching guarded content. Other remote tips are used for counts only. Without a verified default, the full tree and history are checked. The push uses a lease on the verified destination state.
+
 `git_run` allows: status diff log show add rm mv commit merge rebase cherry-pick revert tag reset restore checkout
 switch branch fetch stash ls-files ls-tree rev-parse rev-list blame describe shortlog grep apply update-index cat-file
 merge-base lfs (track / untrack / ls-files / status / version / fetch) clean notes show-ref for-each-ref count-objects.
