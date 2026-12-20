@@ -1,3 +1,4 @@
+import { jobNames, sourceNames } from './housekeeping-zip-index.mjs';
 import { setTimeout as delay } from 'node:timers/promises';
 import { runRecord } from './housekeeping-backup.mjs';
 
@@ -70,8 +71,8 @@ function fingerprint(job) {
 async function inheritedEvidence(gh,full,id,attempt,signal,known,{base,copies}) {
   const prior=[];
   for (let m=1;m<attempt;m++) {
-    const digest=known.get(`${id}-${m}`);
-    if (!digest) continue; // expired or empty, never an inheritance source
+    const source=known.get(`${id}-${m}`);
+    if (!source) continue; // expired or empty, never an inheritance source
     if (signal.aborted) return null;
     const {status,data}=await gh('GET',`/repos/${full}/actions/runs/${id}/attempts/${m}/jobs?per_page=100`,undefined,{signal});
     const jobs=data?.jobs;
@@ -80,14 +81,16 @@ async function inheritedEvidence(gh,full,id,attempt,signal,known,{base,copies}) 
       if (!positive(job?.run_attempt) || job.run_attempt>m || (job.run_id!=null && job.run_id!==id)) return null;
       if (job.run_attempt!==m || job.status!=='completed' || !Array.isArray(job.steps) ||
           (!job.steps.length && !positive(job.runner_id))) continue;
-      prior.push({id:job.id,fp:fingerprint(job),attempt:m,sha256:digest});
+      if (typeof job.name!=='string' || !job.name.trim() || !copies.some(c=>c.name===job.name)) continue;
+      if (!(await sourceNames(gh,source,signal)).has(job.name)) continue;
+      prior.push({id:job.id,name:job.name,fp:fingerprint(job),attempt:m,sha256:source.sha256});
     }
   }
   // Reserve exact IDs first. One prior job cannot explain two copies.
   const remaining=new Set(copies), groups=new Map(), usedIds=new Set();
   for (const method of ['id','fingerprint']) for (const job of remaining) {
     const fp=method==='fingerprint' && fingerprint(job);
-    const match=prior.find(p=>!p.used && !(positive(p.id)&&usedIds.has(p.id)) &&
+    const match=prior.find(p=>p.name===job.name && !p.used && !(positive(p.id)&&usedIds.has(p.id)) &&
       (method==='id' ? positive(job.id)&&job.id===p.id : fp&&fp===p.fp));
     if (!match) continue;
     match.used=true;usedIds.add(match.id);remaining.delete(job);
@@ -96,19 +99,21 @@ async function inheritedEvidence(gh,full,id,attempt,signal,known,{base,copies}) 
     groups.get(key).count++;
   }
   if (remaining.size || signal.aborted) return null;
-  return {...base,inherited_jobs:[...groups.values()],checked_at:new Date().toISOString()};
+  return {...base,inherited_jobs:[...groups.values()],source_entries_verified:true,checked_at:new Date().toISOString()};
 }
 
 function inheritedRow(row,known) {
   const e=row.empty_evidence;
-  if (!positive(row.run_attempt) || !positive(e.jobs_listed) || e.jobs_listed>100 || !positive(e.jobs_this_attempt) ||
+  // An older inherited row lacks entry proof. Rebuild it rather than trusting
+  // the digest alone. New proofs are bound to the exact immutable source ZIP.
+  if (e.source_entries_verified!==true || !positive(row.run_attempt) || !positive(e.jobs_listed) || e.jobs_listed>100 || !positive(e.jobs_this_attempt) ||
       e.jobs_this_attempt>e.jobs_listed || !Array.isArray(e.conclusions) || e.never_started_jobs!==e.conclusions.length ||
       !e.conclusions.every(allowedEmptyConclusion) || e.inherited_jobs.length>e.jobs_this_attempt) return false;
   let count=e.never_started_jobs;
   for (const group of e.inherited_jobs) {
     if (!positive(group?.attempt) || group.attempt>=row.run_attempt || !positive(group.count) ||
         !['id','fingerprint'].includes(group.matched_by) || typeof group.sha256!=='string' ||
-        known.get(`${row.run_id}-${group.attempt}`)!==group.sha256) return false;
+        known.get(`${row.run_id}-${group.attempt}`)?.sha256!==group.sha256) return false;
     count+=group.count;
   }
   return count===e.jobs_this_attempt;
@@ -194,7 +199,7 @@ async function directory(gh, sink, dir, ref) {
 const manifests = new Map();
 async function archived(gh, sink, dir, deadline, known, dependencies) {
   const files = await directory(gh, sink, dir, sink.branch);
-  // Map values are verified non-empty digests, or null for empty/expired rows.
+  // Map values are verified non-empty source descriptors, or null for empty/expired rows.
   for (const [name, sha] of files) {
     if (!/^part-\d+\.jsonl$/.test(name)) continue;
     const part = files.get(name.replace(/jsonl$/, 'zip'));
@@ -217,7 +222,7 @@ async function archived(gh, sink, dir, deadline, known, dependencies) {
       } else if (row.logs===`${key}.zip`) {
         if (row.empty_evidence?.inherited_jobs?.length) dependencies.push([key,row]);
         else if (verifiedLogRow(row,known)) {
-          if (row.bytes>emptyZip.length) known.set(key,row.sha256);
+          if (row.bytes>emptyZip.length) known.set(key,{sha256:row.sha256,part,row,url:`${root(sink)}/git/blobs/${part}`});
           else if (!known.has(key)) known.set(key,null);
         }
       }
@@ -262,7 +267,14 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
       catch (e) { await live?.failed(`${sink.owner}/${sink.repo}`,e); throw e; }
       out.archived_logs += entries.length;
       // Publish evidence only after both ZIP and manifest passed read-back.
-      for (const row of rows) if (row.bytes>emptyZip.length) known.set(`${row.run_id}-${row.run_attempt}`,row.sha256);
+      for (const row of rows) if (row.bytes>emptyZip.length && row.run_attempt<row.record.run_attempt) {
+        // These exact bytes were just verified. Keep names only; never hold a
+        // whole archive part across groups or expose names in the manifest.
+        let names;
+        try { names=jobNames(entries.find(e=>e.name===row.logs).data); }
+        catch { names=new Set(); } // cannot prove inheritance from this ZIP
+        known.set(`${row.run_id}-${row.run_attempt}`,{sha256:row.sha256,names});
+      }
       out.expired_logs += rows.length - entries.length;
     }
     yield* pending;
