@@ -6,6 +6,7 @@
 // Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
+import { hasGitMetadata } from './git-path-policy.mjs';
 import { COPILOT_AGENT_WRITERS } from '../worker/src/profiles.js';
 import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal, branchLimited } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
@@ -125,7 +126,7 @@ export function checkWritePath(p, owner, repo) {
     throw new Error(`refused path "${p}" (${r})`);
   }
   const low = p.toLowerCase();
-  if (low.startsWith(".git/") || low === ".git") throw new Error(`refused path "${p}" (.git is off limits)`);
+  if (hasGitMetadata(p)) throw new Error(`refused path "${p}" (.git is off limits)`);
   if (low.startsWith(".github/workflows/") && !workflowsAllowed()) throw new Error(`refused path "${p}" (${WORKFLOWS_OFF_TEXT})`);
   // G8: the server's own code folders (call-context.mjs) follow the workflow rule; every write tool reaches this with
   // owner/repo through commitChanges / copy_path, so an early check without them is only a fast path.
@@ -398,7 +399,7 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
     if (args && typeof args === "object" && OFFICIAL_PATH_WRITERS.has(name)) {
       const named = name === "push_files" ? (Array.isArray(args.files) ? args.files.map((f) => f && f.path) : []) : [args.path];
       for (const p of named) {
-        const why = typeof p === "string" && p ? deniedPathOf(p) : null;
+        const why = hasGitMetadata(p) ? '.git is off limits' : typeof p === "string" && p ? deniedPathOf(p) : null;
         if (why) { stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() }; return `${why}; nothing written`; }
       }
     }

@@ -23,6 +23,7 @@ import { gitRunAs, gitCommand, gitIsolation, dirMode } from "./git-user.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { hasGitMetadata } from './git-path-policy.mjs';
 import { remotePushBase } from './git-push-base.mjs';
 import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { scratchRoot, childEnvBase } from "./paths.mjs";
@@ -62,13 +63,13 @@ const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-
   // TODO 376b step 2 review (baOC02): grep / diff --no-index read the file system outside the repository
   "--no-index",
   // round 4: git apply --unsafe-paths writes patch paths outside the work tree
-  "--unsafe-paths"];
+  "--unsafe-paths", "--ignore-submodules", "--no-ignore-submodules", "--submodule", "--recurse-submodules-default"]; 
 // Security review G1: git also takes any unique start of a long option ("--exe" is --exec, "--outp" is --output), so
 // a long option that is the start of a refused one is refused too. These real options only look like such a start.
 const SAFE_PREFIX_OPTS = new Set(["--text"]);
 const badLong = (flag) => BAD_LONG.includes(flag) || (flag.length > 2 && !SAFE_PREFIX_OPTS.has(flag) && BAD_LONG.some((b) => b.startsWith(flag)));
-// A value that names the repository's own .git folder ("--output=.git/config", ".git/hooks/x", "./.GIT/config").
-const namesGitDir = (v) => /^(\.\/)*\.git(\/|$)/i.test(String(v).replace(/^:(\([^)]*\)|[^A-Za-z0-9.(]*)/, ""));
+// Strip Git pathspec magic, then check every path component, including aliases.
+const namesGitDir = v => hasGitMetadata(String(v).replace(/^:(\([^)]*\)|[^A-Za-z0-9.(]*)/, '')); 
 // Dangerous short options per subcommand (also inside clusters such as -ix): rebase -x <cmd> runs a shell command,
 // grep -O<cmd> runs a pager program.
 const BAD_SHORT = { rebase: "x", grep: "O" };
@@ -144,7 +145,7 @@ export function checkWorkPath(p) {
   if (parts.some((s) => s === ".")) return `refused path "${p}" ("." is not allowed as a path part)`;
   if (p.endsWith("/")) return `refused path "${p}" (a file path can't end with /)`;
   if (parts.includes("")) return `refused path "${p}" (empty folder name (//))`;
-  if (parts[0].toLowerCase() === ".git") return `refused path "${p}" (.git is off limits)`;
+  if (hasGitMetadata(p)) return `refused path "${p}" (.git is off limits)`;
   return null;
 }
 
@@ -188,6 +189,8 @@ export function checkRunArgs(args) {
     return `git ${sub} is not allowed here${hint} (allowed: ${[...RUN_ALLOWED].join(", ")}; pushing is git_push)`;
   }
   if (sub === "lfs" && !LFS_ALLOWED.has(rest[0])) return `git lfs ${rest[0] || ""} is not allowed (allowed: ${[...LFS_ALLOWED].join(", ")}; git_push uploads LFS objects)`;
+  if (sub==='update-index' && rest.some(a=>/(^|[=,])0*160000(,|$)/.test(a))) return 'gitlink mode 160000 is not allowed';
+  if (sub==='update-index' && rest.some(a=>a.startsWith('--') && a.length>2 && ['--cacheinfo','--index-info'].some(n=>n.startsWith(a.split('=')[0])))) return 'direct index entries are not allowed';
   const fetching=sub==='fetch' || (sub==='lfs' && rest[0]==='fetch');
   let afterDashes = false;
   let messageNext = false;
@@ -276,14 +279,13 @@ export function linksOutside(root, rel) {
 
 /** Security review G1: does `full` (symlinks on the way followed) land in root's own .git folder? Creates nothing. */
 export function insideGitDir(root, full) {
-  const gitDir = path.join(root, ".git").toLowerCase();
+  if (hasGitMetadata(path.relative(root,full))) return true;
   let d = full;
   for (;;) {
     let real = null;
     try { real = fs.realpathSync(d); } catch { real = null; }
     if (real !== null) {
-      const res = path.join(real, path.relative(d, full)).toLowerCase();
-      return res === gitDir || res.startsWith(gitDir + path.sep);
+      return hasGitMetadata(path.relative(root, path.join(real, path.relative(d,full))));
     }
     const up = path.dirname(d);
     if (up === d) return false;
@@ -348,7 +350,11 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (identity) Object.assign(e, { GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email });
     return e;
   }
-  const PRE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=" + (env.GIT_ALLOW_PROTOCOL_TEST ? "always" : "never"), "-c", "advice.detachedHead=false"];
+  // Preserve Git's owner check (reset exceptions, never trust '*'). Do not
+  // inspect nested worktrees, including submodules already in a checkout.
+  const PRE = ['-c','safe.directory=', '-c','submodule.recurse=false', '-c','fetch.recurseSubmodules=false',
+    '-c','diff.ignoreSubmodules=all','-c','core.protectHFS=true','-c','core.protectNTFS=true',
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=" + (env.GIT_ALLOW_PROTOCOL_TEST ? "always" : "never"), "-c", "advice.detachedHead=false"];
   // Git LFS: the clean/smudge filters normally live in the global config (which is off here), so they are given per
   // command when git-lfs is installed. A repository's .gitattributes can then only name this one filter.
   let lfsPre = null;
@@ -374,10 +380,19 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     // Never attach a helper to config, remote setup or local LFS inspection.
     const needsAuth=scopes.length && !['config','remote','init','rev-parse','symbolic-ref','status','branch','show-ref','count-objects'].includes(args[0]) &&
       (args[0]!=='lfs' || isNetworkGit(args));
-    const argv=[...PRE, ...(await lfsArgs()), ...args];
-    const options={cwd:s ? s.dir : root,env:baseEnv(s ? s.home : root),timeoutMs,runAs};
+    const command=args[0]==='status' ? ['status','--ignore-submodules=all',...args.slice(1)] : args;
+    const argv=[...PRE, ...(await lfsArgs()), ...command];
+    const child=baseEnv(s ? s.home : root);
+    child.GIT_CEILING_DIRECTORIES=path.resolve(s ? s.base : path.dirname(root));
+    child.GIT_DISCOVERY_ACROSS_FILESYSTEM='0';
+    child.GIT_NO_REPLACE_OBJECTS='1';
+    if(s) {
+      child.GIT_DIR=path.resolve(s.dir,'.git');
+      child.GIT_WORK_TREE=path.resolve(s.dir);
+    }
+    const options={cwd:s ? s.dir : root,env:child,timeoutMs,runAs};
     const r=await withGitCredential(root,needsAuth ? selected : null,scopes,options,o=>exec(argv,o));
-    return {code:r.code,stdout:scrub(r.stdout,selected),stderr:scrub(r.stderr,selected),truncated:r.stdout.length>=4*MAX_OUT};
+    return {code:r.code,stdout:scrub(r.stdout,selected),stderr:scrub(r.stderr,selected),truncated:!!r.truncated || (r.stdout || '').length>=4*MAX_OUT};
   }
   async function ensureIdentity() {
     if (identity) return;
@@ -532,6 +547,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         const full = path.join(s.dir, f.path);
         // Refuse writes through a symbolic link that leaves the work tree (checked again right before writing).
         if (!insideTree(root, full)) refuse(`git_session_write: ${f.path} leaves the work tree`);
+        if (insideGitDir(root,full)) refuse('git_session_write: .git is off limits');
         const parent = path.dirname(full);
         fs.mkdirSync(parent, { recursive: true });
         const realParent = fs.realpathSync(parent);
@@ -600,6 +616,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         // "=" and the value glued to a short option (-Fx). Sessions are locked, so nothing changes in between.
         for (const c of new Set([x, v, ...shortValues(x)])) {
           // round 6: no "-" exception - a file name may start with "-" (-F-env reads the file "-env")
+          if (c && !/^[\/~]/.test(c) && insideGitDir(root,path.join(root,c))) refuse('git_run: path leads into .git, which is off limits');
           if (c && !/^[\/~]/.test(c) && linksOutside(root, c)) refuse(`git_run: "${x}" is a symlink to something outside the work tree; git may not read through it`);
         }
       }
