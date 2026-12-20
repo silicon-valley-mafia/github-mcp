@@ -61,7 +61,7 @@ export async function coordinate(storage,b,now=Date.now()) {
       before:s.plan?.before,after:s.plan?.after});
     if(!map(b)||typeof b.op!=='string')return {error:'Expected a storage operation'};
     if(b.op==='inspect')return s.plan?{source:s.plan.source,next:s.plan.next,roles:Object.keys(s.plan.after||s.plan.before||{}),
-      since:s.since,revision:s.revision,active:s.until>now,error:s.problem}:null;
+      since:s.since,revision:s.revision,active:s.until>now,error:s.problem||s.runnerProblem,canClear:!!s.problem}:null;
     if(b.op==='plan'&&!validPlan(b.plan))return {error:'Invalid storage plan',stale:true};
     if(b.op==='lateFailure') {
       if(!validRepo(b.source))return {stale:true};
@@ -96,7 +96,7 @@ export async function coordinate(storage,b,now=Date.now()) {
     }
     else if (b.op==='plan') {
       if (s.plan || !validRepo(b.plan?.source) || !validRepo(b.plan?.next)) return {stale:true};
-      s.plan=b.plan;s.since=now;delete s.problem;delete s.edited;
+      s.plan=b.plan;s.since=now;delete s.problem;delete s.runnerProblem;delete s.edited;
     } else if (b.op==='commit' && s.plan) {
       const {source,next,after}=s.plan;
       if(s.writerRetries)delete s.writerRetries[source.toLowerCase()];
@@ -121,7 +121,7 @@ export async function coordinate(storage,b,now=Date.now()) {
       s.last={source:s.plan?.source||b.source,at:now,ok:false};
       // A failed writer check can precede plan storage.
       remember(s,{...b,source:s.last.source});
-      if(s.plan&&!b.rolledBack)s.problem='Runner could not verify rollback';
+      if(s.plan&&!b.rolledBack)s.runnerProblem='Runner could not verify rollback';
       if (b.rolledBack && s.plan) {
         // A runner starting during compensation may have used the successor.
         // Keep it for reads only, never as evidence authorizing a redirect.
