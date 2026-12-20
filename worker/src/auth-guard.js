@@ -47,11 +47,37 @@ async function counter(store, key, now) {
   if (now - c.since > FAIL_WINDOW_MS) return { n: 0, since: now };
   return c;
 }
+// Only successful admin logins confer trust. Hash the exact address, not the
+// IPv6 /64 used for throttling. An absent edge address can never be trusted.
+const TRUST_KEY = 'recent-admin-addresses';
+const TRUST_MS = 30 * 86400000;
+async function addressHash(ip) {
+  const address = String(ip || '').trim().toLowerCase();
+  if (!address || address === 'unknown') return null;
+  const data = new TextEncoder().encode('admin-address:' + address);
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',data)), x => x.toString(16).padStart(2,'0')).join('');
+}
+async function recentAddresses(store, now) {
+  return ((await store.get(TRUST_KEY)) || []).filter(x => x.at <= now && now - x.at < TRUST_MS);
+}
+export async function loginSuccess(store, kind, ip, now = Date.now()) {
+  // One trusted sign-in must not reset the global budget for other addresses.
+  await store.delete(`fail:${kind}:ip:${ipKey(ip)}`);
+  if (kind !== 'admin') return;
+  const hash = await addressHash(ip);
+  if (!hash) return;
+  const recent = await recentAddresses(store,now);
+  await store.put(TRUST_KEY,[{hash,at:now}, ...recent.filter(x=>x.hash!==hash)].slice(0,20));
+}
 export async function failCheck(store, kind, ip, now = Date.now()) {
   const a = await counter(store, `fail:${kind}:ip:${ipKey(ip)}`, now);
   const all = await counter(store, `fail:${kind}:all`, now);
   if (a.n >= FAIL_MAX) return { locked: true, retry_ms: a.since + FAIL_WINDOW_MS - now, left: 0 };
-  if (all.n >= FAIL_MAX_ALL) return { locked: true, retry_ms: all.since + FAIL_WINDOW_MS - now, left: 0, all: true };
+  if (all.n >= FAIL_MAX_ALL) {
+    const hash = await addressHash(ip);
+    const trusted = !!hash && (await recentAddresses(store,now)).some(x => x.hash === hash);
+    return { locked:true, retry_ms:all.since + FAIL_WINDOW_MS - now, left:0, all:true, trusted };
+  }
   return { locked: false, left: FAIL_MAX - a.n };
 }
 export async function failAdd(store, kind, ip, now = Date.now()) {
@@ -151,6 +177,10 @@ export class AuthGuard {
     try { b = await request.json(); } catch {}
     const now = Date.now();
     const kind = b.kind === "admin" ? "admin" : "oauth";
+    if (b.op === 'login_success') {
+      await this.state.blockConcurrencyWhile(() => loginSuccess(this.store,kind,b.ip,now));
+      return Response.json({ok:true});
+    }
     if (b.op === "fail_check") return Response.json(await failCheck(this.store, kind, b.ip, now));
     if (b.op === "fail_add") return Response.json(await failAdd(this.store, kind, b.ip, now));
     if (b.op === "fail_clear") { await failClear(this.store, kind, b.ip); return Response.json({ ok: true }); }
@@ -274,7 +304,7 @@ function failureStore(env) {
     put(k,v) {
       if (entries.size >= 4096 && !entries.has(k)) {
         const cutoff = Date.now() - FAIL_WINDOW_MS;
-        for (const [id,c] of entries) if (c.since < cutoff) entries.delete(id);
+        for (const [id,c] of entries) if (id !== TRUST_KEY && c.since < cutoff) entries.delete(id);
         if (entries.size >= 4096) {
           const oldest = [...entries.keys()].find(id => id.includes(':ip:'));
           entries.delete(oldest);
@@ -286,7 +316,14 @@ function failureStore(env) {
   };
 }
 export const guard = {
-  async check(env, kind, ip) { return (await call(env, { op: "fail_check", kind, ip })) || failCheck(failureStore(env), kind, ip); },
+  async check(env, kind, ip) {
+    if (!env.AUTH_GUARD) return failCheck(failureStore(env),kind,ip);
+    return (await call(env,{op:'fail_check',kind,ip})) || {locked:true,left:0,retry_ms:60000};
+  },
+  async success(env, kind, ip) {
+    if (!env.AUTH_GUARD) return loginSuccess(failureStore(env),kind,ip);
+    await call(env,{op:'login_success',kind,ip});
+  },
   async fail(env, kind, ip) { return (await call(env, { op: "fail_add", kind, ip })) || failAdd(failureStore(env), kind, ip); },
   async clear(env, kind, ip) { if (!(await call(env, { op: "fail_clear", kind, ip }))) await failClear(failureStore(env), kind, ip); },
   async claim(env, g, exp) { const r = await call(env, { op: "claim_code", g, exp }); return r ? !!r.ok : claimCode(kvStore(env), g, exp); },

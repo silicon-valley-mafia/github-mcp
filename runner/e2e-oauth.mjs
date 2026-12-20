@@ -62,7 +62,7 @@ async function main() {
   check("approval page shown, framing blocked", page.status === 200 && !!req && page.headers.get("x-frame-options") === "DENY");
   if (!req) return;
   const noPkce = await fetch(`${as.authorization_endpoint}?${new URLSearchParams({ response_type: "code", client_id: reg.client_id, redirect_uri: CB, state })}`, { redirect: "manual" });
-  check("PKCE required", noPkce.status === 302 && new URL(noPkce.headers.get("location")).searchParams.get("error") === "invalid_request");
+  check('PKCE required', noPkce.status === 400 && !noPkce.headers.has('location') && (await noPkce.text()).includes('invalid_request'));
 
   // 5. approve
   const ap = await fetch(as.authorization_endpoint, form({ req, password: PW, decision: "approve" }));

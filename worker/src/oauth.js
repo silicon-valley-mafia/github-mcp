@@ -333,7 +333,7 @@ async function authorizePost(request, env) {
   // no longer lock the owner out
   const ip = clientIp(request);
   const lock = await guard.check(env, "oauth", ip);
-  if (lock.locked && !lock.all) {
+  if (lock.locked && (!lock.all || !lock.trusted)) {
     return htmlPage("Try again later", `<p class="err">Too many wrong passwords. Approval is locked for about ${Math.max(1, Math.ceil(lock.retry_ms / 60000))} minutes.</p>`, 429);
   }
   const pw = String(f.password || "");
@@ -343,12 +343,12 @@ async function authorizePost(request, env) {
     if (lock.all) return htmlPage('Try again later', '<p>Too many failed approvals. Try again later.</p>', 429);
     return consentPage(q, f.req, o, `Wrong password (${r.left} tries left before a 15-minute lock).`);
   }
-  if (lock.left < FAIL_MAX) await guard.clear(env, "oauth", ip); // a right password clears earlier misses
+  if (lock.left < FAIL_MAX) await guard.success(env, 'oauth', ip); // a right password clears earlier misses
   const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, implicitRedirect: q.implicitRedirect, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
   const approved = redirectWith(q.ru, { code, state: q.st, iss: o });
   // Some browsers apply form-action to redirects too. End the form submission
   // locally, then navigate from a fresh document only after successful approval.
-  if (request.headers.get('sec-fetch-mode') === 'navigate' || request.headers.get('accept')?.includes('text/html')) {
+  if (request.headers.get('sec-fetch-mode') === 'navigate') {
     const nonce = randomHex(16);
     const page = htmlPage('Connection approved', `<p><a id="callback" href="${esc(approved.headers.get('location'))}">Return to the app</a></p>` +
       `<script nonce="${nonce}">location.replace(document.getElementById('callback').href)</script>`);

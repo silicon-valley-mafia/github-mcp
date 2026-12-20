@@ -726,10 +726,18 @@ async function adminAttempt(request, env, path, deps) {
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
   return res;
 }
+function foreignAdminWrite(request) {
+  if (request.method === 'GET') return false;
+  const origin = request.headers.get('origin'), site = request.headers.get('sec-fetch-site');
+  return (origin !== null && origin !== new URL(request.url).origin) ||
+    (site !== null && site !== 'same-origin' && site !== 'none');
+}
+const originRefusal = () => j({error:'cross-origin admin request refused'},403);
+
 async function handleAdminLocked(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
-  if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
+  if (path === "/admin/control" && request.method === "POST") return foreignAdminWrite(request) ? originRefusal() : control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
 
   // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
   // B6: so does reading the event files (a GET that uses a GitHub credential): ONE read of the newest admin doc
@@ -752,11 +760,12 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   if (path === "/admin/login" && request.method === "POST") {
+    if (foreignAdminWrite(request)) return originRefusal();
     // G11: per address (+ a high all-addresses limit), in the AuthGuard object: a stranger can't lock the owner out
     const ip = clientIp(request);
     const lock = await guard.check(env, "admin", ip);
     const limited = () => j({ error: 'too many failed logins; try again later', retry_after_s: Math.max(1, Math.ceil(lock.retry_ms / 1000)) }, 429);
-    if (lock.locked && !lock.all) return limited();
+    if (lock.locked && (!lock.all || !lock.trusted)) return limited();
     const b = (await readBody(request)) || {};
     const mode = loginMode(s, env);
     const c = await checkCreds(env, s, b.passcode, b.password, safeEqual, mode);
@@ -771,11 +780,12 @@ async function handleAdminLocked(request, env, path, deps) {
     s.sessions = [...(s.sessions || []).filter((x) => x.exp > now), { h: await sha256hex(token), exp: now + SESSION_MS }].slice(-5);
     logEvent(s, `login ok (${[c.passOk && "passcode", c.pwOk && "master password"].filter(Boolean).join(" + ")})`);
     await saveState(env, s);
-    await guard.clear(env, "admin", ip);
+    await guard.success(env, 'admin', ip);
     return j({ ok: true }, 200, { "set-cookie": `gm_admin=${token}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_MS / 1000}` });
   }
 
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
+  if (foreignAdminWrite(request)) return originRefusal();
   if (path === '/admin/manifest-post' && request.method === 'GET') return manifestHandoff();
   if(path==='/admin/api/pc-fallback') {
     if(env.PC_PROVIDER!=='on')return notFound();

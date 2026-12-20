@@ -1599,12 +1599,6 @@ export default {
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
     try {
-      if ((path === '/admin' || path.startsWith('/admin/')) && request.method !== 'GET') {
-        const origin = request.headers.get('origin');
-        const site = request.headers.get('sec-fetch-site');
-        if ((origin !== null && origin !== u.origin) || (site !== null && site !== 'same-origin' && site !== 'none'))
-          return json({error:'cross-origin admin request refused'}, 403);
-      }
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       if (path === "/mcp") return await handleMcp(request, env, ctx);
       if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') ||
