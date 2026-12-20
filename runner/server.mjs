@@ -596,8 +596,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       credential:role=>role==='audit'?auditGh:role==='logs'?logsGh:adminGh,
       ...storageProofSources(pool,extras,process.env),
       notify:result=>{
-        console.log('storage rollover: '+result);
         if(result==='rotated') fs.writeFileSync(path.join(process.env.RUNNER_TEMP||'/tmp',`.storage-handover-${process.env.GITHUB_RUN_ID}`),'1',{mode:0o600});
+        console.log('storage rollover: '+result);
       }}) : undefined;
   const follow=(role,client,write)=>async args=>{
     if(!liveStorage)return write(args);
