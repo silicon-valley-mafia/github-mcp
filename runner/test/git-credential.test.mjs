@@ -80,3 +80,60 @@ test('offline Git helper matches only configured GitHub HTTPS repository and LFS
   });
   assert.deepEqual(fs.readdirSync(root).filter(x=>x.startsWith('.mcp-credential-')),[]);
 });
+
+test('locked store preserves success, cleans lock and retries after aging on a local command',async t=>{
+  const root=temp(t), result={code:0,stdout:'pushed'}, warnings=[];
+  let file;
+  const original=fs.rmSync;
+  t.mock.method(console,'warn',(...args)=>warnings.push(args));
+  t.mock.method(fs,'rmSync',(name,opts)=>{
+    if(name===file)throw Error('private fixture detail '+name);
+    return original(name,opts);
+  });
+  const got=await withGitCredential(root,'synthetic-fixture',['me/demo'],{env:{}},async({env})=>{
+    file=path.resolve(env.MCP_GIT_STORE);
+    fs.writeFileSync(file+'.lock','fixture');
+    return result;
+  });
+  assert.equal(got,result);
+  assert.deepEqual(warnings,[['Git credential cleanup deferred to stale sweep']]);
+  assert.ok(fs.existsSync(file));
+  assert.equal(fs.existsSync(file+'.lock'),false);
+  const local=fn=>withGitCredential(root,null,[],{env:{}},fn);
+  await local(()=>assert.ok(fs.existsSync(file)));
+  age(file);
+  await local(()=>assert.equal(fs.existsSync(file),false));
+});
+
+test('a locked credential and a failed logger do not replace the original Git error',async t=>{
+  const root=temp(t), failure=Error('original failure');
+  const original=fs.rmSync;
+  t.mock.method(fs,'rmSync',(name,opts)=>{
+    if(path.basename(name).startsWith('.mcp-credential-'))throw Error('locked');
+    return original(name,opts);
+  });
+  t.mock.method(console,'warn',()=>{throw Error('logging unavailable');});
+  await assert.rejects(withGitCredential(root,'synthetic-fixture',['me/demo'],{env:{}},async()=>{throw failure;}),e=>e===failure);
+});
+
+test('session open and authenticated command sweep only stale owned files, not active stores or locks',async t=>{
+  const {makeGitSessions}=await import('../git-sessions.mjs');
+  const root=temp(t);
+  const g=makeGitSessions({root,runAs:null,env:{ALLOWED_OWNERS:'me'},exec:async()=>assert.fail('unexpected Git command')});
+  t.after(()=>g.closeAll());
+  const stale=path.join(root,'.mcp-credential-'+'c'.repeat(32)), unrelated=stale+'.other';
+  for(const name of [stale,unrelated]) {fs.writeFileSync(name,'fixture');age(name);}
+  await assert.rejects(g.tools.git_session_open({owner:'me',repo:'..'}),/bad owner or repo/);
+  assert.equal(fs.existsSync(stale),false);
+  const command=fn=>withGitCredential(root,'synthetic-fixture',['me/demo'],{env:{}},fn);
+  await command(async({env})=>{
+    const active=env.MCP_GIT_STORE;
+    fs.writeFileSync(active+'.lock','fixture');age(active);age(active+'.lock');
+    fs.writeFileSync(stale,'fixture');age(stale);
+    await command(()=>{
+      assert.equal(fs.existsSync(stale),false);
+      for(const name of [active,active+'.lock',unrelated])assert.ok(fs.existsSync(name));
+    });
+  });
+  assert.deepEqual(fs.readdirSync(root),[path.basename(unrelated)]);
+});
