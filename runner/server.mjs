@@ -540,7 +540,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   syncOwners();
   setInterval(() => { pool.refresh().then(syncOwners, () => {}); }, 60000).unref();
   const tokenNow = (tool) => pool.current(tool);
-  const gh = makeGh(token, (url, init) => pool.fetch(url, init));
+  const gh = makeGh(token, (url, init) => pool.fetch(url, init), { credentialKind: pool.credentialKind });
   // Files GitHub's REST blob API refuses as too large (>= ~30 MB) are pushed with git instead (big-blobs.mjs).
   setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
   const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow });

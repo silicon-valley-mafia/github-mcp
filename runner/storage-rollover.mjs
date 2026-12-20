@@ -1,3 +1,4 @@
+import {setTimeout as delay} from 'node:timers/promises';
 import {roles as productionRoles,drillRole,registry,historyKey as productionHistory,eq,unique,validRepo} from '../worker/src/storage-roles.js';
 
 const check=(ok,message)=>{if(!ok) throw Error(message);};
@@ -29,15 +30,49 @@ export function workerControl(env,fetchImpl=fetch,drill=false) {
     return result;
   };
 }
-// Installation tokens can omit permissions. A loose empty blob proves Contents
-// write without creating a commit, changing a ref, or uploading any user data.
+const emptyBlob='e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
+const blobBody={content:'',encoding:'utf-8'};
+const confirmsBlob=r=>r.status===201 && r.data?.sha===emptyBlob;
+const isPrivateRepo=(full,d)=>eq(d?.full_name,full) && d.private===true &&
+  d.visibility==='private' && !d.archived && !d.disabled;
+// Preserve PAT behavior. A loose empty blob does not create a commit, change
+// a ref, or upload user data.
 async function writableRepo(client,full,d) {
-  if(!eq(d?.full_name,full)||d.private!==true||d.visibility!=='private'||d.archived||d.disabled)return false;
+  if(!isPrivateRepo(full,d))return false;
   if(d.permissions?.push!==undefined)return d.permissions.push===true;
-  const probe=await client('POST',`/repos/${full}/git/blobs`,{content:'',encoding:'utf-8'});
-  return probe.status===201 && probe.data?.sha==='e69de29bb2d1d6434b8b29ae775ad8c2e48c5391';
+  return confirmsBlob(await client('POST',`/repos/${full}/git/blobs`,blobBody));
 }
-export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false}) {
+const sleep=(ms,signal)=>delay(ms,undefined,{signal});
+const hidden=status=>status===403 || status===404;
+async function writerAccess(client,full,pause,allowMissingPat=true) {
+  const path=`/repos/${full}`,signal=AbortSignal.timeout(6500);
+  const opts={allow:[403,404],includeCredential:true,signal};
+  let r=await client('GET',path,undefined,opts);
+  if(r.credentialKind!=='app') {
+    check(r.status!==403 && (allowMissingPat || r.status!==404),'role cannot read successor');
+    return await writableRepo(client,full,r.data) ? r.data : null;
+  }
+  // An installation can report all permissions false and still write;
+  // new repositories can also be temporarily invisible to the installation.
+  for(const backoff of [500,1000,2000,0]) {
+    if(signal.aborted || r.credentialKind!=='app')break;
+    if(!hidden(r.status)) {
+      if(!isPrivateRepo(full,r.data))break;
+      const proof=await client('POST',path+'/git/blobs',blobBody,opts);
+      // A token-pool fallback to a PAT cannot prove App access.
+      if(proof.credentialKind!=='app')break;
+      if(confirmsBlob(proof))return r.data;
+      if(!hidden(proof.status))break;
+    }
+    if(!backoff)break;
+    await pause(backoff,signal);
+    if(signal.aborted)break;
+    if(hidden(r.status))r=await client('GET',path,undefined,opts);
+  }
+  // Do not create more numbered repos to work around missing installation access.
+  throw Error('App installation cannot read or write successor');
+}
+export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep}) {
   const roles=drill?drillRole:productionRoles,keys=Object.keys(roles);
   const historyKey=drill?()=> 'STORAGE_DRILL_REPO_OLD':productionHistory;
   const base=registry(env,roles), root=`/repos/${env.GITHUB_REPOSITORY}/actions/variables`;
@@ -194,8 +229,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           let writable=true;
           for(const role of group) {
             const client=credential(role);
-            const test=await client('GET','/repos/'+full,undefined,{allow:[404]});
-            if(test.status===404 || !await writableRepo(client,full,test.data)) {writable=false;break;}
+            if(!await writerAccess(client,full,probePause)) {writable=false;break;}
           }
           if(!writable) {
             check(r.status!==201,'grant writer access to created repository');
@@ -223,8 +257,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
         Object.keys(plan.changes).every(k=>keys.some(r=>k===roles[r]||k===historyKey(r))),'invalid plan');
       for(const role of Object.keys(plan.after)) {
         const client=credential(role);
-        const d=(await client('GET','/repos/'+plan.next)).data;
-        check(await writableRepo(client,plan.next,d),'role cannot write successor');
+        const d=await writerAccess(client,plan.next,probePause,false);
+        check(d,'role cannot write successor');
         if(role==='audit' && env.AUDIT_LOG_BRANCH && env.AUDIT_LOG_BRANCH!==d.default_branch)
           await credential(role)('GET',`/repos/${plan.next}/branches/${encodeURIComponent(env.AUDIT_LOG_BRANCH)}`);
       }

@@ -42,7 +42,7 @@ function owned(env,repo,d) {
 }
 
 export async function drillPhase({env,phase,admin,writer,control,commit=logCommit(writer,commitChanges),
-  stop,pass=()=>{},mask=()=>{}}) {
+  stop,pass=()=>{},mask=()=>{},probePause}) {
   check(['plan','resume'].includes(phase) && env.STORAGE_DRILL_ENABLED==='on' &&
     validRepo(env.GITHUB_REPOSITORY) && [env.GITHUB_REPOSITORY_ID,env.GITHUB_RUN_ID,env.GITHUB_RUN_ATTEMPT]
       .every(v=>typeof v==='string' && /^[1-9]\d*$/.test(v)),'config');
@@ -160,7 +160,7 @@ export async function drillPhase({env,phase,admin,writer,control,commit=logCommi
       ['POST','PATCH'].includes(method) && [expected[key],key===pointer?source:old].includes(body.value));
     return request('variables',admin,method,url,body,opts);
   };
-  const make=controller=>makeRollover({env:config,drill:true,admin:guarded,credential:()=>activeWriter,control:controller});
+  const make=controller=>makeRollover({env:config,drill:true,admin:guarded,credential:()=>activeWriter,control:controller,probePause});
   const write=async(live,side,expectedRepo)=>{
     const role=await live.resolve('drill');
     check(role.repo===expectedRepo);
@@ -278,8 +278,9 @@ async function main(env,phase) {
   // Pin this short proof to the selected logs credential: a quota fallback
   // must not let the admin PAT stand in for a configured installation.
   const selected=runInternal('logs',()=>pool.current(),{inherit:false});
-  if(env.GH_APP_ID || env.GH_APP_PRIVATE_KEY)check(pool.nameOf(selected)==='app','writer');
-  const writer=internalGh('logs',makeGh(selected),{inherit:false});
+  const credentialKind=pool.nameOf(selected)==='app'?'app':'pat';
+  if(env.GH_APP_ID || env.GH_APP_PRIVATE_KEY)check(credentialKind==='app','writer');
+  const writer=internalGh('logs',makeGh(selected,fetch,{credentialKind}),{inherit:false});
   await drillPhase({env,phase,admin:makeGh(env.MCP_GH_PAT),writer,control:workerControl(env,fetch,true),
     mask:full=>{console.log(`::add-mask::${full}`);console.log(`::add-mask::${full.split('/')[1]}`);},
     pass:label=>console.log('PASS '+label),stop:()=>process.exit(86)});
