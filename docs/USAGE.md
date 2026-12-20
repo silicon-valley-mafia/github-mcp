@@ -613,13 +613,18 @@ Example - executable script + annotated tag:
 
 `git_run` allows: status diff log show add rm mv commit merge rebase cherry-pick revert tag reset restore checkout
 switch branch fetch stash ls-files ls-tree rev-parse rev-list blame describe shortlog grep apply update-index cat-file
-merge-base lfs (track / untrack / ls-files / status / env / version) clean notes show-ref for-each-ref count-objects.
+merge-base lfs (track / untrack / ls-files / status / version / fetch) clean notes show-ref for-each-ref count-objects.
 Refused: push / config / remote / submodule / clone, options that run programs (`rebase -x` / `--exec`,
 `grep -O`, `--upload-pack`, `--ext-diff`...), `--recurse-submodules`, absolute or `../` paths, URLs. A failed git
 command is a normal reply with `exit_code` and `stderr` (for example a merge conflict: fix with `git_session_write`,
 then `add` + `commit`).
 
-**Rules.** The token never touches the disk and is removed from all output; no hooks, no global config, no editor
+**Rules.** Git sessions, branch transfers and large-blob pushes use a temporary Git credential store
+outside the worktree, scoped to HTTPS on github.com and the selected repository paths (including LFS).
+The runner creates a private file (0600 on POSIX) per command that may need authentication and removes
+it when that command finishes, including on failure. No token or authorization header is passed in the
+Git child environment or command line. Output scrubbing remains enabled. `git config` and `git lfs env`
+are not available via `git_run`. No hooks, no global config, no editor
 (`rebase -i` runs non-interactively). Nothing can be written under `.git/`. `git_push` refuses commits that touch
 `.github/workflows` (unless the connection's *workflows* setting allows it), never uses plain `--force`, and `force_with_lease` (history rewrite) needs full access **and** the
 variable `GIT_FORCE_PUSH=on`. A rejected push (the branch moved) says so: `git_run ["fetch","origin","BRANCH"]`, then
@@ -662,7 +667,7 @@ One allow-listed `gh` command per call, always against `owner`/`repo` (set as `G
 - Never pass a runner path. File-input options (`--input`, `-i`, `--body-file`, `--notes-file`, `-F`, `*-file`) require `-` and nonempty `stdin_text` where supported, e.g. `args: ["issue","comment","3","--body-file","-"]` with `stdin_text: "Reviewed"`. Local templates, recovery files and interactive editors are refused. `secret set` takes the value directly from `stdin_text`.
 - Release assets must match explicit relative names in `files`; no wildcards. `repo view` and `repo sync` accept only the requested `owner/repo` as an explicit repository. This includes `--source OWNER/REPO`, `--source=OWNER/REPO` and `-s OWNER/REPO` on sync. `-R` and `--repo` remain disabled in all forms.
 - Output filters (`--jq`, `-q`, `--template`, `-t`) reject the whole words `env` and `$ENV`, not names like `environment`. A `-t` title is text, not a filter.
-- The selected GitHub credential is stored only for the call in a private `GH_CONFIG_DIR/hosts.yml` outside the work folder (POSIX modes 0700 directory, 0600 file). The runner removes this directory on success and failure. It does not set token variables in the `gh` child environment.
+- The selected GitHub credential is stored only for the call in a private `GH_CONFIG_DIR/hosts.yml` outside the work folder (POSIX modes 0700 directory, 0600 file). The runner removes this directory on success and failure. It does not set token variables in the `gh` child environment. At startup and before every `gh_run`, the runner sweeps inactive `c-` call folders older than 10 minutes, including their private config and work folders.
 - Each call runs in a new empty work folder (no inherited gh config, aliases or extensions); `files` (≤ 50, ≤ 100 MB total, relative names) are written there first; the folder is deleted afterwards. The token and `stdin_text` are scrubbed from stdout / stderr. 100 s per command.
 - Reply: `{ exit_code, command, effect, repo, stdout, stderr }` — a failing gh command is a normal reply with `exit_code` ≠ 0.
 - Permissions: listed for every level; each call is judged by its sub-command (table above). Repo-limited connections: owner/repo must be listed. Branch-limited connections: gh writes are refused (they can't be tied to one branch).

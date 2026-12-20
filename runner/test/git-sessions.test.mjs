@@ -101,13 +101,13 @@ function fakeExec(log, { failClone = false, missingRepo = false, stdout = "" } =
     log.push({ args, env: opts.env, cwd: opts.cwd });
     const i = args.indexOf("clone");
     if (i >= 0 && missingRepo) return { code: 128, stdout: "", stderr: `Cloning into '${args[args.length - 1]}'...\nremote: Repository not found.\nfatal: repository 'https://github.com/me/r.git/' not found` };
-    if (i >= 0) { if (failClone) return { code: 128, stdout: "", stderr: `fatal: auth ${opts.env.GIT_CONFIG_VALUE_0}` }; fs.mkdirSync(args[args.length - 1], { recursive: true }); }
+    if (i >= 0) { if (failClone) return { code: 128, stdout: "", stderr: `fatal: auth ghp_SECRETTOKEN123 ${Buffer.from('x-access-token:ghp_SECRETTOKEN123').toString('base64')}` }; fs.mkdirSync(args[args.length - 1], { recursive: true }); }
     if (args.includes("lfs") && args.includes("version")) return { code: 1, stdout: "", stderr: "" };
     return { code: 0, stdout: stdout || "abc123\n", stderr: "" };
   };
 }
 
-test("open: owner checks, token only in env (never argv), session limit, unknown session", async () => {
+test("open: owner checks, token absent from env and argv, session limit, unknown session", async () => {
   const log = [];
   const g = makeGitSessions({ token: "ghp_SECRETTOKEN123", env: ENV, root: tmp(), exec: fakeExec(log), cfg: { ...gitConfig({}), maxSessions: 1 } });
   await assert.rejects(g.tools.git_session_open({ owner: "stranger", repo: "r" }), /not allowed/);
@@ -118,8 +118,19 @@ test("open: owner checks, token only in env (never argv), session limit, unknown
   assert.match(s.session_id, /^[0-9a-f]{24}$/);
   const clone = log.find((c) => c.args.includes("clone"));
   assert.ok(!clone.args.join(" ").includes("SECRETTOKEN"), "token not in argv");
-  assert.ok(Buffer.from(clone.env.GIT_CONFIG_VALUE_0.split(" ").pop(), "base64").toString().includes("ghp_SECRETTOKEN123"));
-  assert.equal(clone.env.GIT_CONFIG_KEY_0, "http.https://github.com/.extraheader");
+  assert.equal(clone.env.GIT_CONFIG_KEY_2,'credential.https://github.com.helper');
+  assert.equal(fs.existsSync(clone.env.MCP_GIT_STORE),false);
+  await assert.rejects(g.tools.git_run({session_id:s.session_id,args:['lfs','env']}),/not allowed/);
+  assert.ok(checkRunArgs(['config','--list']));
+  for(const args of [['status'],['fetch','origin'],['lfs','status'],['lfs','fetch','origin']])
+    await g.tools.git_run({session_id:s.session_id,args});
+  for(const child of log) {
+    const snapshot=JSON.stringify([child.args,child.env]);
+    assert.doesNotMatch(snapshot,/SECRETTOKEN|authorization:|extraheader/i);
+    assert.ok(!snapshot.includes(Buffer.from('x-access-token:ghp_SECRETTOKEN123').toString('base64')));
+    if(child.env.MCP_GIT_STORE)assert.equal(fs.existsSync(child.env.MCP_GIT_STORE),false);
+    if(child.args.includes('status'))assert.equal(child.env.MCP_GIT_STORE,undefined);
+  }
   assert.ok(clone.args.includes("core.hooksPath=/dev/null"));
   assert.equal(clone.env.GIT_CONFIG_GLOBAL, "/dev/null");
   assert.equal(clone.env.GIT_ALLOW_PROTOCOL, "https");
@@ -148,6 +159,7 @@ test("token is scrubbed from git output", async () => {
   const g = makeGitSessions({ token: "ghp_SECRETTOKEN123", env: ENV, root: tmp(), exec: fakeExec(log, { failClone: true }) });
   const e = await g.tools.git_session_open({ owner: "me", repo: "r" }).catch((x) => x);
   assert.match(e.message, /clone failed/);
+  assert.match(e.message,/\*\*\*/);
   assert.ok(!e.message.includes("SECRETTOKEN") && !e.message.includes(Buffer.from("x-access-token:ghp_SECRETTOKEN123").toString("base64")));
   g.closeAll();
 });
@@ -528,4 +540,26 @@ test("audit 2026-12-15: git_session_close takes owner / repo like git_push; anot
   await assert.rejects(g.tools.git_session_close({ session_id: s.session_id, owner: "you" }), /Nothing was closed/);
   assert.deepEqual(await g.tools.git_session_close({ session_id: s.session_id, owner: "ME", repo: "R" }), { closed: true, session_id: s.session_id });
   g.closeAll?.();
+});
+
+test('transfer child environments stay clean through source and target fetch',async t=>{
+  const root=tmp(), token='transfer-fixture', snapshots=[];
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const exec=async(args,{env})=>{
+    snapshots.push({args,env});
+    if(args.includes('init'))fs.mkdirSync(args.at(-1),{recursive:true});
+    if(args.includes('fetch') && args.includes('origin'))return {code:1,stdout:'',stderr:'fixture stop'};
+    return {code:0,stdout:'',stderr:''};
+  };
+  const g=makeGitSessions({root,token,env:ENV,exec,runAs:null});
+  t.after(()=>g.closeAll());
+  await assert.rejects(g.tools.git_branch_transfer({source_repo:'s',source_branch:'feat',owner:'me',repo:'t'}),/fixture stop/);
+  assert.equal(snapshots.filter(c=>c.args.includes('fetch')).length,2);
+  for(const {args,env} of snapshots){
+    const snapshot=JSON.stringify([args,env]);
+    assert.doesNotMatch(snapshot,/transfer-fixture|extraheader|authorization:/i);
+    assert.ok(!snapshot.includes(Buffer.from(`x-access-token:${token}`).toString('base64')));
+    if(args.includes('fetch'))assert.ok(env.MCP_GIT_STORE && !fs.existsSync(env.MCP_GIT_STORE));
+    if(args.includes('config'))assert.equal(env.MCP_GIT_STORE,undefined);
+  }
 });

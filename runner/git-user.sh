@@ -27,12 +27,13 @@ setup_git_user() {
   nodebin=$(command -v node 2>/dev/null || true)
   [ -z "$why" ] && [ -z "$nodebin" ] && why="node not found"
   if [ -z "$why" ]; then
+    sudo -n install -D -m 0644 -o root -g root runner/git-credential.mjs /usr/local/lib/mcp-git/git-credential.mjs 2>/dev/null || why="could not install Git credential support"
     sudo -n install -D -m 0755 -o root -g root runner/git-env-exec.mjs "$wrap" 2>/dev/null || why="could not install $wrap"
   fi
   # The runner's home (workspace, RUNNER_TEMP) closed to other users.
   [ -z "$why" ] && { chmod o-rwx "$HOME" 2>/dev/null || why="could not close $HOME to other users"; }
   # Proofs: git runs as the user through the helper and gets exactly the environment we send (the same
-  # GIT_CONFIG_* route that carries the auth header); the user can't read this job's environment or home; both users
+  # GIT_CONFIG_* route for non-secret helper settings); the user can't read this job's environment or home; both users
   # can create, read and delete in the shared folder.
   if [ -z "$why" ]; then
     local got

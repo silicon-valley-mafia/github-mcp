@@ -94,16 +94,39 @@ export function writeOriginGitDir(gitDir, owner, repo) {
     `[remote "origin"]\n\turl = https://github.com/${owner}/${repo}.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`, { mode: 0o600 });
 }
 
+const activeCalls = new Set();
+const STALE_CALL_MS = 10 * 60 * 1000;
+// Only remove this tool's own prior mkdtemp directories. Never follow links.
+export function sweepGhScratch(root, now = Date.now()) {
+  let entries;
+  try {
+    if (!fs.lstatSync(root).isDirectory()) return;
+    entries = fs.readdirSync(root, { withFileTypes: true });
+  } catch { return; }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !/^c-[A-Za-z0-9]{6}$/.test(entry.name)) continue;
+    const dir = path.resolve(root, entry.name);
+    if (activeCalls.has(dir)) continue;
+    try {
+      const st = fs.lstatSync(dir);
+      if (st.isDirectory() && now - st.mtimeMs > STALE_CALL_MS)
+        fs.rmSync(dir, { recursive: true, force: true });
+    } catch { /* a locked directory is retried on the next call */ }
+  }
+}
+
 export function makeGhCli({ token, secrets: extraSecrets = null, env = process.env, root = path.join(scratchRoot(env), "gh-cli"), exec = spawnGh, timeoutMs = 100000,
   tokenFor = null, sourceOf = null, guard = null } = {}) {
   // guard(call, args) -> refusal text or null: the workflow check for `pr merge` / `repo sync` (workflow-guard.mjs).
   // #131 tokenFor(owner, repo, write) -> an extra account's token for this repository, or null (main token).
+  sweepGhScratch(root);
   const stats = { calls: 0, refused: 0, failed: 0 };
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; throw new Error(`gh_run: ${m}. Nothing was changed.`); };
   const cap = (t) => (t.length > MAX_OUT ? `${t.slice(0, MAX_OUT)}\n...[${t.length - MAX_OUT} more characters cut]` : t);
 
   async function gh_run(a = {}) {
+    sweepGhScratch(root);
     // Recheck local and forwarded requests alike. Execute only the immutable
     // argv we checked, even if an asynchronous guard retains its input.
     a = { ...a, args: Array.isArray(a.args) ? Object.freeze([...a.args]) : a.args };
@@ -136,6 +159,7 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
     }
     fs.mkdirSync(root, { recursive: true, mode: 0o700 });
     const dir = fs.mkdtempSync(path.join(root, "c-"));
+    activeCalls.add(path.resolve(dir));
     try {
       const work = path.join(dir, "work"), home = path.join(dir, "home");
       fs.mkdirSync(work, { mode: 0o700 }); fs.mkdirSync(home, { mode: 0o700 });
@@ -191,6 +215,7 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
         stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
     } finally {
       // Also remove credentials on nonzero exit, timeout, setup or spawn failure.
+      activeCalls.delete(path.resolve(dir));
       fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     }
   }

@@ -6,7 +6,7 @@
 // exports GIT_RUN_AS / GIT_RUN_ROOT / GIT_RUN_NODE / GIT_RUN_EXEC; otherwise git runs as before and GIT_ISOLATION says
 // why (server_info -> git_sessions.isolation). Off switch: repository variable GIT_SEPARATE_USER=off.
 //
-// Each git command then runs as:  sudo -n -u <user> -- <node> <git-env-exec.mjs>   with { args, env, cwd, timeoutMs }
+// Each git command then runs as:  sudo -n -u <user> -- <node> <git-env-exec.mjs>   with { args, env, cwd, timeoutMs, store? }
 // as JSON on stdin. The token stays out of every command line, and sudo -E is not needed (GitHub's runners drop the
 // variables with it).
 import path from "node:path";
@@ -33,11 +33,11 @@ export function gitIsolation(env = process.env, platform = process.platform) {
 }
 
 // How to start one git command: { cmd, args, env, input? }. Without runAs: plain git with the given environment.
-export function gitCommand(args, { runAs = null, env = {}, cwd = null, timeoutMs = 100000 } = {}) {
+export function gitCommand(args, { runAs = null, env = {}, cwd = null, timeoutMs = 100000, store } = {}) {
   if (!runAs) return { cmd: "git", args, env };
   return { cmd: "sudo", args: ["-n", "-u", runAs.user, "--", runAs.node, runAs.exec],
     env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }, // sudo's own; git's comes on stdin
-    input: JSON.stringify({ args, env, cwd, timeoutMs }) };
+    input: JSON.stringify({ args, env, cwd, timeoutMs, store }) };
 }
 
 // Folder mode for folders the runner creates inside the shared session folder: with a default ACL the group bits

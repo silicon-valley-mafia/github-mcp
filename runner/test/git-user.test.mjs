@@ -110,15 +110,16 @@ test("gitIsolation explains the state (server_info)", () => {
   assert.match(gitIsolation({}, "win32"), /off \(win32\)/);
 });
 
-test("gitCommand: sudo -n -u user -- node helper; git's args + env (token) only on stdin, never on the command line", () => {
+test("gitCommand: sudo -n -u user -- node helper; credential payload only on stdin, never on the command line", () => {
   assert.deepEqual(gitCommand(["status"], { env: { A: "1" } }), { cmd: "git", args: ["status"], env: { A: "1" } });
   const runAs = { user: "mcpgit", root: "/srv/mcp-git", node: "/usr/local/bin/node", exec: "/usr/local/lib/mcp-git/git-env-exec.mjs" };
-  const env = { HOME: "/srv/mcp-git/x/h", GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic c2VjcmV0LXRva2Vu" };
-  const c = gitCommand(["-c", "core.hooksPath=/dev/null", "push"], { runAs, env, cwd: "/srv/mcp-git/x/w", timeoutMs: 100000 });
+  const env = { HOME: '/srv/mcp-git/x/h' };
+  const store={file:'/srv/mcp-git/.mcp-credential-'+'a'.repeat(32), contents:'synthetic-fixture'};
+  const c = gitCommand(['-c','core.hooksPath=/dev/null','push'], {runAs,env,cwd:'/srv/mcp-git/x/w',timeoutMs:100000,store});
   assert.equal(c.cmd, "sudo");
   assert.deepEqual(c.args, ["-n", "-u", "mcpgit", "--", runAs.node, runAs.exec]);
-  assert.ok(!JSON.stringify(c.args).includes("c2VjcmV0") && !JSON.stringify(c.env).includes("c2VjcmV0"), "token not on the command line nor in sudo's env");
-  assert.deepEqual(JSON.parse(c.input), { args: ["-c", "core.hooksPath=/dev/null", "push"], env, cwd: "/srv/mcp-git/x/w", timeoutMs: 100000 });
+  assert.doesNotMatch(JSON.stringify([c.args,c.env,JSON.parse(c.input).env]),/synthetic-fixture|authorization:|extraheader/i);
+  assert.deepEqual(JSON.parse(c.input), {args:['-c','core.hooksPath=/dev/null','push'],env,cwd:'/srv/mcp-git/x/w',timeoutMs:100000,store});
   assert.equal(dirMode(null), 0o700);
   assert.equal(dirMode({ user: "u", root: "/r" }), 0o770, "group bits = ACL mask, keeps the git user's access");
 });
@@ -133,6 +134,8 @@ test("makeGitSessions: with runAs every git command gets it, sessions live in th
   assert.ok(fs.existsSync(path.join(root, "git-sessions")));
   await g.tools.git_session_open({ owner: "me", repo: "app" }).catch(() => {});
   assert.ok(seen.length >= 1);
+  assert.ok(seen.some(o=>o.store));
+  for(const o of seen) assert.doesNotMatch(JSON.stringify(o.env),/authorization:|extraheader|x-access-token:/i);
   assert.ok(seen.every((o) => o.runAs === runAs), "every git command runs as the git user");
   const plain = makeGitSessions({ token: "t", env: { ALLOWED_OWNERS: "me", MCP_SCRATCH_DIR: root }, runAs: null, exec });
   assert.match(plain.stats().isolation, /^off/);
