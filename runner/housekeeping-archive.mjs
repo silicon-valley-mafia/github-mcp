@@ -1,3 +1,4 @@
+import { setTimeout as delay } from 'node:timers/promises';
 import { runRecord } from './housekeeping-backup.mjs';
 
 export const reasonCode = e => Number.isInteger(e?.status) && e.status>=400 && e.status<=599 ? `http_${e.status}` :
@@ -6,8 +7,30 @@ const emptyZip=Buffer.from('504b0506'+'00'.repeat(18),'hex');
 // GitHub can return a canonical empty ZIP when jobs never started. A rerun
 // can also list jobs inherited from earlier attempts; check the attempt itself.
 const allowedEmptyConclusion = value => ['cancelled','skipped','failure'].includes(value);
+const allowedZeroConclusion = value => ['cancelled','skipped','startup_failure'].includes(value);
+const emptyPage = (reply,key) => reply?.status===200 && reply.data?.total_count===0 &&
+  Array.isArray(reply.data[key]) && reply.data[key].length===0;
+
+// A queued cancellation can have no jobs at all. Never infer that from the
+// run duration or from an inherited job. All reads share the archive deadline.
+async function zeroJobEvidence(gh,full,id,attempt,jobsPath,signal) {
+  const base=`/repos/${full}`;
+  const fresh=await gh('GET',`${base}/actions/runs/${id}`,undefined,{signal});
+  const run=fresh.data;
+  if (fresh.status!==200 || run?.id!==id || run.run_attempt!==attempt || run.status!=='completed' ||
+      !allowedZeroConclusion(run.conclusion) || !Number.isSafeInteger(run.check_suite_id) || run.check_suite_id<1) return null;
+  await delay(1001,undefined,{signal});
+  const again=await gh('GET',jobsPath,undefined,{signal});
+  if (signal.aborted || !emptyPage(again,'jobs')) return null;
+  const suite=await gh('GET',`${base}/check-suites/${run.check_suite_id}/check-runs?filter=all`,undefined,{signal});
+  if (signal.aborted || !emptyPage(suite,'check_runs')) return null;
+  return {jobs_this_attempt:0,jobs_reads:2,check_runs:0,run_conclusion:run.conclusion,checked_at:new Date().toISOString()};
+}
 async function emptyAttempt(gh,full,id,attempt,signal) {
-  const {status,data}=await gh('GET',`/repos/${full}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,undefined,{signal});
+  const jobsPath=`/repos/${full}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`;
+  const reply=await gh('GET',jobsPath,undefined,{signal});
+  const {status,data}=reply;
+  if (!signal.aborted && emptyPage(reply,'jobs')) return zeroJobEvidence(gh,full,id,attempt,jobsPath,signal);
   const jobs=data?.jobs;
   if ((status!==undefined && status!==200) || signal.aborted || !Array.isArray(jobs) ||
       jobs.length>100 || data.total_count!==jobs.length) return null;
@@ -27,13 +50,18 @@ async function emptyAttempt(gh,full,id,attempt,signal) {
 // A pre-fix empty row without positive evidence cannot authorize a later delete.
 function verifiedLogRow(row) {
   if (!Number.isSafeInteger(row.bytes) || !/^[a-f0-9]{64}$/.test(row.sha256)) return false;
-  if (row.bytes>emptyZip.length) return !row.logs_empty_per_github && row.sha256!==sha256(emptyZip);
+  if (row.bytes>emptyZip.length) return !row.logs_empty_per_github && !row.zero_job_attempt && row.sha256!==sha256(emptyZip);
   const e=row.empty_evidence;
-  return row.bytes===emptyZip.length && row.sha256===sha256(emptyZip) && row.logs_empty_per_github===true &&
-    Number.isSafeInteger(e?.jobs_listed) && e.jobs_listed<=100 && Number.isSafeInteger(e.jobs_this_attempt) &&
+  if (row.bytes!==emptyZip.length || row.sha256!==sha256(emptyZip) || row.logs_empty_per_github!==true ||
+      typeof e?.checked_at!=='string' || !Number.isFinite(Date.parse(e.checked_at))) return false;
+  if (row.zero_job_attempt===true) {
+    return e.jobs_this_attempt===0 && e.jobs_reads===2 && e.check_runs===0 && allowedZeroConclusion(e.run_conclusion) &&
+      row.record.run_attempt===row.run_attempt && row.record.conclusion===e.run_conclusion;
+  }
+  return Number.isSafeInteger(e.jobs_listed) && e.jobs_listed<=100 && Number.isSafeInteger(e.jobs_this_attempt) &&
     e.jobs_this_attempt>0 && e.jobs_this_attempt<=e.jobs_listed && Array.isArray(e.conclusions) &&
     e.conclusions.length===e.jobs_this_attempt && e.conclusions.every(allowedEmptyConclusion) &&
-    e.all_zero_steps===true && e.all_no_runner===true && typeof e.checked_at==='string' && Number.isFinite(Date.parse(e.checked_at));
+    e.all_zero_steps===true && e.all_no_runner===true;
 }
 import { checkRepo, commitChanges, gitBlobSha, sha256 } from './aggregator.mjs';
 import { buildZip } from './folder-tools.mjs';
@@ -234,7 +262,11 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         if (cost + 22 >= limit) { error='log_download:oversize'; skip = true; break; }
         if (size + cost >= limit || rows.length >= 100) yield* flush();
         if (data) entries.push({ name, data, unixMode: 0o100644 });
-        rows.push({ run_id: run.id, run_attempt: attempt, record:runRecord(run),
+        const record=runRecord(run);
+        const zeroJob=evidence?.jobs_this_attempt===0;
+        if (zeroJob) record.conclusion=evidence.run_conclusion;
+        rows.push({ run_id: run.id, run_attempt: attempt, record,
+          ...(zeroJob ? {zero_job_attempt:true} : {}),
           ...(evidence ? {logs_empty_per_github:true,empty_evidence:evidence} : {}),
           ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
         size += cost;
