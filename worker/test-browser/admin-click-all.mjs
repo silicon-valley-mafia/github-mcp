@@ -1276,9 +1276,17 @@ try {
     await page.waitForSelector('#policyRetry:enabled');
     step('Policy store: pending blocks rollback',await page.isDisabled('#policyBack') && (await result()).includes('saved, not yet in force'));
     await page.click('#policyRetry');await page.waitForSelector('#policyBack:enabled');
+    admin.blockPolicy();await page.click('#policyCheck');
+    await page.waitForSelector('#policyReconcile:enabled');
+    step('Policy store: blocked beats pending', (await result()).includes('BLOCKED') && await page.isDisabled('#policyRetry') && await page.isDisabled('#policySeed'));
+    dialogMode='dismiss';await page.click('#policyReconcile');await page.waitForSelector('#policyCheck:enabled');
+    step('Policy store: cancelled review preserves both copies', admin.m.get('profiles')===original+' ' && cur.dialogs.at(-1).message.includes('RISKY CHANGE'));
+    dialogMode='accept';await page.click('#policyCheck');await page.waitForSelector('#policyReconcile:enabled');
+    await page.click('#policyReconcile');await page.waitForSelector('#policyBack:enabled');
+    step('Policy store: confirmed review publishes the pending version', (await result()).includes('Both versions archived') && admin.m.get('profiles')===original);
     await page.click('#policyBack');
     step('Policy store: retry and flip back',await until(async()=>admin.policyMode()==='kv' && (await result()).includes('Mode: kv')));
-    step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===5 && cur.dialogs.some(x=>x.message.includes('stuck write markers')) && !cur.http.length && admin.m.get('profiles')===original);
+    step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===7 && cur.dialogs.some(x=>x.message.includes('stuck write markers')) && !cur.http.length && admin.m.get('profiles')===original);
     cur=null;delete admin.env.POLICY_FOLLOW;
   }
 
