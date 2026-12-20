@@ -348,6 +348,7 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
             continue;
           }
           let r=await admin('GET','/repos/'+full,undefined,{allow:[404]});
+          if(remembered && r.status>=400 && r.status!==404)throw new WriterFailure('user PAT',failureReason(r));
           const creating=r.status===404;
           if(creating) {
             if(remembered){await drop('missing');continue;}
@@ -360,6 +361,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
               {name:candidate,private:true,auto_init:true,...(patOnly && {description:deploymentTag})},{signal:AbortSignal.timeout(20000)});
           }
           const d=remembered?r.data:(await admin('GET','/repos/'+full)).data;
+          // A renamed repository may now occupy a later candidate number.
+          if(dropped && d.id===retry.id)continue;
           if(creating && r.data?.id)check(d.id===r.data.id,'created successor identity changed');
           const reason=adoptionFailure(full,d,remembered?retry:null,deploymentTag);
           if(reason) {
