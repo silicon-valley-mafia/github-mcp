@@ -402,8 +402,7 @@ The summary counts deleted runs, logs and artifacts separately, newly archived a
 repository, every real (non-dry) clean-up first commits the records of the runs it may delete there, as JSON lines in
 `actions-runs/<owner>/<repo>/<yyyy-mm-dd>T<hhmm>Z-pN.jsonl` (id, workflow name and file, run number / attempt, event,
 status, conclusion, branch, commit, title, actor, times, link). If that write fails, nothing is deleted.
-The destination must be **private**. Both cleanup modes also archive full logs by default (manual `archive_logs`
-checkbox; scheduled cleanup uses the default). Artifacts are not copied. Without a destination deletion is refused by default.
+Both workflow modes require a **private** destination and verified logs and metadata before deletion. Artifacts are not copied. For an empty ZIP, the manifest stores `logs_empty_per_github: true` and `empty_evidence` with counts, current-attempt conclusions, zero-step and no-runner checks, and the check time. The original 22 bytes are kept.
 
 Each `actions-logs/<owner>/<repo>/<yyyy-mm>/part-NNNN.zip` (run creation month, strictly under 95,000,000 bytes)
 contains `<run_id>-<attempt>.zip` files. Its sibling `part-NNNN.jsonl` maps run IDs and attempts to ZIP names, byte counts

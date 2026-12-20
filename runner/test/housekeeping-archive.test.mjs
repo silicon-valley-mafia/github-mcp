@@ -4,7 +4,6 @@ import assert from 'node:assert/strict';
 import { makeExtraTools } from '../extra-tools.mjs';
 import { buildZip } from '../folder-tools.mjs';
 import { gitBlobSha, makeGh, sha256 } from '../aggregator.mjs';
-delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED;
 delete process.env.LOG_KEEP_REPO;
 
 process.env.ALLOWED_OWNERS = 'me';
@@ -241,14 +240,11 @@ test('no client-side opt-out in either mode, even with no backup configured', as
 test('unarchived deadline inside spacing gap is not a rate limit and retains the cursor', async t => {
   let now = 100;
   t.mock.method(Date, 'now', () => now);
-  process.env.HOUSEKEEPING_ALLOW_UNARCHIVED = 'on';
-  try {
-    const f = fake({ resolveArchive:async()=>null, sleep: async () => { now += 90000; } });
-    const result = await f.clean({ archive_logs: false });
-    assert.equal(result.deleted_runs, 1);
-    assert.equal(result.stopped, undefined);
-    assert.equal(result.remaining, 2);
-  } finally { delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED; }
+  const f = fake({ resolveArchive:async()=>null, sleep: async () => { now += 90000; } });
+  const result = await f.clean({ archive_logs: false });
+  assert.equal(result.deleted_runs, 1);
+  assert.equal(result.stopped, undefined);
+  assert.equal(result.remaining, 2);
 });
 
 test('raw streaming cap rejects oversized downloads', async () => {
@@ -472,4 +468,71 @@ test('audit marks partial results with counts and no raw failure details',()=>{
   const a=cleanupAudit(reply({errored:[1,2],errors:['private text']}));
   assert.equal(a.outcome,'partial');assert.match(a.msg,/failed_runs=2/);assert.doesNotMatch(a.msg,/private/);
   assert.equal(cleanupAudit(reply({errored:[],errors:[]})),null);
+});
+
+const canonicalEmpty=Buffer.from('504b0506'+'00'.repeat(18),'hex');
+const inherited={run_attempt:1,status:'completed',steps:[{name:'prior'}],runner_id:42,conclusion:'success'};
+const current={run_attempt:2,status:'completed',steps:[],runner_id:null,conclusion:'cancelled',name:'private-fixture'};
+function emptyRerun(jobsReply){
+  return fake({attempts:2,intercept:async(gh,method,url,...rest)=>{
+    if(url.endsWith('/attempts/2/logs'))return canonicalEmpty;
+    if(url.endsWith('/attempts/2/jobs?per_page=100'))return jobsReply();
+    return gh(method,url,...rest);
+  }});
+}
+const page=(jobs,total_count=jobs.length)=>({status:200,data:{jobs,total_count}});
+for(const [name,reply] of [
+  ['zero jobs',()=>page([])],
+  ['inherited only',()=>page([inherited])],
+  ['more pages',()=>page(Array(100).fill(current),101)],
+  ['oversized reply',()=>page(Array(101).fill(current))],
+  ['jobs call failed',()=>{throw Object.assign(Error('private-fixture'),{status:410});}],
+  ['jobs rate limit',()=>{throw Object.assign(Error('private-fixture'),{status:429});}],
+  ['HTTP error with plausible body',()=>({...page([current]),status:500})],
+  ['future attempt',()=>page([current,{...current,run_attempt:3}])],
+  ['invalid attempt',()=>page([current,{...current,run_attempt:0}])],
+  ['current job has steps',()=>page([inherited,current,{...current,steps:[{}]}])],
+  ['current job has runner',()=>page([inherited,current,{...current,runner_id:123}])],
+  ['current job not completed',()=>page([current,{...current,status:'queued'}])],
+  ['current job success',()=>page([current,{...current,conclusion:'success'}])]
+])test(`empty ZIP retains source: ${name}`,async()=>{
+  const f=emptyRerun(reply);
+  const result=await f.clean({mode:'logs_artifacts',retry_run_ids:[3]});
+  assert.deepEqual(result.errored,[3]);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.equal(result.expired_logs,0);assert.equal(result.deleted_artifacts,0);assert.equal(result.deleted_logs,0);
+  assert.ok(!f.events.some(s=>s.startsWith('delete')));
+  assert.ok(!f.rows.some(row=>row.run_attempt===2));
+  assert.doesNotMatch(JSON.stringify([result,f.rows]),/private-fixture/);
+});
+
+test('mixed attempts: verify and reuse evidence only for the current empty ZIP',async()=>{
+  let requests=0;
+  const f=emptyRerun(()=>{requests++;return page([inherited,current,{...current,conclusion:'skipped'},{...current,conclusion:'failure'}]);});
+  const opts={retry_run_ids:[3]};
+  assert.equal((await f.clean(opts)).deleted_runs,1);
+  const [first,row]=f.rows;
+  assert.equal(first.logs_empty_per_github,undefined);assert.equal(first.empty_evidence,undefined);
+  assert.equal(row.run_attempt,2);assert.equal(row.logs_empty_per_github,true);
+  assert.equal(row.bytes,22);assert.equal(row.sha256,sha256(canonicalEmpty));
+  const {checked_at,...evidence}=row.empty_evidence;
+  assert.equal(new Date(checked_at).toISOString(),checked_at);
+  assert.deepEqual(evidence,{jobs_listed:4,jobs_this_attempt:3,conclusions:['cancelled','skipped','failure'],all_zero_steps:true,all_no_runner:true});
+  assert.doesNotMatch(JSON.stringify(row),/private-fixture|prior/);
+  assert.deepEqual(f.events,['commit','verify','verify','delete 3']);
+  assert.equal((await f.clean(opts)).deleted_runs,1);assert.equal(requests,1);
+});
+
+test('legacy empty row without evidence must be rechecked, not reused',async()=>{
+  let valid=true;
+  const f=emptyRerun(()=>page(valid?[current]:[]));
+  const opts={retry_run_ids:[3]};
+  assert.equal((await f.clean(opts)).deleted_runs,1);
+  const manifest=[...f.files.keys()].find(path=>path.endsWith('.jsonl'));
+  const rows=f.files.get(manifest).toString().trim().split('\n').map(line=>JSON.parse(line));
+  delete rows[1].empty_evidence;delete rows[1].logs_empty_per_github;
+  f.files.set(manifest,Buffer.from(rows.map(row=>JSON.stringify(row)).join('\n')+'\n'));
+  valid=false;f.events.length=0;
+  const result=await f.clean(opts);
+  assert.equal(result.deleted_runs,0);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.deepEqual(f.events,[]);
 });

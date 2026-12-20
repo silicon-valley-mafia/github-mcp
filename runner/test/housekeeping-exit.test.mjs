@@ -30,7 +30,7 @@ const failed=(...ids)=>({errors:ids.map(id=>'failed '+id),errored:ids});
 function run(replies,exit=0,extra={}) {
   const child=spawnSync(process.execPath,['--input-type=module','-e',
     fixture+`await import(${JSON.stringify(new URL('../housekeeping.mjs',import.meta.url).href)});`],
-    {env:{...process.env,...env,BACKUP_REPO:'private/archive',GITHUB_STEP_SUMMARY:'',ARCHIVE_LOGS:'true',
+    {env:{...process.env,...env,BACKUP_REPO:'private/archive',GITHUB_STEP_SUMMARY:'',
       REPLIES:JSON.stringify(replies),...extra},timeout:15000,encoding:'utf8'});
   assert.equal(child.status,exit,child.stdout+child.stderr);
   assert.doesNotMatch(child.stdout,/987654321|failed 123|local-test-placeholder/);
@@ -108,9 +108,6 @@ test('artifact-list and artifact-delete failures identify the run and leave its 
   const old=process.env.ALLOWED_OWNERS;
   process.env.ALLOWED_OWNERS='me';
   t.after(()=>{if(old===undefined)delete process.env.ALLOWED_OWNERS;else process.env.ALLOWED_OWNERS=old;});
-  const previous=process.env.HOUSEKEEPING_ALLOW_UNARCHIVED;
-  process.env.HOUSEKEEPING_ALLOW_UNARCHIVED='on';
-  t.after(()=>{if(previous===undefined)delete process.env.HOUSEKEEPING_ALLOW_UNARCHIVED;else process.env.HOUSEKEEPING_ALLOW_UNARCHIVED=previous;});
   for(const failOn of ['GET','DELETE']) {
     const calls=[];
     const gh=async(method,url)=>{
@@ -127,7 +124,7 @@ test('artifact-list and artifact-delete failures identify the run and leave its 
 });
 
 test('tool filtering cannot broaden retention or cross into an adjacent run',async t=>{
-  for(const [k,v] of Object.entries({ALLOWED_OWNERS:'me',HOUSEKEEPING_ALLOW_UNARCHIVED:'on'})) {
+  for(const [k,v] of Object.entries({ALLOWED_OWNERS:'me'})) {
     const old=process.env[k];process.env[k]=v;
     t.after(()=>{if(old===undefined)delete process.env[k];else process.env[k]=old;});
   }
@@ -163,7 +160,7 @@ test('schedule runs subsequent targets and propagates only actual client failure
       const replies=exit?[failed(123),failed(123)]:Array(60).fill({done:false});
       const child=spawnSync('bash',['scripts/housekeeping-schedule.sh'],{cwd:root,timeout:15000,encoding:'utf8',
         env:{...process.env,...env,HK_NODE:process.execPath,NODE_OPTIONS:`--import=${pathToFileURL(fake).href}`,
-          BACKUP_REPO:'private/archive',ARCHIVE_LOGS:'true',GITHUB_STEP_SUMMARY:'',PLAN:'me/first runs 7\nme/second runs 7',
+          BACKUP_REPO:'private/archive',GITHUB_STEP_SUMMARY:'',PLAN:'me/first runs 7\nme/second runs 7',
           REPLIES:JSON.stringify(replies)}});
       assert.equal(child.status,exit,child.stdout+child.stderr);
       assert.match(child.stdout,/2 target\(s\)/);
