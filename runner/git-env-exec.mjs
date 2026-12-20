@@ -1,9 +1,10 @@
 // TODO 376b step 2: runs AS the separate git user (sudo -n -u <user> -- node git-env-exec.mjs). The runner sends one
-// JSON object on stdin: { args, env, cwd, timeoutMs }. git runs with exactly that environment (the per-command auth
-// header, identity, PATH - built by git-sessions.mjs baseEnv) - never on the command line (`ps` shows arguments to
+// JSON object on stdin: { args, env, cwd, timeoutMs, store? }. The optional credential file is created as this
+// user, not passed on to Git via environment or argv. No sudo -E is needed
 // every user) and without needing sudo -E (GitHub's runners drop the variables with it, CI 2026-12-14). Output and exit
 // code pass straight through; the timeout kills git here, as the same user. runner/git-user.sh installs this file
 // root-owned to /usr/local/lib/mcp-git/.
+import { installStore, removeStore } from './git-credential.mjs';
 import { spawn } from "node:child_process";
 
 const MAX_IN = 1 << 20;
@@ -18,6 +19,10 @@ process.stdin.on("end", () => {
   const env = {};
   for (const [k, v] of Object.entries(j.env && typeof j.env === "object" ? j.env : {})) if (typeof v === "string" && /^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) env[k] = v;
   const ms = Number.isFinite(Number(j.timeoutMs)) ? Math.min(Math.max(Number(j.timeoutMs), 1000), 6 * 3600000) : 100000;
+  if (j.store) {
+    try { installStore(j.store); } catch { fail('credential setup failed'); }
+    process.once('exit',()=>{ try { removeStore(j.store.file); } catch { /* parent also removes it */ } });
+  }
   const p = spawn("git", j.args, { cwd: typeof j.cwd === "string" && j.cwd ? j.cwd : "/", env, stdio: ["ignore", "inherit", "inherit"] });
   const t = setTimeout(() => { process.stderr.write(`\n[stopped after ${ms} ms]`); p.kill("SIGKILL"); }, ms);
   p.on("error", (e) => { clearTimeout(t); fail(e.message, 127); });

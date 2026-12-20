@@ -33,11 +33,11 @@ export function gitIsolation(env = process.env, platform = process.platform) {
 }
 
 // How to start one git command: { cmd, args, env, input? }. Without runAs: plain git with the given environment.
-export function gitCommand(args, { runAs = null, env = {}, cwd = null, timeoutMs = 100000 } = {}) {
+export function gitCommand(args, { runAs = null, env = {}, cwd = null, timeoutMs = 100000, store } = {}) {
   if (!runAs) return { cmd: "git", args, env };
   return { cmd: "sudo", args: ["-n", "-u", runAs.user, "--", runAs.node, runAs.exec],
     env: { PATH: "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }, // sudo's own; git's comes on stdin
-    input: JSON.stringify({ args, env, cwd, timeoutMs }) };
+    input: JSON.stringify({ args, env, cwd, timeoutMs, store }) };
 }
 
 // Folder mode for folders the runner creates inside the shared session folder: with a default ACL the group bits

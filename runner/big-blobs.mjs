@@ -10,6 +10,7 @@ import os from "node:os";
 import path from "node:path";
 import { scratchRoot, childEnvBase } from "./paths.mjs";
 import crypto from "node:crypto";
+import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { spawnGit } from "./git-sessions.mjs";
 
 // Files at least this big skip the REST blob API (it refused 48 MB live; 24 MB worked). Smaller files still fall back
@@ -27,14 +28,15 @@ export function makeGitBlobPusher({ token, exec = spawnGit, root = path.join(scr
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, env = process.env, timeoutMs = 600000 } = {}) {
   const tok = () => (typeof token === "function" ? token() : token);
   const basicOf = (t) => Buffer.from(`x-access-token:${t}`).toString("base64");
-  const scrub = (s) => { let out = String(s || ""); const t = tok(); if (t) for (const x of [t, basicOf(t)]) out = out.split(x).join("***"); return out.slice(0, 400); };
+  sweepGitCredentials(root);
+  const scrub = (s,t) => { let out = String(s || ""); if (t) for (const x of [t, basicOf(t), encodeURIComponent(t)]) out = out.split(x).join("***"); return out.slice(0, 400); };
   function gitEnv(home) {
     return {
       ...childEnvBase(env), HOME: home, LANG: "C.UTF-8", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "true",
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL_TEST || "https",
       GIT_AUTHOR_NAME: "custom-github-mcp", GIT_AUTHOR_EMAIL: "custom-github-mcp@users.noreply.github.com",
       GIT_COMMITTER_NAME: "custom-github-mcp", GIT_COMMITTER_EMAIL: "custom-github-mcp@users.noreply.github.com",
-      GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader", GIT_CONFIG_VALUE_0: `AUTHORIZATION: basic ${basicOf(tok())}`,
+      GIT_CONFIG_COUNT: '0',
     };
   }
   const PRE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=" + (env.GIT_ALLOW_PROTOCOL_TEST ? "always" : "never")];
@@ -49,8 +51,10 @@ export function makeGitBlobPusher({ token, exec = spawnGit, root = path.join(scr
       if (uploading) signal?.throwIfAborted();
       const remaining = uploading && until != null ? until - Date.now() : timeoutMs;
       if (remaining <= 0) throw new DOMException('Archive upload deadline', 'TimeoutError');
-      const r = await exec([...PRE, ...args], { cwd: dir, env: e, timeoutMs: Math.min(timeoutMs, remaining) });
-      if (r.code !== 0) { const err = new Error(`${what}: ${scrub(r.stderr || r.stdout)}`); err.gitCode = r.code; throw err; }
+      const selected=tok();
+      const r=await withGitCredential(root,args[0]==='push' ? selected : null,[`${owner}/${repo}`],
+        {cwd:dir,env:e,timeoutMs:Math.min(timeoutMs,remaining)},o=>exec([...PRE,...args],o));
+      if (r.code !== 0) { const err = new Error(`${what}: ${scrub(r.stderr || r.stdout,selected)}`); err.gitCode = r.code; throw err; }
       return r;
     };
     const url = remoteUrl(owner, repo);

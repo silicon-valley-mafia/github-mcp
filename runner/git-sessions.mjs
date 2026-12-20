@@ -10,7 +10,7 @@
 //                     (TODO-6 #100); git_session_open extra_sources adds read-only remotes src1.. for the same by hand.
 // What this adds over the API tools: executable files, annotated tags, real merges / rebases / cherry-picks / reverts,
 // several commits in one push, Git LFS.
-// Safety: the token is never written to disk (sent per command through GIT_CONFIG_* environment variables, scrubbed
+// Safety: a per-command private Git credential store outside the worktree (no auth in env or argv, scrubbed
 // from all output); no hooks (core.hooksPath=/dev/null), no global / system config, no editor, no prompts; git_run
 // takes only allow-listed subcommands and refuses options that run programs or reach outside the work tree (-c,
 // --exec, -x, --upload-pack, --git-dir, absolute or ../ paths, URLs); nothing is written under .git/; git_push refuses
@@ -23,6 +23,7 @@ import { gitRunAs, gitCommand, gitIsolation, dirMode } from "./git-user.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { scratchRoot, childEnvBase } from "./paths.mjs";
 import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
 // #160: git subcommands that talk to the remote (counted as GitHub requests for the usage page).
@@ -48,7 +49,7 @@ export const RUN_ALLOWED = new Set(["status", "diff", "log", "show", "add", "rm"
   "ls-tree", "rev-parse", "rev-list", "blame", "describe", "shortlog", "grep", "apply", "update-index", "cat-file",
   "merge-base", "lfs", "clean", "notes", "show-ref", "for-each-ref", "count-objects"]);
 // lfs fetch only downloads (from origin or a session's src1.. remote) so git_push can upload LFS objects of fetched commits.
-const LFS_ALLOWED = new Set(["track", "untrack", "ls-files", "status", "env", "version", "fetch"]);
+const LFS_ALLOWED = new Set(["track", "untrack", "ls-files", "status", "version", "fetch"]);
 const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const badBranch = (b) => typeof b !== "string" || !b || b.length > 250 || /[\s~^:?*[\\]|\.\.|^[-/]|\/$|@\{|\.lock$|\/\./.test(b);
 // Options refused in git_run args. User args always come AFTER the (allow-listed) subcommand, so git's global
@@ -291,10 +292,10 @@ export function insideGitDir(root, full) {
 // non-ASCII text came back with U+FFFD pairs at chunk edges). cmd is only changed by tests.
 // TODO 376b step 2: runAs (git-user.mjs) runs git as that user through sudo + git-env-exec.mjs (environment on stdin);
 // the helper's own timeout kills a stuck git, the outer timer (5 s later) is only a fallback.
-export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git", runAs = null }) {
+export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git", runAs = null, store }) {
   return new Promise((resolve) => {
     let out = "", err = "", done = false;
-    const c = runAs && cmd === "git" ? gitCommand(args, { runAs, env, cwd, timeoutMs }) : { cmd, args, env };
+    const c = runAs && cmd === "git" ? gitCommand(args, { runAs, env, cwd, timeoutMs, store }) : { cmd, args, env };
     const p = spawn(c.cmd, c.args, { cwd, env: c.env, stdio: [c.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"] });
     if (c.input !== undefined) { p.stdin.on("error", () => {}); p.stdin.end(c.input); timeoutMs += 5000; }
     p.stdout.setEncoding("utf8");
@@ -322,25 +323,24 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   // #103: token may be a function (reserve token pool): read it per command, scrub every token the pool knows.
   const tokNow = () => (typeof token === "function" ? token() : token);
   const basicOf = (t) => (t ? Buffer.from(`x-access-token:${t}`).toString("base64") : "");
-  const scrub = (s) => {
-    const all = [tokNow(), ...(secrets ? secrets() : []), ...[...sessions.values()].map((x) => x.tok)].filter(Boolean);
-    return scrubber([...all, ...all.map(basicOf)])(s);
+  const scrub = (s, selected) => {
+    const all = [selected, tokNow(), ...(secrets ? secrets() : []), ...[...sessions.values()].map((x) => x.tok)].filter(Boolean);
+    return scrubber([...all, ...all.map(basicOf), ...all.map(encodeURIComponent)])(s);
   };
   let identity = null;
   fs.mkdirSync(root, { recursive: true, mode: DIR_MODE });
+  sweepGitCredentials(root);
 
   const allowedOwners = () => String(env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean).map((a) => a.toLowerCase());
   const refuse = (m) => { stats.refused++; const e = new Error(`${m}. Nothing was changed.`); e.refused = true; throw e; };
-  function baseEnv(home, tok = null) {
-    const basic = basicOf(tok || tokNow());
+  function baseEnv(home) {
     const e = {
       ...childEnvBase(env), HOME: home, LANG: "C.UTF-8",
       GIT_TERMINAL_PROMPT: "0", GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true", GIT_PAGER: "cat", PAGER: "cat",
       GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_ALLOW_PROTOCOL: env.GIT_ALLOW_PROTOCOL_TEST || "https",
       GIT_ASKPASS: "true", SSH_ASKPASS: "true", GIT_LFS_SKIP_SMUDGE: "0",
-      GIT_CONFIG_COUNT: basic ? "1" : "0",
+      GIT_CONFIG_COUNT: '0',
     };
-    if (basic) { e.GIT_CONFIG_KEY_0 = "http.https://github.com/.extraheader"; e.GIT_CONFIG_VALUE_0 = `AUTHORIZATION: basic ${basic}`; }
     if (identity) Object.assign(e, { GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email });
     return e;
   }
@@ -358,16 +358,23 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
   async function git(s, args, timeoutMs = cfg.commandMs, tok = null) {
     // #160: git talks to GitHub itself, so pool.fetch never sees it; count one request per network command as
-    // "<source>/git" (the real number of HTTP round trips inside git is not visible here).
+  async function git(s, args, timeoutMs = cfg.commandMs, tok = null, scopes = s?.scopes || []) {
     // #177 (audit 2026-12-11, TDrive): a session whose folder vanished (disk clean-up / earlier failure) made git fail
     // with a bare "spawn git ENOENT" (Node reports a missing cwd that way). Say the session is gone instead.
     if (s && !fs.existsSync(s.dir)) {
       drop(s.id, "its folder on the runner was removed");
       refuse(`git session ${s.id} is gone: its folder on the runner was removed; open a new one with git_session_open (unpushed changes in it are lost)`);
     }
-    if (isNetworkGit(args)) noteRequest(`${(sourceOf && sourceOf((s && s.tok) || tok || tokNow())) || "unknown"}/git`);
-    const r = await exec([...PRE, ...(await lfsArgs()), ...args], { cwd: s ? s.dir : root, env: baseEnv(s ? s.home : root, s ? s.tok : tok), timeoutMs, runAs });
-    return { code: r.code, stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
+    const selected=s?.tok || tok || tokNow();
+    if (isNetworkGit(args)) noteRequest(`${(sourceOf && sourceOf(selected)) || 'unknown'}/git`);
+    // Blobless clones can fetch lazily even on a nominally local command.
+    // Never attach a helper to config, remote setup or local LFS inspection.
+    const needsAuth=scopes.length && !['config','remote','init','rev-parse','symbolic-ref','status','branch','show-ref','count-objects'].includes(args[0]) &&
+      (args[0]!=='lfs' || isNetworkGit(args));
+    const argv=[...PRE, ...(await lfsArgs()), ...args];
+    const options={cwd:s ? s.dir : root,env:baseEnv(s ? s.home : root),timeoutMs,runAs};
+    const r=await withGitCredential(root,needsAuth ? selected : null,scopes,options,o=>exec(argv,o));
+    return {code:r.code,stdout:scrub(r.stdout,selected),stderr:scrub(r.stderr,selected)};
   }
   async function ensureIdentity() {
     if (identity) return;
@@ -463,7 +470,8 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
     const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
-    const r = await locked(s, () => git(null, args, 110000, s.tok));
+    s.scopes=[`${owner}/${repo}`,...sources.map(x=>`${x.owner}/${x.repo}`)];
+    const r = await locked(s, () => git(null, args, 110000, s.tok, [s.scopes[0]]));
     if (r.code !== 0) {
       drop(id);
       const err = cap(r.stderr.trim());
@@ -701,6 +709,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const base = path.join(root, id);
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner: to, repo: tr, last: now(), busy: false, chain: Promise.resolve(), internal: true };
     s.tok = tokenFor ? await tokenFor(to, tr, true).catch(() => null) : null; // #131: the target's token (pushes there)
+    s.scopes=[`${to}/${tr}`,`${so}/${sr}`];
     fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
     stats.transfers = (stats.transfers || 0) + 1;
