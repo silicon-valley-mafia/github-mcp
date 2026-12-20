@@ -482,7 +482,7 @@ function emptyRerun(jobsReply){
 }
 const page=(jobs,total_count=jobs.length)=>({status:200,data:{jobs,total_count}});
 for(const [name,reply] of [
-  ['zero jobs',()=>page([])],
+  ['zero jobs without fresh run proof',()=>page([])],
   ['inherited only',()=>page([inherited])],
   ['more pages',()=>page(Array(100).fill(current),101)],
   ['oversized reply',()=>page(Array(101).fill(current))],
@@ -534,5 +534,79 @@ test('legacy empty row without evidence must be rechecked, not reused',async()=>
   valid=false;f.events.length=0;
   const result=await f.clean(opts);
   assert.equal(result.deleted_runs,0);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.deepEqual(f.events,[]);
+});
+
+function zeroFixture(options={}) {
+  const reads=[],checks=[],runReads=[];
+  const f=fake({body:canonicalEmpty,intercept:async(gh,method,url,...rest)=>{
+    if(method==='GET' && url==='/repos/me/src/actions/runs/3/attempts/1/jobs?per_page=100') {
+      reads.push(performance.now());
+      if(options.rejectJobs || (reads.length===2 && options.secondError))throw Error('private-fixture');
+      return (reads.length===1?options.first:options.second)??page([]);
+    }
+    if(method==='GET' && url==='/repos/me/src/actions/runs/3') {
+      runReads.push(url);
+      if(options.runError)throw Object.assign(Error('private-fixture'),{status:410});
+      return {status:200,data:{id:3,status:'completed',run_attempt:1,conclusion:'cancelled',check_suite_id:725,
+        created_at:'2026-01-01T00:00:00Z',run_started_at:'2026-12-01T00:00:00Z',...options.run}};
+    }
+    if(method==='GET' && url.includes('/check-suites/')) {
+      checks.push(url);
+      if(options.suiteError)throw Object.assign(Error('private-fixture'),{status:403});
+      return options.suite??{status:200,data:{total_count:0,check_runs:[]}};
+    }
+    return gh(method,url,...rest);
+  }});
+  return {...f,reads,checks,runReads};
+}
+const onlyThree={retry_run_ids:[3]};
+for(const conclusion of ['cancelled','skipped','startup_failure'])test(`zero-job proof: ${conclusion} with empty suite is archived and reusable`,async()=>{
+  const f=zeroFixture({run:{conclusion}});
+  const result=await f.clean(onlyThree);
+  assert.equal(result.deleted_runs,1);assert.equal(result.archived_logs,1);
+  assert.equal(f.reads.length,2);assert.ok(f.reads[1]-f.reads[0]>=1000);
+  assert.deepEqual(f.checks,['/repos/me/src/check-suites/725/check-runs?filter=all']);
+  assert.equal(f.runReads.length,2); // fresh evidence plus the independent pre-delete check
+  assert.deepEqual(f.events,['commit','verify','verify','delete 3']);
+  const [row]=f.rows;
+  assert.equal(row.bytes,22);assert.equal(row.sha256,sha256(canonicalEmpty));
+  assert.equal(row.logs_empty_per_github,true);assert.equal(row.zero_job_attempt,true);
+  assert.equal(row.record.conclusion,conclusion);assert.equal(row.record.run_attempt,1);
+  const {checked_at,...evidence}=row.empty_evidence;
+  assert.equal(new Date(checked_at).toISOString(),checked_at);
+  assert.deepEqual(evidence,{jobs_this_attempt:0,jobs_reads:2,check_runs:0,run_conclusion:conclusion});
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  assert.equal(f.downloads.length,1);assert.equal(f.reads.length,2);assert.equal(f.checks.length,1);
+});
+for(const [name,opts] of [
+  ['success',{run:{conclusion:'success'}}],['failure',{run:{conclusion:'failure'}}],
+  ['still queued',{run:{status:'queued'}}],['rerun',{run:{run_attempt:2}}],['wrong run',{run:{id:4}}],
+  ['no suite ID',{run:{check_suite_id:null}}],['run request failed',{runError:true}],
+  ['first read non-200',{first:{...page([]),status:503}}],['first read incomplete',{first:page([],1)}],
+  ['second read found job',{second:page([current])}],['second read error',{secondError:true}],
+  ['second read non-200',{second:{...page([]),status:429}}],
+  ['nonempty suite',{suite:{status:200,data:{total_count:1,check_runs:[{id:1}]}}}],
+  ['inconsistent suite',{suite:{status:200,data:{total_count:0,check_runs:[{id:1}]}}}],
+  ['suite request failed',{suiteError:true}]
+])test(`zero-job proof retains source: ${name}`,async()=>{
+  const f=zeroFixture(opts);
+  const result=await f.clean({...onlyThree,mode:'logs_artifacts'});
+  assert.deepEqual(result.errored,[3]);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.equal(result.deleted_artifacts,0);assert.equal(result.deleted_logs,0);assert.equal(result.expired_logs,0);
+  assert.deepEqual(f.events,[]);assert.deepEqual(f.rows,[]);assert.doesNotMatch(JSON.stringify(result),/private-fixture/);
+});
+test('zero-job manifest without complete evidence never authorizes reuse',async()=>{
+  const opts={},f=zeroFixture(opts);
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  const path=[...f.files.keys()].find(p=>p.endsWith('.jsonl'));
+  opts.rejectJobs=true;f.events.length=0;
+  for(const mutate of [r=>delete r.zero_job_attempt,r=>delete r.logs_empty_per_github,r=>delete r.empty_evidence,
+    r=>r.empty_evidence.jobs_reads=1,r=>r.empty_evidence.check_runs=1,r=>r.empty_evidence.jobs_this_attempt=1,
+    r=>r.empty_evidence.run_conclusion='success',r=>r.empty_evidence.checked_at='bad',r=>r.record.run_attempt=2]) {
+    const row=structuredClone(f.rows[0]);mutate(row);f.files.set(path,Buffer.from(JSON.stringify(row)+'\n'));
+    const result=await f.clean(onlyThree);
+    assert.equal(result.deleted_runs,0);assert.equal(result.failure_reasons[3],'log_download:empty_unconfirmed');
+  }
   assert.deepEqual(f.events,[]);
 });
