@@ -104,6 +104,11 @@ test("G8 git_push / git_branch_transfer: guarded or workflow changes already on 
       let r = await g.tools.git_run({ session_id, args: ["fetch", "origin", br] }); assert.equal(r.exit_code, 0, r.stderr);
       r = await g.tools.git_run({ session_id, args: ["reset", "--hard", "FETCH_HEAD"] }); assert.equal(r.exit_code, 0, r.stderr);
       await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "r", branch: "main" }), re, br);
+      // Already on another origin branch, but NOT on the remote default.
+      // The new branch must still be checked even with no novel commits.
+      const fresh=`new-${br}`;
+      await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:fresh}),re);
+      assert.equal(Gt(dir,'--git-dir',bare,'branch','--list',fresh),'');
       await assert.rejects(g.tools.git_branch_transfer({ source_owner: "me", source_repo: "r", source_branch: br, owner: "me", repo: "r", branch: "main" }), re, "transfer " + br);
     }
     assert.equal(Gt(dir, "--git-dir", bare, "log", "--format=%s", "main"), "first", "main unchanged");

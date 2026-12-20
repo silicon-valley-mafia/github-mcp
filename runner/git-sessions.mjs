@@ -63,13 +63,13 @@ const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-
   // TODO 376b step 2 review (baOC02): grep / diff --no-index read the file system outside the repository
   "--no-index",
   // round 4: git apply --unsafe-paths writes patch paths outside the work tree
-  "--unsafe-paths", "--ignore-submodules", "--no-ignore-submodules", "--submodule", "--recurse-submodules-default"]; 
+  "--unsafe-paths", "--ignore-submodules", "--no-ignore-submodules", "--submodule", "--recurse-submodules-default"];
 // Security review G1: git also takes any unique start of a long option ("--exe" is --exec, "--outp" is --output), so
 // a long option that is the start of a refused one is refused too. These real options only look like such a start.
 const SAFE_PREFIX_OPTS = new Set(["--text"]);
 const badLong = (flag) => BAD_LONG.includes(flag) || (flag.length > 2 && !SAFE_PREFIX_OPTS.has(flag) && BAD_LONG.some((b) => b.startsWith(flag)));
 // Strip Git pathspec magic, then check every path component, including aliases.
-const namesGitDir = v => hasGitMetadata(String(v).replace(/^:(\([^)]*\)|[^A-Za-z0-9.(]*)/, '')); 
+const namesGitDir = v => hasGitMetadata(String(v).replace(/^:(\([^)]*\)|[^A-Za-z0-9.(]*)/, ''));
 // Dangerous short options per subcommand (also inside clusters such as -ix): rebase -x <cmd> runs a shell command,
 // grep -O<cmd> runs a pager program.
 const BAD_SHORT = { rebase: "x", grep: "O" };

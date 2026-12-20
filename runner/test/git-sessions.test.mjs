@@ -99,6 +99,8 @@ test("gitConfig defaults and bounds", () => {
 function fakeExec(log, { failClone = false, missingRepo = false, stdout = "" } = {}) {
   return async (args, opts) => {
     log.push({ args, env: opts.env, cwd: opts.cwd });
+    if (args.includes('ls-remote')) return {code:0,stdout:'a'.repeat(40)+'\trefs/heads/feature/x\n',stderr:''};
+    if (args.includes('FETCH_HEAD^{commit}')) return {code:0,stdout:'a'.repeat(40)+'\n',stderr:''};
     const i = args.indexOf("clone");
     if (i >= 0 && missingRepo) return { code: 128, stdout: "", stderr: `Cloning into '${args[args.length - 1]}'...\nremote: Repository not found.\nfatal: repository 'https://github.com/me/r.git/' not found` };
     if (i >= 0) { if (failClone) return { code: 128, stdout: "", stderr: `fatal: auth ghp_SECRETTOKEN123 ${Buffer.from('x-access-token:ghp_SECRETTOKEN123').toString('base64')}` }; fs.mkdirSync(args[args.length - 1], { recursive: true }); }
@@ -162,6 +164,41 @@ test("token is scrubbed from git output", async () => {
   assert.match(e.message,/\*\*\*/);
   assert.ok(!e.message.includes("SECRETTOKEN") && !e.message.includes(Buffer.from("x-access-token:ghp_SECRETTOKEN123").toString("base64")));
   g.closeAll();
+});
+
+test('source-only fetch and LFS fetch; no destination mappings or gitlink creation',()=>{
+  for(const prefix of [['fetch'],['lfs','fetch']]) {
+    assert.equal(checkRunArgs([...prefix,'origin','dev']),null);
+    for(const tail of [['origin','main:local'],['src1','+refs/heads/dev:refs/remotes/origin/dev'],['--','origin',':local'],['--refmap=refs/heads/*:refs/remotes/o/*','origin']])
+      assert.ok(checkRunArgs([...prefix,...tail]));
+  }
+  for(const args of [['update-index','--cacheinfo','160000','a'.repeat(40),'sub'],['update-index','--cacheinfo=160000,'+'a'.repeat(40)+',sub'],['status','--ignore-submodules=none'],['diff','--no-ignore-submodules']]) assert.ok(checkRunArgs(args));
+  assert.equal(checkRunArgs(['update-index','--chmod=+x','--','run.sh']),null);
+});
+
+for(const isolated of [false,true]) test(`metadata aliases and repository pinning (isolated=${isolated})`,async t=>{
+  const root=tmp(), log=[];
+  const runAs=isolated ? {user:'mcpgit',root,node:'/node',exec:'/wrapper'} : null;
+  const g=makeGitSessions({root,runAs,env:ENV,exec:fakeExec(log)});
+  t.after(()=>{g.closeAll();fs.rmSync(root,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(root,session_id,'w');
+  for(const part of ['.git','.GiT','.git ','.git.','.GiT. .','GIT~1','git~1.','.git:stream','.g\u200cit']) {
+    const p=`sub/${part}/config`;
+    assert.match(checkWorkPath(p),/off limits/);
+    for(const args of [['mv','a',p],['mv',p,'b'],['rm','--',p],['add',':(top)'+p],['commit','-F'+p]]) assert.match(checkRunArgs(args),/\.git/);
+    for(const update of [{text:'x'},{delete:true},{executable:true},{text:'y',append:true}])
+      await assert.rejects(g.tools.git_session_write({session_id,files:[{path:'first',text:'ok'},{path:p,...update}]}),/off limits/);
+  }
+  assert.equal(fs.existsSync(path.join(work,'first')),false);
+  assert.equal(checkWorkPath('sub/.gitignore'),null);
+  assert.equal(checkWorkPath('sub/.github/notes'),null);
+  await g.tools.git_run({session_id,args:['status']});
+  const child=log.at(-1);
+  for(const item of ['safe.directory=','core.fsmonitor=false','protocol.file.allow=never','submodule.recurse=false','diff.ignoreSubmodules=all','--ignore-submodules=all']) assert.ok(child.args.includes(item),item);
+  assert.equal(child.env.GIT_DIR,path.join(work,'.git'));
+  assert.equal(child.env.GIT_WORK_TREE,work);
+  assert.equal(child.env.GIT_CEILING_DIRECTORIES,path.dirname(work));
 });
 
 test("push: missing owner/repo named clearly; omitted branch = the session's branch; detached HEAD refused", async () => {
