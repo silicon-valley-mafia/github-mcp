@@ -130,6 +130,15 @@ see [PROTOCOL.md](PROTOCOL.md). `ICONS`: tool and prompt icons in `tools/list`.
 7. In this repo: Settings → Secrets and variables → Actions: variable `GH_APP_ID` = the App ID; secret `GH_APP_PRIVATE_KEY` = the whole `.pem` text (including the BEGIN/END lines). Optional variable `GH_APP_INSTALLATION_ID` (the number at the end of the installation page URL); without it the runner finds the installation on your account.
 8. Next runner start: `server_info` → `tokens` → source `app` shows `enabled: true`, your account and its calls left. Delete the downloaded `.pem` from your computer once stored.
 
+### Storage drill
+
+Deploy the updated Worker first. Reserve the entire `github-mcp-drill-` namespace under the deployment owner; never point real storage or custom sinks there. For first dispatch set these **repository** variables (not environment overrides):
+
+1. `STORAGE_DRILL_REPO=<owner>/github-mcp-drill-1` (full name; let the job create it).
+2. `STORAGE_DRILL_ENABLED=on` (also enables the monthly run; unset to disable).
+
+Leave `STORAGE_DRILL_REPO_OLD` absent. The job creates that comma-separated history and advances both pointers. Never reset them between runs. No new secrets or production threshold changes. Use the existing `custom-github-mcp` environment, `RUNNER_KEY` and `WORKER_URL` or existing Cloudflare discovery credentials. `MCP_GH_PAT` needs Variables read/write on the deployment, permission to create private repositories for this owner, Administration write for archival and Contents read/write on the drill family. With `GH_APP_ID` and `GH_APP_PRIVATE_KEY` configured, the logs App must cover newly created repositories with Contents read/write (`GH_APP_INSTALLATION_ID` optional); otherwise the writer uses the PAT. Dispatch **ops: storage rollover drill** on main.
+
 ## 3a. Repository variable or environment variable?
 
 Every workflow that reads these settings runs in the environment `custom-github-mcp`. If a variable with the same

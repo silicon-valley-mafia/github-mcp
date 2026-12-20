@@ -3,6 +3,9 @@ export const roles = {
   audit:'AUDIT_LOG_REPO', logs:'LOG_KEEP_REPO', housekeeping:'HOUSEKEEPING_BACKUP_REPO',
   fetch_url:'FETCH_URL_REPO', pc_inbox:'PC_INBOX_REPO'
 };
+// Deliberately absent from roles: the hosted watcher, admin, archive and other
+// writers must not discover drill destinations, even when Actions vars exist.
+export const drillRole = Object.freeze({drill:'STORAGE_DRILL_REPO'});
 export const historyKey = role => role==='audit' ? 'AUDIT_LOG_REPOS_OLD' : roles[role]+'_OLD';
 export const validRepo = s => typeof s==='string' && /^[\w-]{1,39}\/[\w.-]{1,100}$/.test(s) && !/\/\.{1,2}$/.test(s);
 export const eq = (a,b) => !!a && !!b && a.toLowerCase()===b.toLowerCase();
@@ -10,15 +13,15 @@ export function unique(names) {
   const seen=new Set();
   return names.filter(n=>validRepo(n) && !seen.has(n.toLowerCase()) && seen.add(n.toLowerCase()));
 }
-export function registry(env) {
+export function registry(env, selected=roles) {
   const owner=String(env.ALLOWED_OWNERS||'').split(/[\s,]+/)[0];
   const result={};
-  for (const [role,key] of Object.entries(roles)) {
+  for (const [role,key] of Object.entries(selected)) {
     let repo=String(env[key]||'').trim();
     const inherits=!repo && ['housekeeping','pc_inbox'].includes(role);
     if (inherits) repo=result.logs.repo;
     if (role==='fetch_url' && owner && !repo.includes('/')) repo=owner+'/'+(repo||'github-mcp-artifacts-1');
-    const old=String(env[historyKey(role)]||'').split(/[\s,]+/);
+    const old=String(env[role==='drill' ? 'STORAGE_DRILL_REPO_OLD' : historyKey(role)]||'').split(/[\s,]+/);
     if (inherits) old.push(...result.logs.old);
     result[role]={repo:validRepo(repo)?repo:null,old:unique(old).filter(x=>!eq(x,repo))};
   }

@@ -87,6 +87,28 @@ export function updateIndex(old, month, name, row, others = []) {
   return add.length ? [...lines, ...add].join("\n") + "\n" : String(old);
 }
 
+// Shared by the log writer and its isolated rollover proof. Return the actual
+// repository so a caller can distinguish a history hit from a current copy.
+export async function storedLog(gh,role,p,listing) {
+  const dir=p.slice(0,p.lastIndexOf('/')),name=p.slice(p.lastIndexOf('/')+1);
+  for(const spec of [role.repo,...role.old]) {
+    const [owner,repo]=spec.split('/');
+    const names=await listing({owner,repo},dir);
+    if(names.has(name))return spec;
+    if(names.size>=1000) {
+      const file=await gh('GET',`/repos/${spec}/contents/${p}`,undefined,{allow:[404]});
+      if(file.status!==404)return spec;
+    }
+
+  }
+  return null;
+}
+
+export function logCommit(gh,commitChanges) {
+  return ({owner,repo,branch,message,files,build})=>
+    commitChanges(gh,{owner,repo,branch,message,build:build|| (async()=>files),skipUnchanged:true});
+}
+
 // gh(method, path, body, opts) - opts.raw returns the bytes. commit({ owner, repo, branch, message, files:[{path, bytes}] }).
 export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
   const stats = { enabled: !!config.enabled, why: config.why || null, sweeps: 0, copied: 0, errors: 0, last_sweep: null, last_error: null, last_copied: null };
@@ -130,16 +152,7 @@ export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
           branches.set(role.repo,info.default_branch||'main');
         }
         const branch=branches.get(role.repo);
-        let copied=false;
-        for (const spec of [role.repo,...role.old]) {
-          const [o,r]=spec.split('/');
-          const names=await listing({owner:o,repo:r},dir,cache);
-          if(names.has(name)) { copied=true;break; }
-          if(names.size>=1000) {
-            const file=await gh('GET',`/repos/${spec}/contents/${p}`,undefined,{allow:[404]});
-            if(file.status!==404) { copied=true;break; }
-          }
-        }
+        const copied=await storedLog(gh,role,p,(dest,folder)=>listing(dest,folder,cache));
         if(copied) {out.present++;continue;}
         try {
           const bytes = await gh("GET", `/repos/${s.owner}/${s.repo}/actions/jobs/${job.id}/logs`, undefined, { raw: true });

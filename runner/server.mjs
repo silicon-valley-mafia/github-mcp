@@ -10,7 +10,7 @@ import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
 import { withCallContext, noteExtraTokenUsed, internalGh, noteRequest } from "./call-context.mjs";
-import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
+import { makeLogKeeper, logKeepConfig, logCommit } from "./log-keeper.mjs";
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
 import { makeRollover, workerControl } from './storage-rollover.mjs';
@@ -597,7 +597,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const tally = makeCallTally(); // #172 (a): per-tool counts, in /status and in run.sh's stop summary
   // #172 (b): copy finished runner job logs to LOG_KEEP_REPO (internal area "logs", default the reserve App).
   const logKeeper = makeLogKeeper({ gh: logsGh, live:liveStorage, config: logKeepConfig(), log: (m) => console.log(m),
-    commit: ({ owner, repo, branch, message, files, build }) => commitChanges(logsGh, { owner, repo, branch, message, build: build || (async () => files), skipUnchanged: true }) });
+    commit: logCommit(logsGh,commitChanges) });
   logKeeper.start();
   // #162 step 1: size of the repositories the server writes (audit log, LOG_KEEP_REPO) -> /status -> admin page alert.
   const storageWatch = makeStorageWatch({ gh: logsGh, rollover:liveStorage, config: storageConfig(), log: (m) => console.log(m) });

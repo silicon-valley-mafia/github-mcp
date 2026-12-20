@@ -82,6 +82,20 @@ test('variable failure restores prior values and signals alert without switching
   assert.deepEqual((await restarted.resolve('logs')).old,[next]);
   assert.equal((await restarted.resolve('logs')).repo,source);
 });
+test('production retries a README-only rollback orphan without reusing configured history',async()=>{
+  for(const protectedHistory of [false,true]) {
+    const f=fixture();f.fail='HOUSEKEEPING_BACKUP_REPO';
+    assert.equal(await f.live.rotate(source),false);
+    assert.deepEqual(f.creates,['art-3']);
+    if(protectedHistory)f.vars.set('LOG_KEEP_REPO_OLD',next);
+    f.roles.length=0;
+    assert.equal(await f.runner().rotate(source),true);
+    assert.deepEqual(f.creates,protectedHistory?['art-3','art-4']:['art-3']);
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),protectedHistory?'me/art-4':next);
+    assert.equal(f.vars.get('LOG_KEEP_REPO_OLD'),protectedHistory?source+','+next:source);
+    assert.ok(f.roles.includes('logs'));
+  }
+});
 test('broadcast rechecks privacy before TTL and Rotate now rejects stale selections',async()=>{
   const f=fixture(),other=f.runner();
   await other.resolve('logs');await other.privateRepo(f.admin,source);
