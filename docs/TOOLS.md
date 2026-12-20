@@ -336,7 +336,7 @@ Run one GitHub CLI (gh) command against owner/repo, e.g. args ["release","create
 | `repo` | string | **yes** |  |
 | `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"] |
 | `stdin_text` | string |  | Text given to the command on standard input (secret values for "secret set"; never echoed back) |
-| `files` | array of object |  | Files written into the command's empty work folder first (e.g. release assets, --body-file) |
+| `files` | array of object |  | Release assets staged in the empty work folder; use exact relative names |
 
 ### `git_branch_transfer`
 

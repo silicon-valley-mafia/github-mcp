@@ -22,7 +22,7 @@ Run one GitHub CLI (gh) command against owner/repo, e.g. args ["release","create
 | `repo` | string | **yes** |  |
 | `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"] |
 | `stdin_text` | string |  | Text given to the command on standard input (secret values for "secret set"; never echoed back) |
-| `files` | array of object |  | Files written into the command's empty work folder first (e.g. release assets, --body-file) |
+| `files` | array of object |  | Release assets staged in the empty work folder; use exact relative names |
 
 ## Extra arguments added by this server
 
@@ -56,6 +56,9 @@ with the value passed as `stdin_text` when calling `gh_run` directly:
 
 - Allowed groups / sub-commands only: release, secret, variable, workflow, run, cache, label, ruleset, repo (view/sync), pr, issue (see the tool description for the exact list); e.g. `gh pr create` is refused - use `create_pull_request`.
 - No shell, no `-R/--repo` (the repository is always owner/repo), no org/user secrets, no URLs.
+- Explicit `repo sync` sources (`--source`, `--source=`, `-s`) must match the requested owner/repo. Short options stand alone.
+- No arguments starting with `@` or containing `=@`. Use `-f` or `--raw-field` for literal workflow inputs; `workflow run` rejects `-F` and `--field`.
+- No runner paths. Where supported, use `-` with nonempty `stdin_text` for file inputs such as `--body-file` or `--notes-file`. Release assets must be exact relative names staged in `files`.
 - The permission class comes from the sub-command (`list`/`view` = read, `delete` = destructive, others = write).
 - `args` 2 to 60 strings. `secret set` needs the value in `stdin_text`.
 - `files`: at most 50, 100 MB in all; each gives `text` or `content_base64`.
