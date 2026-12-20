@@ -413,9 +413,10 @@ Each `actions-logs/<owner>/<repo>/<yyyy-mm>/part-NNNN.zip` (run creation month, 
 contains `<run_id>-<attempt>.zip` files. Its sibling `part-NNNN.jsonl` maps run IDs and attempts to ZIP names, byte counts
 and SHA-256 digests. Both files are read back at the commit and verified before deletion. HTTP 410 is recorded
 as `logs: expired`; other download failures, oversized logs and failed verification leave the run untouched.
-In either mode return both cursor fields. The first listing spans up to 60 pages of 50 runs. Continuations
-recheck the newest `keep_latest` runs on the unfiltered workflow and search `created <= below_created_at`
-in windows of up to 20 pages of 50. The final second of a capped window is deferred so ties are not split.
+In either mode return both cursor fields. The first listing spans up to 60 pages of 50 runs.
+Each call recomputes the kept set on the full workflow, so new runs can move a previously protected run out of that set.
+Continuations search through `below_created_at` plus one second in windows of up to 20 pages of 50.
+The original timestamp and ID exclude already processed rows even when the search includes the extra second. The final second of a capped window is deferred so ties are not split.
 A window may have zero candidates and still have a continuation, including on targeted retries. A repeated
 window or an unresolvable timestamp tie stops the pass instead of restarting at the top or skipping runs.
 
