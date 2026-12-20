@@ -482,6 +482,10 @@ export function withUsage(httpHandler, reader, keyOk) {
       // usage batch 2: the same number of days just before (periods up to COMPARE_MAX_DAYS; days with no file cost nothing)
       let previous;
       const rg = got.range;
+      if(rg?.incomplete){
+        if(view.days.length)view.partial_totals=view.totals;
+        view.totals=null;
+      }
       if (sp.get("compare") === "1" && rg && !rg.incomplete && reader.period && rg.days <= COMPARE_MAX_DAYS) {
         const to = addDays(rg.from, -1), from = addDays(rg.from, -rg.days);
         if (!rg.first_recorded || to >= rg.first_recorded) {

@@ -8,7 +8,7 @@ export function usageView(d, names) {
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   if (d.range?.incomplete) {
     const issues=(d.range.issues||[]).map(x=>esc(x.day)+' — '+esc(x.reason));
-    const partial=d.totals?.calls>0?' Verified fragments contain '+Number(d.totals.calls).toLocaleString('en-US')+' tool calls.':'';
+    const partial=d.partial_totals?.calls>0?' Verified fragments contain '+Number(d.partial_totals.calls).toLocaleString('en-US')+' tool calls.':'';
     return '<p role="alert" class="err"><b>Incomplete usage range.</b> '+
       (d.range.listing_failed?'The start or coverage of this range could not be verified. ':'Some days could not be verified. ')+
       'Totals and comparisons are unavailable.'+partial+'</p><p>Retry the read and check audit branch access. For invalid or flagged days run usage-rebuild against the original audit log.</p>'+

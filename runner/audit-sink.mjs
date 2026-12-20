@@ -49,7 +49,8 @@ export function makeFileAppend(rootDir, fsp = fs.promises, env = process.env) {
   const append = async ({ path: rel, text, also = [] }) => {
     const file = fileOf(rel);
     await fsp.mkdir(path.dirname(file), { recursive: true });
-    const prior=also.length?await fsp.stat(file).then(s=>s.size,e=>e.code==='ENOENT'?0:null):0;
+    let prior=0;
+    if(also.length)try { prior=(await fsp.stat(file)).size; } catch(e) { if(e.code!=='ENOENT')prior=null; }
     await fsp.appendFile(file, String(text), "utf8");
     // also (#160 usage rollup): rewrite small side files; a failure never loses the audit lines above.
     for (const x of also) {

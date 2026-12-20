@@ -16,7 +16,8 @@ export function combineFragments(day, fragments) {
       if(e.tool==='-' && /^buffer_overflow_dropped_/.test(e.code))continue;
       if(!e.tool || !e.at?.startsWith(day+'T') || !Number.isFinite(Date.parse(e.at)))throw Error('Invalid audit record');
       count++;
-      const hash=createHash('sha256').update(JSON.stringify(e,Object.keys(e).sort())).digest('hex');
+      const hash=createHash('sha256').update(JSON.stringify(e,(_key,v)=>v && typeof v==='object' && !Array.isArray(v)
+        ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,v[k]])) : v)).digest('hex');
       const n=(occurrences.get(hash)||0)+1;occurrences.set(hash,n);
       // For pre-ID logs retain the maximum multiplicity across copies, not
       // just one instance of repeated identical calls within a single log.
@@ -41,7 +42,9 @@ export async function usageSnapshot(gh,env,live,usage,audit) {
   const configured=parseHistory('audit',env.AUDIT_LOG_REPOS_OLD,current);
   const role=live?await live.resolve('audit'):{repo:current,...configured};
   if(!role?.repo)throw Error('Audit role unavailable');
-  const destinations=[],days=new Set();let incomplete=false;
+  const destinations=[],days=new Set();
+  let incomplete=String(env.AUDIT_LOG_REPOS_OLD||'').split(/[\s,]+/).some(entry=>
+    entry && entry.toLowerCase()!==current.toLowerCase() && !parseHistory('audit',entry).old.length);
   const history=role.old||[];
   if(history.length>5)incomplete=true;
   for(const repo of [role.repo,...history.slice(0,5)]) {
