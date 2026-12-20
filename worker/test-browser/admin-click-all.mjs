@@ -881,11 +881,8 @@ try {
         admin.m.set('profiles', JSON.stringify(data));
         // Refresh as on re-login: the list sees the new row but the draft must keep its opening base.
         await page.evaluate(() => window.load());
-        if (choice === 'theirs') {
-          await reopen(id);
-          step('reload restores the draft before stale conflict resolution', await banner.isVisible() &&
-            /restored draft/i.test(await banner.innerText()) && await label.inputValue() === draft && await limit.inputValue() === '12');
-        }
+        // Both explicit saves still exercise the real 409 response. A reload
+        // after that must show the conflict again without a second POST.
         const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
         const stale = await response.json(), sent = response.request().postDataJSON();
         const conflict = page.locator('[data-conflict-field="calls_per_minute"]');
@@ -895,6 +892,14 @@ try {
           response.status() === 409 && stale.code === 'stale' && !!stale.error && stale.current.calls_per_minute === 45 &&
           stale.current.label === 'other tab' && await page.locator('[data-conflict-field]').count() === 2 &&
           (await conflict.innerText()).includes('12') && (await conflict.innerText()).includes('45'));
+        if(choice==='theirs'){
+          await reopen(id);
+          await conflict.waitFor({timeout:5000});
+          step('reload immediately opens older-version review without posting',await banner.isVisible() &&
+            /restored draft.*your draft was made against an older version/i.test(await banner.innerText()) &&
+            await label.inputValue()===draft && await limit.inputValue()==='12' &&
+            cur.sent.filter(s=>s==='POST /admin/api/connection').length===1);
+        }
         await page.locator('[data-conflict-field="label"] [data-choice="mine"]').click();
         await conflict.locator(`[data-choice="${choice}"]`).click();
         const selected = choice === 'mine' ? 12 : 45;

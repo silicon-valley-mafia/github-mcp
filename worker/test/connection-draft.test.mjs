@@ -33,11 +33,22 @@ test('reload restores only matching controls, retains the original frozen base a
   assert.equal(next.restore('a',changed,{label:''}),null);
   const restored=next.restore('a',changed,fields);
   assert.deepEqual(restored.fields,fields);assert.equal(restored.exactExpiry,expiry);assert.equal(restored.historyAt,'version');
+  assert.equal(restored.stale,true);assert.equal(next.base,undefined,'never silently install a stale base');
+  next.open('a',restored.base); // explicit comparison view only
   assert.deepEqual(next.base,base);assert.throws(()=>next.base.repos.push('x'));
   assert.deepEqual(next.differences(next.base,fields,changed),['label']);
   const old=next.submit('a');next.edit();next.remember({...fields,label:'new'},undefined);next.saved(old);
   const newer=fresh().restore('a',changed,fields);assert.equal(newer.fields.label,'new');assert.equal(newer.exactExpiry,undefined);
   next.saved(next.submit('a'));assert.equal(fresh().restore('a',changed,fields),null);
+});
+test('discard, completed save after switching, and logout remove only the intended draft keys',()=>{
+  const data=new Map([['unrelated','safe'],['admin:connection-draft:v0:old','old']]);
+  const store={get length(){return data.size},key:i=>[...data.keys()][i],setItem:(k,v)=>data.set(k,v),getItem:k=>data.get(k),removeItem:k=>data.delete(k)};
+  const d=connectionDraft(String,()=>store),fields={label:'local'};
+  d.open('a',base);d.remember(fields,null);const t=d.submit('a');d.open('b',base);d.remember(fields,null);
+  d.saved(t);assert.equal(d.restore('a',base,fields),null);assert.equal(d.restore('b',base,fields).stale,false);
+  d.discard('b');assert.equal(d.restore('b',base,fields),null);
+  d.remember(fields,null);d.clearAll();assert.deepEqual([...data],[['unrelated','safe']]);assert.equal(d.base,null);
 });
 test('blocked storage keeps edits in memory; malformed records never replace the opening base',()=>{
   const editor=connectionDraft(String,()=>{throw Error('blocked')});editor.open('a',base);
