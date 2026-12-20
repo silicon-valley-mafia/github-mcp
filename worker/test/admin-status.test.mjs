@@ -437,8 +437,9 @@ test("the page: compact list + side panel with grouped, explained fields and pre
   assert.ok(js.includes(applyPreset.toString()), "page runs the tested applyPreset");
   for (const a of ["close", "preset", "psave", "pdel", "save", "reset", "noexp", "wfon", "wfoff"]) assert.ok(js.includes('data-a="' + a + '"'), a);
   assert.match(js, /profile:rf\(\)/);
-  assert.match(js, /if\(s===200\)\{dirty=false;await load\(\);/, "a successful save reloads, then shows its result");
-  assert.ok(js.includes("<b>saved</b> at ") && js.includes("<b>Not saved:</b> ") && js.includes("could not reach the server"), "#158: Save always shows a result");
+  assert.ok(js.includes('if(!editor.owns(ticket)||d.publish_pending)return;') && js.includes('await load(ticket,detail)'));
+  assert.ok(js.includes('saved at ') && js.includes('Not saved: ') && js.includes('Outcome unknown.') && js.includes('editor.verify(ticket,body.profile,check)'));
+  assert.ok(js.includes('await r.json()') && js.includes('finally{clearTimeout(tm)}'), 'response body is under the deadline');
   assert.ok(js.includes("saving…") && js.includes("ac.abort()") && js.includes("<b>Page error:</b> ") && js.includes("unhandledrejection"), "#158: saving indicator, request timeout, page errors shown");
   assert.doesNotThrow(() => new Function(js));
 });
@@ -454,6 +455,9 @@ test("edit-conflict guard: a save from a stale page is refused (409 stale); a ma
   assert.equal(r.status, 409);
   assert.equal(d.code, "stale");
   assert.equal(d.current.label, "other tab");
+  assert.deepEqual(d.changed,['label']);
+  const invalid=await call(env,'/admin/api/connection',{body:{id,profile:base,base:[]},cookie});
+  assert.equal(invalid.r.status,400);
   ({ r } = await call(env, "/admin/api/connection", { body: { id, reset: true, base }, cookie }));
   assert.equal(r.status, 409, "reset is guarded too");
   const fresh = (await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile;
@@ -461,8 +465,8 @@ test("edit-conflict guard: a save from a stale page is refused (409 stale); a ma
   assert.equal(r.status, 200, JSON.stringify(d));
   // the page sends base on save and reset, and offers a reload on a stale answer
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
-  assert.match(html, /\{id,reset:true,base:profs\[id\]\}:\{id,profile:rf\(\),base:profs\[id\],/);
-  assert.match(html, /d\.code==="stale"\?' <button data-a="reload">/);
+  assert.ok(html.includes('{id,reset:true,base:editor.base}:{id,profile:rf(),base:editor.base,'));
+  assert.ok(html.includes('Keep mine') && html.includes('Take theirs') && html.includes('conflictView(tr,id,'));
 });
 
 test("pushHistory: keeps far more than 5 (owner 2026-12-09), total cap drops the oldest entries across connections", () => {

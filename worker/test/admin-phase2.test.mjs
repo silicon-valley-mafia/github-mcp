@@ -70,7 +70,7 @@ test("page: the save flow uses assessChange (danger -> red sheet, warn -> one qu
   const { env, cookie } = await setup();
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin/all", { headers: { cookie } }), env, ctx)).text();
   const js = html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
-  assert.match(js, /const ac=assessChange\("connection\.save",profs\[id\]\|\|\{\},body\.profile,\{tiers,now:Date\.now\(\),defaultTier:defTier,oauth:!!rr\.oauth,fullAppOn:faOnNow\(\)\}\);/);
+  assert.match(js, /const ac=assessChange\("connection\.save",editor\.base\|\|\{\},body\.profile,\{tiers,now:Date\.now\(\),defaultTier:defTier,oauth:!!rr\.oauth,fullAppOn:faOnNow\(\)\}\);/);
   assert.match(js, /const dg=by\("danger"\),wn=by\("warn"\);if\(dg\.length\)\{pend=\{tr,k:key\};/);
   assert.match(js, /if\(wn\.length&&!confirm\("This save gives connection "\+id\+" MORE access:/);
   assert.match(js, /\(acInfo\?'<br><span class="muted">'\+esc\(acInfo\)\+'<\/span>':''\)/);
@@ -113,7 +113,7 @@ test("R8: approval on the red sheet is bound to the exact reviewed request (id +
   // Cancel sends nothing
   assert.match(js, /\$\("rwno"\)\.onclick=\(\)=>\{pend=null;\$\("rwarn"\)\.style\.display="none"\};/);
   // reset is assessed on the page too, with the real default tier
-  assert.match(js, /assessChange\("connection\.reset",profs\[id\]\|\|\{\},null,\{tiers,now:Date\.now\(\),defaultTier:defTier,oauth:!!rr\.oauth,fullAppOn:faOnNow\(\)\}\)/);
+  assert.match(js, /assessChange\("connection\.reset",editor\.base\|\|\{\},null,\{tiers,now:Date\.now\(\),defaultTier:defTier,oauth:!!rr\.oauth,fullAppOn:faOnNow\(\)\}\)/);
   assert.match(js, /defTier=d\.default_tier;/);
 });
 
