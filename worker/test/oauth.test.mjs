@@ -1,3 +1,4 @@
+import {reserveMetadata} from '../src/auth-guard.js';
 import {guard as loginGuard, FAIL_MAX_ALL} from '../src/auth-guard.js';
 // #76 A1: OAuth 2.1 sign-in for chat apps (worker/src/oauth.js), end to end through the Worker's fetch handler.
 import test from "node:test";
@@ -475,16 +476,44 @@ test('S4b: metadata rejects literal/local hosts, hides fetch errors and charges 
     }
     assert.equal((await consent(env,ctx,url(0))).status,400,'cached error is free');
     assert.equal((await consent(env,ctx,url(20))).status,429);
-    for(const route of ['/oauth/token','/oauth/revoke']) {
-      const r=await call(env,ctx,route,form({client_id:url(20),grant_type:'authorization_code',token:'example'}));
-      assert.equal(r.status,429,route);
-    }
+    assert.equal((await call(env,ctx,'/oauth/token',form({client_id:url(20),grant_type:'authorization_code'}))).status,429);
+    assert.equal((await call(env,ctx,'/oauth/revoke',form({client_id:url(20),token:'unknown'}))).status,200);
     assert.equal(hits,20);
-    const fresh=form({client_id:url(20),token:'example'});
+    const fresh=form({client_id:url(20),grant_type:'authorization_code'});
     fresh.headers['cf-connecting-ip']='192.0.2.44';
-    assert.equal((await call(env,ctx,'/oauth/revoke',fresh)).status,401);
+    assert.equal((await call(env,ctx,'/oauth/token',fresh)).status,401);
     assert.equal(hits,21);
   } finally {globalThis.fetch=original; _resetOAuth();}
+});
+test('known metadata URL survives global exhaustion; refresh and revoke require the bound grant, not fetch',async()=>{
+  const {env,ctx}=setup(), original=globalThis.fetch;
+  const id='https://known.example/client', other='https://other.example/client';
+  let hits=0;
+  globalThis.fetch=async()=>{hits++;return Response.json({client_id:id,redirect_uris:[CB]});};
+  try {
+    assert.equal((await consent(env,ctx,id)).status,200);
+    for(let i=0;i<199;i++) assert.equal(await reserveMetadata(env,`192.0.2.${i}`),true);
+    _resetOAuth();
+    assert.equal((await consent(env,ctx,other)).status,429);
+    const page=await consent(env,ctx,id);
+    assert.equal(page.status,200); assert.equal(hits,2);
+    const approved=await approve(env,ctx,reqOf(await page.text()));
+    const code=new URL(approved.headers.get('location')).searchParams.get('code');
+    const exchange=await call(env,ctx,'/oauth/token',form({grant_type:'authorization_code',client_id:id,redirect_uri:CB,code,code_verifier:VERIFIER}));
+    assert.equal(exchange.status,200);
+    const first=await exchange.json();
+    _resetOAuth();
+    const refresh=(client_id,refresh_token)=>call(env,ctx,'/oauth/token',form({client_id,grant_type:'refresh_token',refresh_token}));
+    const revoke=(client_id,token)=>call(env,ctx,'/oauth/revoke',form({client_id,token}));
+    assert.equal((await refresh(other,first.refresh_token)).status,400);
+    assert.equal((await revoke(other,first.refresh_token)).status,200);
+    const renewed=await refresh(id,first.refresh_token);
+    assert.equal(renewed.status,200);
+    const next=await renewed.json();
+    assert.equal((await revoke(id,next.refresh_token)).status,200);
+    assert.equal((await refresh(id,next.refresh_token)).status,400);
+    assert.equal(hits,2,'no network lookup for refresh or revocation');
+  } finally {globalThis.fetch=original;_resetOAuth();}
 });
 test("grant cache expires after five seconds and KV errors never renew access", async (t) => {
   const { env, ctx } = setup();

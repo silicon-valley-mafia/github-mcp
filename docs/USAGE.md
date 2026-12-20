@@ -21,7 +21,7 @@ When write branches are limited, supply plain names such as `agent/topic`, inclu
 
 **`full_app` account limits.** The target must be in `ALLOWED_OWNERS` on the Worker and runner (exact login, case-insensitive). The Worker defaults to the owner of `GH_REPO`. The hosted runner gets `ALLOWED_OWNERS` from `runner.yml`, which defaults to `github.repository_owner` and does not set `GH_REPO`. Set `ALLOWED_OWNERS` or `GH_REPO` explicitly on a local runner; without either, no account is allowed. The App still needs an approved installation for installation commands, and a connection’s repository list can narrow access further. `accounts` lists only permitted accounts. Adding another token or approving an installation does not expand the deployment list. Update both deployments and restart the runner after changing owners.
 
-The runner’s blob download route refuses repository names starting with a dot, including `.` and `..`. Storage and fetch failures do not expose local paths or upstream error details.
+The runner’s blob download route refuses the path segments `.` and `..`, but accepts repository names such as `.github`. Storage and fetch failures do not expose local paths or upstream error details.
 
 
 | Field | Value |
