@@ -178,14 +178,38 @@ export function metadataReservation(entries, caller, now) {
   return [...active, {caller, at:now}];
 }
 const localMetadata = new WeakMap();
-export async function reserveMetadata(env, ip) {
-  const caller = await addressHash(ipKey(ip)) || 'unknown';
-  if (env.AUTH_GUARD) return (await call(env,{op:'metadata_fetch',caller}))?.ok === true;
-  const key = env.__rawState || env.STATE || env;
-  const next = metadataReservation(localMetadata.get(key) || [],caller,Date.now());
-  if (next) localMetadata.set(key,next);
-  return !!next;
+// Accepted URLs bypass only the fetch budget, never document validation.
+// Event admission is independent: exempt fetches can also fail.
+export function metadataStep(state, {op,caller,digest}, now) {
+  const known = (state.known || []).filter(x=>x.at > now - 30*86400000);
+  if (op === 'metadata_accept') {
+    if (!/^[a-f0-9]{64}$/.test(digest || '')) return false;
+    state.known = [{digest,at:now}, ...known.filter(x=>x.digest!==digest)].slice(0,100);
+    return true;
+  }
+  if (op === 'metadata_event') {
+    const events = (state.events || []).filter(x=>x.at > now-600000);
+    if (events.length >= 200 || events.some(x=>x.caller===caller)) return false;
+    state.events = [...events,{caller,at:now}];
+    return true;
+  }
+  if (digest && known.some(x=>x.digest===digest)) return true;
+  const next = metadataReservation(state.entries || [],caller,now);
+  if (!next) return false;
+  state.entries = next;
+  return true;
 }
+async function metadataOp(env, op, ip, digest) {
+  const caller = await addressHash(ipKey(ip)) || 'unknown';
+  const msg = {op,caller,digest};
+  if (env.AUTH_GUARD) return (await call(env,msg))?.ok === true;
+  const key = env.__rawState || env.STATE || env;
+  if (!localMetadata.has(key)) localMetadata.set(key,{});
+  return metadataStep(localMetadata.get(key),msg,Date.now());
+}
+export const reserveMetadata = (env,ip,digest) => metadataOp(env,'metadata_fetch',ip,digest);
+export const acceptMetadata = (env,digest) => metadataOp(env,'metadata_accept',null,digest);
+export const metadataEvent = (env,ip) => metadataOp(env,'metadata_event',ip);
 
 export class AuthGuard {
   constructor(state, env) { this.state = state; this.env = env; this.store = memStore(state.storage); this.locks = new Locks(); }
@@ -194,12 +218,15 @@ export class AuthGuard {
     try { b = await request.json(); } catch {}
     const now = Date.now();
     const kind = b.kind === "admin" ? "admin" : "oauth";
-    if (b.op === 'metadata_fetch') {
+    if (['metadata_fetch','metadata_accept','metadata_event'].includes(b.op)) {
       let ok = false;
       await this.state.blockConcurrencyWhile(async () => {
         const key = 'metadata-fetch-window';
-        const next = metadataReservation((await this.store.get(key)) || [],b.caller,Date.now());
-        if (next) { await this.store.put(key,next); ok = true; }
+        const old = await this.store.get(key);
+        const state = Array.isArray(old) ? {entries:old} : old || {};
+        const previous = state.entries;
+        ok = metadataStep(state,b,Date.now());
+        if (ok && (b.op !== 'metadata_fetch' || previous !== state.entries)) await this.store.put(key,state);
       });
       return Response.json({ok});
     }

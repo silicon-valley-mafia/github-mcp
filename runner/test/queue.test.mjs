@@ -155,7 +155,6 @@ test("a waiting write does not block calls behind it that need other keys", asyn
   } finally { release(); await Promise.all([a,b]); }
   assert.deepEqual(order,['start:a','end:c','end:a','start:b']);
 });
-});
 
 test("QUEUE_FULL when too many are waiting; QUEUE_TIMEOUT after the max wait; slots freed after errors", async () => {
   const q = makeQueue({ enabled: true, concurrency: 1, maxPending: 1, maxWaitMs: 30 });

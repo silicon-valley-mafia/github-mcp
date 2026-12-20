@@ -1,4 +1,4 @@
-import {reserveMetadata, evCall} from './auth-guard.js';
+import {reserveMetadata, acceptMetadata, metadataEvent, evCall} from './auth-guard.js';
 import {scrubEvent} from './admin-events.js';
 // custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
 // Claude (claude.ai / Desktop / mobile, Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity only
@@ -164,7 +164,8 @@ async function cimdClient(url, env, request) {
     return {error:METADATA_ERROR};
   const c = cimdCache.get(url);
   if (c && Date.now() - c.at < 300000) return c.v;
-  if (!await reserveMetadata(env,clientIp(request))) return {error:'Too many client metadata requests',status:429};
+  const digest = await sha256hex(url);
+  if (!await reserveMetadata(env,clientIp(request),digest)) return {error:'Too many client metadata requests',status:429};
   let detail = 'network failure';
   let v;
   try {
@@ -191,14 +192,16 @@ async function cimdClient(url, env, request) {
     const can = Array.isArray(d.token_endpoint_auth_methods_supported)
       ? d.token_endpoint_auth_methods_supported.map(String) : [d.token_endpoint_auth_method || "none"];
     if (!can.includes('none')) throw new Error('unsupported authentication');
+    // Only a fully validated document earns the exemption.
     v = { id: url, name: String(d.client_name || x.hostname).slice(0, 100), uris, method: "none", kind: "cimd" };
+    await acceptMetadata(env,digest);
   } catch {
     // Never log the exception, document body, URL, or credentials. Only the
     // locally chosen stage and numeric HTTP status can reach the event queue.
     v = {error:METADATA_ERROR};
     const event = {id:crypto.randomUUID().replaceAll('-',''),at:new Date().toISOString(),
       text:scrubEvent(`OAuth client metadata: ${detail}`)};
-    await evCall(env,{op:'add',events:[event]}).catch(()=>null);
+    if (await metadataEvent(env,clientIp(request))) await evCall(env,{op:'add',events:[event]}).catch(()=>null);
   }
   if (cimdCache.size >= CIMD_CACHE_MAX) cimdCache.delete(cimdCache.keys().next().value);
   cimdCache.set(url, { at: Date.now(), v });
@@ -385,7 +388,7 @@ async function authorizePost(request, env) {
 
 // Client authentication at /token and /revoke: public clients send only client_id; DCR clients registered with a
 // secret method must send the secret (form or HTTP Basic).
-async function authClient(request, env, f) {
+async function authClient(request, env, f, existingGrant = false) {
   let id = f.client_id, secret = f.client_secret;
   const basic = /^Basic\s+(\S+)$/i.exec(request.headers.get("authorization") || "");
   if (basic) {
@@ -395,6 +398,14 @@ async function authClient(request, env, f) {
       id = decodeURIComponent(s.slice(0, i));
       secret = decodeURIComponent(s.slice(i + 1));
     } catch { return { error: "bad Basic authorization" }; }
+  }
+  // URL clients are public (none + PKCE), and their complete ID fits in the
+  // grant. Refresh and revocation authenticate the token and compare the stored
+  // client_id below. Never resolve a remote URL for these operations. DCR
+  // clients still require signed registration and configured secret checks.
+  if (existingGrant && typeof id === 'string' && /^https:\/\//i.test(id)) {
+    if (id.length > 512) return {error:METADATA_ERROR};
+    return {client:{id,method:'none',kind:'cimd'}};
   }
   const client = await resolveClient(env, id, request);
   if (client.error) return client;
@@ -456,7 +467,7 @@ async function issueTokens(env, o, grant, data = null) {
 async function token(request, env) {
   const o = originOf(request);
   const f = await readForm(request);
-  const a = await authClient(request, env, f);
+  const a = await authClient(request, env, f, f.grant_type === 'refresh_token');
   if (a.error) return oauthError(a.status === 429 ? 'temporarily_unavailable' : 'invalid_client', a.error, a.status || 401);
   const client = a.client;
   if (f.resource && !sameResource(f.resource, o)) return oauthError("invalid_target", `resource must be ${resourceOf(o)}`);
@@ -524,7 +535,7 @@ async function token(request, env) {
 // RFC 7009: always 200 (even for unknown tokens); a valid token of this client ends its whole sign-in.
 async function revoke(request, env) {
   const f = await readForm(request);
-  const a = await authClient(request, env, f);
+  const a = await authClient(request, env, f, true);
   if (a.error) return oauthError(a.status === 429 ? 'temporarily_unavailable' : 'invalid_client', a.error, a.status || 401);
   const t = String(f.token || "");
   let gid = null;
