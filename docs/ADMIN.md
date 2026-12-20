@@ -41,7 +41,8 @@ Each ON run makes a new passcode and ends every open admin session.
   - **both** (the default): you need the passcode **and** the master password (secret `ADMIN_MASTER_PASSWORD`).
   - **either**: one of the two is enough.
   - See [Login mode](#login-mode) to change it.
-- 5 failed logins lock that address (IPv6 /64) for the rest of its 15-minute window. At 50 failures across addresses, wrong attempts receive HTTP 429. Correct credentials still work from an unlocked address; `both` still requires both factors. Admin login and OAuth approval counters are separate. AuthGuard counts refusals without rewriting the admin KV document. If unavailable, counters are local to the Worker instance and can reset when it restarts. The threshold warning contains no addresses or credentials.
+- 5 failed logins lock that address (IPv6 /64) for the rest of its 15-minute window. At 50 failures across addresses, admin login and OAuth approval each enforce their own global lock. Only the 20 most recent distinct addresses with a successful admin login less than 30 days ago can try during that lock. AuthGuard stores hashes of exact addresses for this list. Trust does not waive either factor in `both` mode or the 5-try rule. Other addresses get HTTP 429 before credential comparison, even with correct credentials. Success clears only the address counter, not the global lock.
+- Refusals do not rewrite the admin KV document. Without an AuthGuard binding, counters and trust are local to the Worker instance and reset on restart. If a configured guard cannot answer a lock check, sign-in fails closed.
 - Admin writes reject a supplied `Origin` other than the Worker origin or a supplied `Sec-Fetch-Site` other than `same-origin` or `none`. The admin interface does not allow cross-origin access. Its forms can submit only to the same origin. GitHub App creation uses a separate authenticated manifest-only page with no password fields and a single-use, 60-second handoff in this tab’s session storage.
 - A session lasts 60 minutes. After that, log in again. The passcode stays the same while the page stays on.
 - **Log out** ends the session at once.
@@ -930,7 +931,7 @@ Run it after changing the page script or its HTML. The page's Content-Security-P
 | Symptom | Cause | Fix |
 |---|---|---|
 | `/admin` answers 404 | The page is off, or the timer ran out. | Run "admin: turn admin page ON". |
-| "too many failed logins" | 5 failures at this address or 50 overall in 15 minutes. | Respect the retry time for a locked address. Correct credentials still work from an unlocked address. |
+| "too many failed logins" | 5 failures at this address or 50 overall in 15 minutes. | Respect the retry time for a locked address. During a global lock, use a recently trusted, unlocked address or wait for the remaining window. |
 | The page shows the login again | The session ended (60 min) or a new ON run happened. | Log in again. |
 | Hand-over: "GitHub answered 403/404" | `MCP_GH_PAT` lacks Actions write, or `GH_REPO` is wrong. | Fix the token permission. Meanwhile, run the hand-over by hand; the error shows the command. |
 | Hand-over: "one per 10 minutes" | One was started recently. | Wait. Check the Actions tab for the new run. |
