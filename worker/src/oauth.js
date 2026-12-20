@@ -144,7 +144,8 @@ export async function readCapped(body, max = BODY_MAX) {
     const { done, value } = await rd.read();
     if (done) break;
     n += value.byteLength;
-    if (n > max) { try { await rd.cancel(); } catch {} return null; }
+    if (n > max) { // A cloned request's other stream may not be read until we return.
+      void rd.cancel().catch(()=>{}); return null; }
     chunks.push(value);
   }
   const all = new Uint8Array(n);
