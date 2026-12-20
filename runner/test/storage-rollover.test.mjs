@@ -270,3 +270,57 @@ for(const mode of ['all false','transient probe 404','transient metadata 404','p
       mode==='transient metadata 404'?[500]:[]);
   });
 }
+
+async function checkFallback(kinds,configured=true) {
+  const marker='test-only-credential';
+  const f=fixture(configured?{GH_APP_ID:'123',GH_APP_PRIVATE_KEY:marker}:{});
+  const waits=[],lines=[],ops=[],signals=[];
+  let reads=0,probes=0;
+  const writer=async(method,url,body,opts)=>{
+    signals.push(opts.signal);
+    if(method==='GET') {
+      const credentialKind=kinds[reads++]??'pat';
+      return {status:200,credentialKind,data:{...f.repos.get(next),token:marker}};
+    }
+    probes++;
+    return {status:201,credentialKind:'app',data:{sha:'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'}};
+  };
+  const live=makeRollover({env:f.env,admin:f.admin,control:b=>{ops.push(b.op);return f.control(b);},
+    credential:role=>role==='logs'?writer:f.admin,log:line=>lines.push(line),
+    probePause:async ms=>{waits.push(ms);assert.equal(f.vars.get('LOG_KEEP_REPO'),source);}});
+  const ok=await live.rotate(source);
+  assert.deepEqual(f.creates,['art-3']);
+  return {ok,live,f,reads,probes,waits,lines,marker,ops,signals};
+}
+test('configured App: even push:true PAT metadata cannot move the pointer',async()=>{
+  const {ok,live,f,reads,probes,waits,ops,signals}=await checkFallback([]);
+  assert.equal(ok,false);assert.equal(f.vars.get('LOG_KEEP_REPO'),source);
+  assert.match(live.stats().error,/Storage rollover failed/);assert.ok(ops.includes('fail'));
+  assert.equal(reads,4);assert.equal(probes,0);assert.deepEqual(waits,[500,1000,2000]);
+  assert.equal(new Set(signals).size,1);
+});
+test('configured App: PAT first then App metadata and blob on retry',async()=>{
+  const {ok,f,reads,probes,waits,signals}=await checkFallback(['pat','app','app']);
+  assert.equal(ok,true);assert.equal(f.vars.get('LOG_KEEP_REPO'),next);
+  assert.equal(reads,3);assert.equal(probes,2);assert.deepEqual(waits,[500]);
+  assert.equal(new Set(signals.slice(0,3)).size,1);
+});
+test('without an App the PAT push permission still suffices',async()=>{
+  const {ok,f,reads,probes,waits}=await checkFallback([],false);
+  assert.equal(ok,true);assert.equal(f.vars.get('LOG_KEEP_REPO'),next);
+  assert.equal(reads,2);assert.equal(probes,0);assert.deepEqual(waits,[]);
+});
+test('writer check logs only duration and retries on failure and success',async()=>{
+  for(const kinds of [[],['pat','app','app']]) {
+    const {lines,marker}=await checkFallback(kinds);
+    assert.ok(lines.length);assert.ok(!lines.join('\n').includes(marker));
+    for(const line of lines)assert.match(line,/^storage writer check duration_ms=\d+ retries=\d+$/);
+    assert.ok(lines.some(line=>line.endsWith(` retries=${kinds.length?1:3}`)));
+  }
+});
+test('configured App: PAT fallback at the final check aborts before publication',async()=>{
+  const {ok,f,reads,probes,waits,ops}=await checkFallback(['app']);
+  assert.equal(ok,false);assert.equal(f.vars.get('LOG_KEEP_REPO'),source);
+  assert.ok(ops.includes('plan') && ops.includes('fail') && !ops.includes('commit'));
+  assert.equal(reads,5);assert.equal(probes,1);assert.deepEqual(waits,[500,1000,2000]);
+});
