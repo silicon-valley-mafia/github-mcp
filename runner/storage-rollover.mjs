@@ -37,13 +37,7 @@ const blobBody={content:'',encoding:'utf-8'};
 const confirmsBlob=r=>r.status===201 && r.data?.sha===emptyBlob;
 const isPrivateRepo=(full,d)=>eq(d?.full_name,full) && d.private===true &&
   d.visibility==='private' && !d.archived && !d.disabled;
-// Preserve PAT behavior. A loose empty blob does not create a commit, change
-// a ref, or upload user data.
-async function writableRepo(client,full,d,opts) {
-  if(!isPrivateRepo(full,d))return false;
-  if(d.permissions?.push!==undefined)return d.permissions.push===true;
-  return confirmsBlob(await client('POST',`/repos/${full}/git/blobs`,blobBody,opts));
-}
+// Preserve PAT behavior. A loose empty blob changes no ref or commit.
 const sleep=(ms,signal)=>delay(ms,undefined,{signal});
 const hidden=status=>status===403 || status===404;
 const WRITER_DEADLINE_MS=6500;
@@ -107,7 +101,7 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
     for(const writer of writers) {
       kind=writer.kind;
       let client=writer.client,data;
-      const meta=writer.pin?null:await request(client,'GET',path);
+      const meta=writer.pin?null:writer.metadata??await request(client,'GET',path);
       if(writer.pin || (writer.detect && meta.credentialKind==='app')) {
         // A legacy injected client can report App without a configured source.
         anonymous=writer.detect && !writer.pin && !writer.drill;
@@ -135,8 +129,8 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
     throw failed;
   } finally {
     const timing=`storage writer check duration_ms=${Math.round(performance.now()-started)} retries=${retries}`;
-    if(failed)log(timing,`failed=${failed.kind}:${failed.reason}`);
-    else log(timing);
+    if(!failed)log(timing);
+    else log(timing,`failed=${failed.kind}:${failed.reason}`);
   }
 }
 export function makeRollover({env,control,admin,credential,notify=()=>{},now=Date.now,drill=false,probePause=sleep,
@@ -310,10 +304,12 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           }
           const d=(await admin('GET','/repos/'+full)).data;
           if(!eq(d.full_name,full)||!d.private||d.visibility!=='private'||d.archived||d.disabled||
-            !Number.isFinite(d.size)||d.size>64||!await writableRepo(admin,full,d))continue;
+            !Number.isFinite(d.size)||d.size>64)continue;
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
           if(!Array.isArray(listing.data)||listing.data.length!==1||
             listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
+          // Reuse the candidate read. Never create another repo to bypass a denied deployment PAT.
+          await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
           for(const role of group)await verifyWriter(role,full);
           next=full;break;
         }

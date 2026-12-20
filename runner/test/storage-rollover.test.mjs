@@ -392,3 +392,74 @@ for(const mode of ['all writable','reserve denied','user denied','reserve missin
     assert.equal(pins,mode==='App unavailable'?4:mode==='App recovers'?3:rounds);
   });
 }
+
+// Exercise the hosted client factory: the ordinary pool must not choose a writer here.
+async function routedCheck({route='auto',role='logs',fixed=false,noApp=false,off=false,failAt,reason,late=false}) {
+  const marker='fixture-private-value';
+  const f=fixture({...appEnv,MCP_GH_PAT:'user-'+marker,RESERVE_PAT:'reserve-'+marker,
+    GH_APP_PRIVATE_KEY:noApp?'':marker,TOKEN_RESERVE_SWITCH_AT:off?'off':'10',
+    ...(role==='audit'?{AUDIT_LOG_REPO:source,LOG_KEEP_REPO:'me/other'}:{}),
+    ...(fixed?{AUDIT_LOG_TOKEN:'audit-'+marker}:{})});
+  if(role==='audit')f.vars.set('AUDIT_LOG_REPO',source);
+  const ops=[],lines=[],calls=[],signals=[];
+  const answer=(kind,init)=>{
+    calls.push(kind+' '+init.method);signals.push(init.signal);
+    const data={...f.repos.get(next),message:marker};
+    const fail=kind===failAt && (!late || ops.includes('plan'));
+    if(fail) {
+      if(reason==='not answering')throw Error('Bearer '+marker);
+      if(reason==='rate limited')return Response.json({message:marker},{status:403,headers:{'x-ratelimit-remaining':'0'}});
+      if(reason==='no access')return Response.json({message:marker},{status:404});
+      if(reason==='repo not private')data.private=false;
+      if(reason==='no write access (push=false)')data.permissions={push:false};
+      if(reason==='wrong probe result')delete data.permissions;
+    }
+    if(init.method==='POST')return Response.json({sha:fail?marker:'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391'},{status:201});
+    return Response.json(data);
+  };
+  const pool={pinStorageApp:()=>{calls.push('pin');return (_,init)=>answer('App',init);}};
+  const sources=storageProofSources(pool,{internalToken:()=>role==='audit'?'':`logs=${route}`},f.env,(_,init)=>{
+    const token=init.headers.authorization;
+    const kind=token==='Bearer '+f.env.MCP_GH_PAT?'user PAT':token==='Bearer '+f.env.RESERVE_PAT?'reserve PAT':
+      fixed && token==='Bearer '+f.env.AUDIT_LOG_TOKEN?'user PAT (audit)':'unexpected';
+    return answer(kind,init);
+  });
+  const live=makeRollover({env:f.env,admin:f.admin,...sources,control:b=>{ops.push(b.op);return f.control(b);},
+    credential:r=>{if(r===role)throw Error('pooled client used');return f.admin;},
+    probePause:async()=>{},log:(...parts)=>lines.push(parts.join(' '))});
+  assert.equal(await live.rotate(source),!failAt);
+  assert.deepEqual(f.creates,['art-3']);
+  assert.equal(f.vars.get(role==='audit'?'AUDIT_LOG_REPO':'LOG_KEEP_REPO'),failAt?source:next);
+  assert.equal(ops.includes('fail'),!!failAt);assert.equal(ops.includes('commit'),!failAt);
+  assert.equal(new Set(signals).size,failAt && !late?1:2);
+  const alert=live.stats().error;
+  assert.doesNotMatch([alert,...lines].join('\n'),/fixture-private|Bearer|user-fixture|reserve-fixture|audit-fixture/);
+  if(failAt) {
+    assert.equal(alert,`Storage rollover failed; writer check failed: ${failAt} - ${reason}`);
+    const errors=lines.filter(line=>line.includes('failed='));
+    assert.equal(errors.length,1);assert.match(errors[0],/^storage writer check duration_ms=\d+ retries=\d+ failed=/);
+    assert.ok(errors[0].endsWith(`failed=${failAt}:${reason}`));
+  } else assert.equal(alert,null);
+  return calls;
+}
+for(const kind of ['App','user PAT','reserve PAT']) {
+  for(const reason of ['no access','rate limited','not answering','wrong probe result','repo not private'])
+    test(`auto writer alert: ${kind} - ${reason}`,()=>routedCheck({failAt:kind,reason}));
+}
+for(const [name,options,order] of [
+  ['auto',{},['user PAT GET','pin','App GET','App POST','reserve PAT GET']],
+  ['audit defaults to auto',{role:'audit'},['user PAT GET','pin','App GET','App POST','reserve PAT GET']],
+  ['reserve',{route:'reserve'},['pin','App GET','App POST','user PAT GET','reserve PAT GET']],
+  ['user',{route:'user'},['user PAT GET']],
+  ['fixed audit',{role:'audit',fixed:true},['user PAT (audit) GET']],
+  ['auto without App',{noApp:true},['user PAT GET','reserve PAT GET']],
+  ['reserve without App',{route:'reserve',noApp:true},['user PAT GET','reserve PAT GET']],
+  ['reserves off',{off:true},['user PAT GET']]
+])test(`writer order at selection and publication: ${name}`,async()=>{
+  assert.deepEqual(await routedCheck(options),[...order,...order]);
+});
+test('reserve PAT denied on final check names push=false',()=>routedCheck({route:'reserve',late:true,
+  failAt:'reserve PAT',reason:'no write access (push=false)'}));
+test('fixed audit denial names the dedicated writer',()=>routedCheck({role:'audit',fixed:true,
+  failAt:'user PAT (audit)',reason:'no access'}));
+test('default audit route requires the App even with writable PATs',()=>routedCheck({role:'audit',failAt:'App',reason:'no access'}));
