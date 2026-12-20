@@ -315,6 +315,11 @@ export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git", runAs = null,
   });
 }
 
+export function sessionBindingError(session,caller) {
+  if(!session.connection) return 'git session has no connection binding; open a new session';
+  return session.connection===caller ? null : 'git session belongs to a different connection; open a new session';
+}
+
 export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, runAs = gitRunAs(env),
   root = path.join(runAs ? runAs.root : scratchRoot(env), "git-sessions"),
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null,
@@ -422,11 +427,22 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     sweep();
     const found = typeof id === "string" ? sessions.get(id) : null;
     const s = found && !found.internal ? found : null; // git_branch_transfer's own workspaces are not reachable
-    if (!s) refuse(`git session "${id}" ${goneWhy(id)}; open a new one with git_session_open (unpushed changes in it are lost)`);
+    if (!s) refuse(`git session ${goneWhy(id)}; open a new one with git_session_open (unpushed changes in it are lost)`);
     // Before touching idle time, private worktree, command queue or pinned token.
-    if(!s.connection) refuse('git session has no connection binding; open a new session');
-    if(s.connection!==binding()) refuse('git session belongs to a different connection; open a new session');
+    const problem=sessionBindingError(s,binding());
+    if(problem) refuse(problem);
     s.last = now();
+    return s;
+  }
+  async function getForUse(id) {
+    const s=get(id);
+    // A changed selection or withdrawn extra-token grant must not silently
+    // switch identities or reuse a credential the opener can no longer use.
+    if(s.tok) {
+      const current=await tokenFor(s.owner,s.repo,true).catch(()=>null);
+      if(current!==s.tok) refuse('git session repository credential changed or unavailable; open a new session');
+      if(sessions.get(id)!==s) refuse('git session expired; open a new session');
+    }
     return s;
   }
   function goneWhy(id) {
@@ -525,7 +541,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_write(a = {}) {
-    const s = get(a.session_id);
+    const s = await getForUse(a.session_id);
     if (!Array.isArray(a.files) || !a.files.length || a.files.length > 500) refuse("files must list 1-500 entries");
     for (const f of a.files) {
       const why = checkWorkPath(f && f.path);
@@ -611,7 +627,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_run(a = {}) {
-    const s = get(a.session_id);
+    const s = await getForUse(a.session_id);
     const why = checkRunArgs(a.args);
     if (why) refuse(`git_run: ${why}`);
     stats.runs++;
@@ -677,7 +693,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   async function git_push(a = {}) {
     const denied = uncheckableWriteRefusal("git_push"); // TODO 376b: like the Worker (protected paths)
     if (denied) refuse(denied);
-    const s = get(a.session_id);
+    const s = await getForUse(a.session_id);
     // owner / repo stay required: the Worker checks repository-scoped access from them before the call arrives.
     if (!a.owner || !a.repo) refuse(`git_push: give owner and repo too (this session is owner "${s.owner}", repo "${s.repo}")`);
     if (String(a.owner).toLowerCase() !== s.owner.toLowerCase() || String(a.repo).toLowerCase() !== s.repo.toLowerCase()) {
@@ -867,7 +883,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
       if (typeof a.session_id !== "string" || !a.session_id) refuse("session_id is required");
       return { closed: true, session_id: a.session_id, already_gone: true, note: `nothing to close: the session ${goneWhy(a.session_id)}` };
     }
-    const s = get(a.session_id);
+    const s = get(a.session_id); // opener can still discard a revoked session
     // owner / repo accepted (audit 2026-12-15: agents pass them because git_push requires them); never close another repo's session.
     if ((a.owner !== undefined && String(a.owner).toLowerCase() !== s.owner.toLowerCase()) || (a.repo !== undefined && String(a.repo).toLowerCase() !== s.repo.toLowerCase())) {
       refuse(`git_session_close: this session is ${s.owner}/${s.repo}, not ${a.owner ?? s.owner}/${a.repo ?? s.repo}. Nothing was closed.`);
