@@ -23,6 +23,21 @@ import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit 
 import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
 import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
+import {storageCommand,reconcile,withOwner} from './storage-recovery.js';
+export function recoverStorage(env,call,request) {
+  return reconcile({command:storageCommand(env),read:keys=>getRepoVariables(env,keys),
+    write:(k,v)=>setRepoVariable(env,k,v),event:text=>logLocked(env,text),
+    refresh:()=>Promise.allSettled(['a','b'].map(layer=>call?.(env,'refresh',null,null,layer)))},request);
+}
+export function backstopAlerts(state) {
+  const alerts=[];
+  if(state?.partial){
+    const counts=Object.entries(state.reason_counts||{}).map(([reason,n])=>reason+': '+n);
+    alerts.push({level:'warn',text:'Weekly housekeeping partial — '+(counts.join(', ')||'see the run summary')});
+  }
+  if(state?.last&&state.failed_at)alerts.push({level:state.done?'info':'warn',text:'Weekly housekeeping backstop last failure at '+state.failed_at+': '+state.last});
+  return alerts;
+}
 import {archiveAccess} from './pc-inbox-archive.js';
 const pcRotationReason='Rotate now requires a hosted Actions runner; PC_PROVIDER=on disables runner rotation.';
 const storageNames=[...REPO_SETTING_NAMES,'ALLOWED_OWNERS',...Object.keys(roles).map(historyKey)];
@@ -374,7 +389,9 @@ export async function getRepoVariables(env, names) {
       d = await r.json();
     } catch { return { values, error: "no answer from GitHub" }; }
     const vars = Array.isArray(d && d.variables) ? d.variables : [];
-    for (const v of vars) if (want.has(v.name)) values[v.name] = String(v.value ?? "");
+    if(!Array.isArray(d?.variables)||vars.some(v=>typeof v?.name!=='string'||typeof v.value!=='string')||
+       (page===3&&vars.length===100&&d.total_count!==300)|| (vars.length<100&&d.total_count>(page-1)*100+vars.length))return {values,error:'Incomplete Actions variable listing'};
+    for (const v of vars) if (want.has(v.name)) values[v.name] = v.value;
     if (vars.length < 100) break;
   }
   return { values };
@@ -874,6 +891,7 @@ async function handleAdminLocked(request, env, path, deps) {
       row.archive_access=vars.error?'role_unavailable':await archiveAccess(env,row.current);
     }
     return j({
+      pending_plan:env.WAKE_LOCK?await storageCommand(env)({op:'inspect'}).catch(()=>null):null,
       settings: REPO_SETTING_NAMES.map((name) => ({ name, value: vars.values[name] ?? "", label: REPO_SETTINGS[name].label, help: REPO_SETTINGS[name].help,
         list: !!REPO_SETTINGS[name].list, off: !!REPO_SETTINGS[name].off })),
       audit_in_use: auditNow, audit_secret: sec.at.map((x) => x.where),
@@ -887,6 +905,11 @@ async function handleAdminLocked(request, env, path, deps) {
     // main token. AUDIT_LOG_REPO: the one used until now moves to AUDIT_LOG_REPOS_OLD (still read by the Usage page).
     const b = await readBody(request);
     const name = String((b && b.name) || "");
+    if(b?.action==='resolve'||b?.action==='clear') {
+      if(!env.WAKE_LOCK)return j({error:'Storage lock unavailable'},503);
+      const answer=await recoverStorage(env,deps.storageCall,b);
+      return j(answer,answer.ok?200:409);
+    }
     if(b?.action==='rotate') {
       if(env.PC_PROVIDER==='on')return j({error:pcRotationReason},409);
       if(b.confirm!=='rotate' || !Object.hasOwn(roles,b.role) || !validRepo(b.repo))
@@ -908,6 +931,8 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     const lock=env.WAKE_LOCK?.get(env.WAKE_LOCK.idFromName('storage-rollover'));
     const command=async body=>(await lock.fetch('https://lock/storage',{method:'POST',body:JSON.stringify(body)})).json();
+    let saved;
+    if(lock)await recoverStorage(env,deps.storageCall);
     const lease=lock && (await command({op:'manual'})).lease;
     if(lock && !lease)return j({error:'A storage change is pending. Refresh first.'},409);
     try {
@@ -916,9 +941,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const results = {};
     const role=Object.keys(roles).find(k=>roles[k]===name);
     if(role && role!=='audit') {
-      const values={...vars.values};
-      if(values.FETCH_URL_REPO && !values.FETCH_URL_REPO.includes('/'))
-        values.ALLOWED_OWNERS ||= env.GH_REPO.split('/')[0];
+      const values=withOwner(env,vars.values);
       const before=registry(values)[role],after=registry({...values,[name]:c.value})[role];
       const key=historyKey(role);
       const previous=vars.values[key]||'';
@@ -940,6 +963,7 @@ async function handleAdminLocked(request, env, path, deps) {
       }
     }
     results[name] = await setRepoVariable(env, name, c.value);
+    if(!results[name].startsWith('error'))saved=name;
     if(role && results[name].startsWith('error') && results[historyKey(role)])
       results[historyKey(role)]=await setRepoVariable(env,historyKey(role),vars.values[historyKey(role)]||'');
     let dropped = [];
@@ -958,7 +982,7 @@ async function handleAdminLocked(request, env, path, deps) {
     return j({ ok: failed.length === 0, value: c.value, variables: results, ...(dropped.length ? { secret: dropped } : {}),
       note: "the runner reads these when it starts: press Hand over now (Status) to use the new repository at once",
       ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
-    } finally { if(lease)await command({op:'unlock',lease}); }
+    } finally { if(lease)await command({op:'unlock',lease,saved}); }
   }
 
   if (path === "/admin/api/connection" && request.method === "POST") {
@@ -1323,7 +1347,8 @@ async function handleAdminLocked(request, env, path, deps) {
     const rerun = { on: rcfg.on, minutes: rcfg.minutes, state: rerunState };
     return j({
       status: statusView({ version: deps.version || null, health, live, now }),
-      alerts: adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
+      alerts: [...adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
+        ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null))],
       rerun_dropped: rcfg.on ? { checked_at: (rerunState && rerunState.checked_at) || null, total: (rerunState && Number(rerunState.total)) || 0,
         log: ((rerunState && rerunState.log) || []).slice(0, 10), last: (rerunState && rerunState.last) || null } : { off: true },
       last_handover: s.last_handover || null,
@@ -1698,6 +1723,24 @@ await rpLoad(true);
 });
 p.append(b);return p;
 }));
+if(Array.isArray(d.pending_plan?.roles)){
+  const plan=d.pending_plan,p=document.createElement('p');
+  p.textContent='Pending '+plan.roles.join(', ')+': '+plan.source+' → '+plan.next+' · age '+(plan.since?Math.max(0,Math.floor((Date.now()-plan.since)/1000))+' s':'unknown')+' · '+(plan.active?'lease held':plan.error||'waiting for recovery')+' ';
+  for(const action of (plan.canClear&&!plan.active?['resolve','clear']:['resolve'])){
+    const clear=action==='clear',button=document.createElement('button');
+    button.type='button';button.disabled=plan.active;
+    button.textContent=clear?'Clear plan (keep current pointers)':'Resolve pending change';
+    button.onclick=async()=>{
+      if(!confirm(clear?'Stop recovery and keep the live pointers, even if inconsistent?':'Commit a completed change or restore all previous variables?'))return;
+      const answer=clear?prompt('Type CLEAR '+plan.source+' to keep current pointers'):'resolve';
+      if(clear&&answer!=='CLEAR '+plan.source)return;
+      button.disabled=true;
+      const r=await api('/admin/api/repos',{action,revision:plan.revision,confirm:answer});
+      $('rpmsg').textContent=r.d.outcome||r.d.error||'Refresh first.';await rpLoad(true);
+    };p.append(button);
+  }
+  $('rpstorage').prepend(p);
+}
 $("rpchoices").innerHTML=d.choices.map((r)=>'<option value="'+esc(r)+'">').join("");
 $("rprows").innerHTML=d.settings.map((x)=>{const now=x.value||(x.name==="AUDIT_LOG_REPO"&&d.audit_in_use?d.audit_in_use+" (from the secret)":"");
 const sec=x.name==="AUDIT_LOG_REPO"&&d.audit_secret.length?'<br><label class="muted"><input type="checkbox" data-rpsec> also delete the AUDIT_LOG_REPO secret ('+esc(d.audit_secret.join(", "))+') - it wins over the variable</label>':"";

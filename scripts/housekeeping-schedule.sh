@@ -14,7 +14,7 @@ if [ -z "$(printf '%s' "$plan" | tr -d '[:space:]')" ]; then
   [ -n "${GITHUB_STEP_SUMMARY:-}" ] && echo "Scheduled housekeeping: no HOUSEKEEPING_SCHEDULE variable, skipped." >> "$GITHUB_STEP_SUMMARY"
   exit 0
 fi
-fail=0; failed_targets=0; n=0; lineno=0
+fail=0; failed_targets=0; n=0; lineno=0; live=false
 while IFS= read -r raw || [ -n "$raw" ]; do
   lineno=$((lineno + 1))
   line="${raw%%#*}"
@@ -32,6 +32,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
   if ! printf '%s' "$keep" | grep -Eq '^[0-9]{1,4}$'; then echo "line $lineno: keep_latest must be a number"; fail=1; continue; fi
   case "$dry" in "") dryrun=false ;; dry) dryrun=true ;; *) echo "line $lineno: 4th field must be empty or dry"; fail=1; continue ;; esac
   if [ $# -gt 4 ]; then echo "line $lineno: too many fields"; fail=1; continue; fi
+  if [ "$dryrun" = false ]; then live=true; fi
   n=$((n + 1))
   echo "--- target $n (line $lineno): mode $mode, keep $keep, dry_run $dryrun"
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "### Target $n" >> "$GITHUB_STEP_SUMMARY"; fi
@@ -42,4 +43,7 @@ done <<< "$plan"
 summary="scheduled housekeeping: $n target(s), failed: $failed_targets"
 echo "$summary"
 if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo "$summary" >> "$GITHUB_STEP_SUMMARY"; fi
+if [ "$fail" = 0 ] && [ "${HK_WEEKLY_SUMMARY:-}" = true ]; then
+  echo "live=$live" >> "$GITHUB_OUTPUT" || exit 1
+fi
 exit "$fail"

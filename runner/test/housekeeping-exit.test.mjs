@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync,writeFileSync,rmSync} from 'node:fs';
+import {mkdtempSync,writeFileSync,readFileSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {fileURLToPath,pathToFileURL} from 'node:url';
@@ -175,6 +175,19 @@ test('partial retries aggregate only safe reason counts and distinct processed I
   assert.match(log,/initial snapshot: 22/);assert.match(log,/final snapshot: 19/);
   assert.match(log,/distinct runs processed: 3/);assert.match(log,/persistent log_download:http_502: 1/);
   assert.match(log,/persistent unknown: 1/);assert.doesNotMatch(log,/private-fixture/);
+});
+test('weekly partial stays green and sums persistent reason counts across targets', t => {
+  const dir = mkdtempSync(join(root, 'hk-counts-'));
+  t.after(() => rmSync(dir, {recursive:true, force:true}));
+  const output = join(dir, 'output');
+  writeFileSync(output, '');
+  const weekly = {HK_WEEKLY_SUMMARY:'true', GITHUB_STEP_SUMMARY:join(dir, 'summary'), GITHUB_OUTPUT:output};
+  const failure = {...failed(123), failure_reasons:{123:'log_download:http_502'}};
+  for (const target of ['me/first', 'me/second']) run([failure, failure], 0, {...weekly, TARGET:target});
+  const lines = readFileSync(output, 'utf8').trim().split('\n');
+  assert.deepEqual(lines.slice(-2), ['partial=true', 'reason_counts={"log_download:http_502":2}']);
+  run([failed(123), failed(123)], 1, weekly);
+  assert.equal(readFileSync(output, 'utf8').trim().split('\n').length, lines.length);
 });
 test('destination change stops the job before another destructive batch',()=>{
   const {calls,log}=run([{destination_changed:true,done:false}],1);

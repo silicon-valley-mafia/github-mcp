@@ -2,6 +2,7 @@
 // (worker/src/repo-settings.js rules, /admin/api/repos in admin.js).
 import test from "node:test";
 import assert from "node:assert/strict";
+import { storageLock } from '../test-browser/click-all-server.mjs';
 import worker, { _resetMemory, _resetSettings } from "../src/index.js";
 import { sha256hex, _resetSuggestCache } from "../src/admin.js";
 import { REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, parseRepoList, repoOptions } from "../src/repo-settings.js";
@@ -55,6 +56,49 @@ async function loggedIn(env) {
   return (lg.r.headers.get("set-cookie") || "").split(";")[0];
 }
 const SEC_ENV = "https://api.github.com/repos/o/github-mcp/environments/custom-github-mcp/secrets/AUDIT_LOG_REPO";
+
+for(const action of ['resolve','clear']) {
+  test(`Repos: ${action} rejects unavailable, active, missing, stale, unconfirmed and busy plans before success`,async()=>{
+    const env=setup(),cookie=await loggedIn(env),lock=storageLock();
+    const {state,ops}=lock,{plan,revision}=state;
+    repoVars={...plan.changes};
+    const clear=action==='clear',confirm=clear?'CLEAR '+plan.source:'resolve';
+    const post=overrides=>call(env,'/admin/api/repos',{cookie,body:{action,revision,confirm,...overrides}});
+    assert.equal((await post()).r.status,503);
+    env.WAKE_LOCK=lock;
+    const refused=async(overrides={},error='Plan changed or active. Refresh first.',expected=['inspect'])=>{
+      const {r,d}=await post(overrides);
+      assert.equal(r.status,409);
+      assert.equal(d.error,error);
+      assert.deepEqual(ops.splice(0),expected);
+      assert.deepEqual(repoVars,plan.changes);
+    };
+    state.until=Date.now()+120000;
+    await refused();
+    state.until=0;
+    delete state.plan;
+    await refused();
+    state.plan=plan;
+    await refused({revision:revision-1});
+    await refused({confirm:clear?'CLEAR '+plan.next:'rotate'},'Confirmation required.');
+    // Lose the claim after inspection, not just when rendering an active lease.
+    const get=lock.get;
+    lock.get=()=>({async fetch(url,init){
+      const reply=await get().fetch(url,init);
+      if(JSON.parse(init.body).op==='inspect')state.until=Date.now()+120000;
+      return reply;
+    }});
+    await refused({},undefined,['inspect',clear?'clear':'recover']);
+    lock.get=get;state.until=0;
+    const {r,d}=await post();
+    assert.equal(r.status,200);
+    assert.deepEqual(d,{ok:true,outcome:clear?'cleared; kept live pointers':'committed'});
+    assert.deepEqual(ops,clear?['inspect','clear']:['inspect','recover','commit']);
+    assert.equal(state.plan,undefined);
+    assert.equal(state.revision,revision+1);
+    assert.deepEqual(repoVars,plan.changes);
+  });
+}
 
 test('PC mode disables rotation with reason and exposes only the archive access verdict',async()=>{
   const env=setup(),cookie=await loggedIn(env);
@@ -127,7 +171,7 @@ test("POST: one click saves a writable repo; unwritable / missing refused before
   assert.equal(calls.filter((c) => c.url.includes("/actions/variables") && c.method !== "GET").length, 0);
   r = await call(env, "/admin/api/repos", { cookie, body: { name: "FETCH_URL_REPO", value: "o/logs-2" } });
   assert.equal(r.r.status, 200, JSON.stringify(r.d));
-  assert.deepEqual(repoVars, { FETCH_URL_REPO: "o/logs-2" });
+  assert.deepEqual(repoVars, { FETCH_URL_REPO: "o/logs-2", FETCH_URL_REPO_OLD: "o/github-mcp-artifacts-1" });
   assert.match(r.d.note, /Hand over now/);
   r = await call(env, "/admin/api/repos", { cookie, body: { name: "LOG_KEEP_REPO", value: "off" } });
   assert.equal(repoVars.LOG_KEEP_REPO, "off", "off needs no repository check");

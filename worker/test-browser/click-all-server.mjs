@@ -6,6 +6,23 @@
 import http from "node:http";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { coordinate } from '../src/storage-roles.js';
+
+export function storageLock() {
+  const source='me/site',next='me/next';
+  const state={moves:[],revision:7,since:Date.now()-180000,until:0,problem:'Could not read or restore Actions variables',
+    plan:{source,next,before:{pc_inbox:{repo:source,old:['me/other']}},after:{pc_inbox:{repo:next,old:[source,'me/other']}},
+      vars:{PC_INBOX_REPO:source,PC_INBOX_REPO_OLD:'me/other'},
+      changes:{PC_INBOX_REPO:next,PC_INBOX_REPO_OLD:source+',me/other'}}};
+  const storage={transaction:fn=>fn({get:()=>state,put:()=>{}})};
+  const ops=[];
+  return {state,ops,idFromName:name=>name,get:()=>({async fetch(url,init){
+    if(url!=='https://lock/storage')return Response.json({});
+    const body=JSON.parse(init.body);
+    ops.push(body.op);
+    return Response.json(await coordinate(storage,body));
+  }})};
+}
 
 export const CANARY = {
   mcp_key_1: "client-key-CANARY-aaaaaaaaaaaaaaaa",
@@ -88,23 +105,35 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const realFetch = globalThis.fetch;
   const vars = new Map();
   const rotations=[];
-  function storageFixture(on) {
+  const {roles}=await import('../src/storage-roles.js');
+  function storageFixture(on,{confirm=true,pending=false}={}) {
     W._resetMemory();
+    delete env.WAKE_LOCK;
     if(!on) {
       m.delete('runner');delete env.RUNNER_VPC;
-      for(const k of ['LOG_KEEP_REPO','PC_INBOX_REPO','PC_INBOX_REPO_OLD'])vars.delete(k);
+      for(const k of [...Object.values(roles),'PC_INBOX_REPO_OLD'])vars.delete(k);
       return;
     }
-    vars.set('LOG_KEEP_REPO','me/site');
-    vars.set('PC_INBOX_REPO','me/site');
+    const active={};
+    for(const [role,key] of Object.entries(roles)) {
+      const repo=role==='pc_inbox'?'me/site':'me/'+role;
+      vars.set(key,repo);
+      active[role]={repo,old:[]};
+    }
     vars.set('PC_INBOX_REPO_OLD','me/other');
+    if(pending) {
+      env.WAKE_LOCK=storageLock();
+      if(pending==='active')env.WAKE_LOCK.state.until=Date.now()+120000;
+    }
     m.set('runner',JSON.stringify({transport:'vpc',run_id:'123',at:Date.now()}));
     env.RUNNER_VPC={async fetch(url,init){
-      const repo=vars.get('PC_INBOX_REPO');
-      if(url.endsWith('/status'))return J(200,{storage:{roles:{pc_inbox:{repo,old:[]}},
-        repos:[{repo,size_mb:801,level:'warn'}],rollover:{lastByRole:{pc_inbox:{at:1700000000000}}}}});
-      if(url.endsWith('/storage/rotate') && init.headers['x-storage-role']==='pc_inbox' && init.headers['x-storage-repo']===repo) {
-        rotations.push(repo);return new Response(null,{status:204});
+      if(url.endsWith('/status'))return J(200,{storage:{roles:active,
+        repos:[{repo:'me/site',size_mb:801,level:'warn'}],rollover:{pending:env.WAKE_LOCK?.state.plan?.source,lastByRole:{pc_inbox:{at:1700000000000}}}}});
+      if(url.endsWith('/storage/rotate')) {
+        const role=init.headers['x-storage-role'],repo=init.headers['x-storage-repo'];
+        rotations.push({role,repo});
+        const ok=confirm && init.method==='POST' && active[role]?.repo===repo && !!repo;
+        return new Response(null,{status:ok?204:409});
       }
       return new Response(null,{status:404});
     }};

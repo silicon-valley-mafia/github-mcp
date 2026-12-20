@@ -1,4 +1,5 @@
 name: "ops: Actions housekeeping"
+run-name: "${{ inputs.backstop && inputs.repo == '' && !inputs.dry_run && 'Weekly housekeeping backstop' || 'ops: Actions housekeeping' }}"
 # Deletes old workflow runs (or only their logs + artifacts) of one repository, through this deployment's Worker
 # and the actions_cleanup tool. Never touches the newest keep_latest runs or runs that are still going.
 # Manual run: dry run by default. Weekly run (Sunday 02:30 UTC): cleans the targets listed in the repository
@@ -11,6 +12,10 @@ on:
     - cron: "30 2 * * 0"
   workflow_dispatch:
     inputs:
+      backstop:
+        description: "Worker backstop dispatch only"
+        type: boolean
+        default: false
       repo:
         description: "owner/repo to clean (the owner must be in ALLOWED_OWNERS); empty = run HOUSEKEEPING_SCHEDULE now"
         required: false
@@ -32,6 +37,7 @@ on:
         default: true
 permissions:
   contents: read
+  actions: read
 concurrency:
   group: custom-github-mcp-housekeeping
   cancel-in-progress: false
@@ -59,7 +65,14 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "24"
+      - name: Check for an earlier successful backstop
+        id: preflight
+        if: github.event_name == 'schedule'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: node scripts/housekeeping-preflight.mjs
       - name: "Worker address"
+        if: steps.preflight.outputs.skip != 'true'
         env:
           GIVEN: ${{ secrets.WORKER_URL }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -82,9 +95,18 @@ jobs:
           DRY_RUN: ${{ inputs.dry_run }}
         run: node runner/housekeeping.mjs
       - name: "Weekly clean-up (HOUSEKEEPING_SCHEDULE)"
-        if: github.event_name == 'schedule' || inputs.repo == ''
+        id: weekly
+        if: steps.preflight.outputs.skip != 'true' && (github.event_name == 'schedule' || inputs.repo == '')
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
           BACKUP_REPO: ${{ vars.HOUSEKEEPING_BACKUP_REPO || vars.LOG_KEEP_REPO }}
           PLAN: ${{ vars.HOUSEKEEPING_SCHEDULE }}
+          HK_WEEKLY_SUMMARY: ${{ github.event_name == 'schedule' || (inputs.repo == '' && !inputs.dry_run) }}
         run: bash scripts/housekeeping-schedule.sh
+      # The Worker checks the successful step on the completed attempt, not just the run title.
+      - name: Weekly live complete
+        if: steps.weekly.outputs.live == 'true' && steps.weekly.outputs.incomplete != 'true' && steps.weekly.outputs.partial != 'true'
+        run: echo 'Full weekly plan completed.' >> "$GITHUB_STEP_SUMMARY"
+      - name: Weekly live partial with reasons ${{ steps.weekly.outputs.reason_counts }}
+        if: steps.weekly.outputs.live == 'true' && steps.weekly.outputs.incomplete != 'true' && steps.weekly.outputs.partial == 'true'
+        run: echo 'Full weekly plan completed with persistent errors by reason above.' >> "$GITHUB_STEP_SUMMARY"
