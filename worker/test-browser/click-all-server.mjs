@@ -6,6 +6,23 @@
 import http from "node:http";
 import { createHash } from "node:crypto";
 import { pathToFileURL } from "node:url";
+import { coordinate } from '../src/storage-roles.js';
+
+export function storageLock() {
+  const source='me/site',next='me/next';
+  const state={moves:[],revision:7,since:Date.now()-180000,until:0,problem:'Could not read or restore Actions variables',
+    plan:{source,next,before:{pc_inbox:{repo:source,old:['me/other']}},after:{pc_inbox:{repo:next,old:[source,'me/other']}},
+      vars:{PC_INBOX_REPO:source,PC_INBOX_REPO_OLD:'me/other'},
+      changes:{PC_INBOX_REPO:next,PC_INBOX_REPO_OLD:source+',me/other'}}};
+  const storage={transaction:fn=>fn({get:()=>state,put:()=>{}})};
+  const ops=[];
+  return {state,ops,idFromName:name=>name,get:()=>({async fetch(url,init){
+    if(url!=='https://lock/storage')return Response.json({});
+    const body=JSON.parse(init.body);
+    ops.push(body.op);
+    return Response.json(await coordinate(storage,body));
+  }})};
+}
 
 export const CANARY = {
   mcp_key_1: "client-key-CANARY-aaaaaaaaaaaaaaaa",
@@ -104,12 +121,14 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
       active[role]={repo,old:[]};
     }
     vars.set('PC_INBOX_REPO_OLD','me/other');
-    if(pending)env.WAKE_LOCK={idFromName:name=>name,get:()=>({fetch:async(url,init)=>
-      J(200,JSON.parse(init.body).op==='manual'?{lease:null}:{})})};
+    if(pending) {
+      env.WAKE_LOCK=storageLock();
+      if(pending==='active')env.WAKE_LOCK.state.until=Date.now()+120000;
+    }
     m.set('runner',JSON.stringify({transport:'vpc',run_id:'123',at:Date.now()}));
     env.RUNNER_VPC={async fetch(url,init){
       if(url.endsWith('/status'))return J(200,{storage:{roles:active,
-        repos:[{repo:'me/site',size_mb:801,level:'warn'}],rollover:{pending,lastByRole:{pc_inbox:{at:1700000000000}}}}});
+        repos:[{repo:'me/site',size_mb:801,level:'warn'}],rollover:{pending:env.WAKE_LOCK?.state.plan?.source,lastByRole:{pc_inbox:{at:1700000000000}}}}});
       if(url.endsWith('/storage/rotate')) {
         const role=init.headers['x-storage-role'],repo=init.headers['x-storage-repo'];
         rotations.push({role,repo});

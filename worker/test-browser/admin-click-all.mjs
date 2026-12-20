@@ -128,7 +128,7 @@ const offsite = []; // the browser must only ever talk to our local server
 page.on("request", (r) => { const u = r.url(); if (!localOrigin(u) && !/^(data|blob|about):/.test(u)) offsite.push(scrub(u).slice(0, 200)); });
 page.on("dialog", (d) => {
   if (cur) { cur.dialogs.push({ type: d.type(), message: String(d.message()).slice(0, 600) });
-    (dialogMode === "accept" ? d.accept(d.type() === "prompt" ? "click-all test" : undefined) : d.dismiss()).catch(() => {}); return; }
+    (dialogMode === "accept" ? d.accept(d.type() === "prompt" ? (cur.prompt ?? "click-all test") : undefined) : d.dismiss()).catch(() => {}); return; }
   problem("dialog", `unexpected ${d.type()} while only visiting: ${d.message()}`); d.dismiss().catch(() => {});
 });
 page.context().on("page", (p) => { if (p === page) return; if (cur) cur.popup = p.url().slice(0, 200); p.close().catch(() => {}); });
@@ -871,9 +871,15 @@ try {
       ['pending','A storage change is pending. Refresh first.']
     ]) {
       const save=scenario==='pending';
-      admin.storageFixture(true,{confirm:scenario!=='unconfirmed',pending:save});
+      admin.storageFixture(true,{confirm:scenario!=='unconfirmed',pending:save?'active':false});
       await openLogged('/admin/server');
       await page.waitForSelector(rotate+(save?':disabled':':enabled'));
+      if(save) {
+        const panel=page.locator('#rpstorage');
+        step('Repos active lease disables Resolve and hides Clear',(await panel.innerText()).includes('lease held') &&
+          await panel.getByRole('button',{name:'Resolve pending change'}).isDisabled() &&
+          await panel.getByRole('button',{name:/Clear plan/}).count()===0);
+      }
       // Change the server behind a ready button to exercise the POST-time guards.
       if(scenario==='changed')admin.vars.set('PC_INBOX_REPO','me/other');
       if(scenario==='pc')admin.env.PC_PROVIDER='on';
@@ -893,6 +899,29 @@ try {
           await page.locator('#rpstorage [data-rotate]:disabled').count()===5 && (await page.innerText('#rpstorage')).includes(error)));
         delete admin.env.PC_PROVIDER;
       }
+      cur=null;
+    }
+    for(const action of ['resolve','clear']) {
+      admin.storageFixture(true,{pending:true});
+      await openLogged('/admin/server');
+      const panel=page.locator('#rpstorage'),clear=action==='clear';
+      const button=panel.getByRole('button',{name:clear?'Clear plan (keep current pointers)':'Resolve pending change'});
+      await button.waitFor();
+      const vars=JSON.stringify([...admin.vars]);
+      step('Repos pending '+action,(await panel.innerText()).includes('Pending pc_inbox: me/site → me/next') && await button.isEnabled());
+      cur={events:[],http:[],dialogs:[],sent:[],prompt:'CLEAR me/next'};
+      dialogMode=clear?'accept':'dismiss';
+      await button.click();
+      step(clear?'Repos wrong Clear source refused':'Repos Resolve dismissed',
+        cur.dialogs.map(d=>d.type).join()===(clear?'confirm,prompt':'confirm') &&
+        (!clear || cur.dialogs[1].message.includes('CLEAR me/site')) && !cur.sent.length && await button.isEnabled());
+      cur.dialogs=[];cur.prompt='CLEAR me/site';dialogMode='accept';
+      await button.click();
+      const outcome=clear?'cleared; kept live pointers':'already rolled back';
+      step('Repos confirmed '+action,await until(async()=>await page.innerText('#rpmsg')===outcome &&
+        !(await panel.innerText()).includes('Pending pc_inbox:')) &&
+        cur.dialogs.map(d=>d.type).join()===(clear?'confirm,prompt':'confirm') &&
+        cur.sent.join()==='POST /admin/api/repos' && !admin.env.WAKE_LOCK.state.plan && JSON.stringify([...admin.vars])===vars);
       cur=null;
     }
     admin.storageFixture(false);
