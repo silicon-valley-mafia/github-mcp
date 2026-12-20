@@ -946,12 +946,97 @@ try {
         step('W2-09 fixture state: ' + mode, (await profile()).label === (mode === 'committed' ? draft : before.label));
         await finish('W2-09', e => (e.kind === 'console' || e.kind === 'requestfailed') && /ERR_FAILED/.test(e.text));
       }
+
+      const expiry = '2099-05-04T12:34:56.789Z', data = admin.stored();
+      data.connections[id] = { ...await profile(), expires_at: expiry };
+      admin.m.set('profiles', JSON.stringify(data));
+      await start();
+      await label.fill('label only');
+      const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
+      const sent = response.request().postDataJSON();
+      const stored = await profile();
+      step('W2-15 label-only save preserves untouched expiry down to milliseconds', response.ok() &&
+        sent.base.expires_at === expiry && sent.profile.expires_at === expiry &&
+        stored.label === 'label only' && stored.expires_at === expiry && await outcome(saved));
+      await finish('W2-15', () => false);
     } finally {
       cur = null;
       if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
     }
   }
 
+  if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin') || CLICK_PAGES.includes('/admin/all'))) {
+    const events = base + '/admin/api/events*';
+    const cfg = { on: true, repo: 'me/archive', branch: 'main', identity: 'main', rev: 7 };
+    const recent = { key: '2026-W51', path: 'events/2026/W51.jsonl' };
+    const older = { key: '2021-W10', path: 'events/2021/W10.jsonl' };
+    const previousMode = dialogMode;
+    let outbox = null, opens = 0, release;
+    const gate = new Promise(resolve => { release = resolve; });
+    const cursors = [];
+    await page.route(events, async route => {
+      const req = route.request(), params = new URL(req.url()).searchParams;
+      if (req.method() !== 'GET') return route.fulfill({ status: 405 });
+      if (params.has('path')) {
+        if (params.get('path') !== recent.path) return route.fulfill({ status: 404 });
+        const first = ++opens === 1;
+        if (first) await gate;
+        return route.fulfill({ json: { ...recent, rev: cfg.rev, total: 1, more: false, next: null,
+          events: [{ at: '2026-12-15T12:00:00Z', text: first ? 'obsolete reply' : 'current reply' }] } });
+      }
+      const card = { cfg, outbox, receipts: { kept: 1, dropped: 0 } };
+      if (params.has('years_before')) {
+        cursors.push(params.get('years_before'));
+        return route.fulfill({ json: { ...card, weeks: [recent, older, older] } });
+      }
+      return route.fulfill({ json: { ...card, weeks: [recent], weeks_more: '2022' } });
+    });
+    try {
+      dialogMode = 'dismiss';
+      for (outbox of [null, { count: 1, unqueued: 0, dropped: 0, busy: false }]) {
+        await openLogged('/admin');
+        cur = { events: [], http: [], dialogs: [], sent: [] };
+        await page.locator('#evflush:enabled').click({ timeout: 5000 });
+        const status = await page.locator('#evstat').innerText();
+        const dialog = cur.dialogs[0];
+        step('W2-13 status and Write now agree: ' + (outbox ? 'one waiting' : 'unknown'),
+          cur.dialogs.length === 1 && dialog.type === 'confirm' && !cur.sent.includes('POST /admin/api/events') &&
+          (outbox ? /\b1 event is waiting/i.test(status) && /^Waiting: 1 event$/im.test(dialog.message) :
+            /not known|unknown/i.test(status) && !/nothing is waiting|\d+ events? (is|are) waiting/i.test(status) &&
+            /^Waiting: (not known|unknown)$/im.test(dialog.message)));
+        step('W2-13 no unexpected browser errors', !cur.events.length && !cur.http.length);
+      }
+
+      const weeks = page.locator('#evweeks button[data-evw]'), years = page.locator('#evyears');
+      step('W2-12 Older years offered after first page', await weeks.count() === 1 &&
+        await weeks.first().getAttribute('data-evw') === recent.path && /older years/i.test(await years.innerText()));
+      await years.click({ timeout: 5000 });
+      await page.locator(`[data-evw="${older.path}"]`).first().waitFor({ timeout: 5000 });
+      const paths = await weeks.evaluateAll(buttons => buttons.map(b => b.dataset.evw));
+      step('W2-12 follows years_before and appends unique paths once', cursors.length === 1 && cursors[0] === '2022' &&
+        paths.length === 2 && paths[0] === recent.path && paths[1] === older.path && await years.isHidden());
+
+      const week = page.locator(`[data-evw="${recent.path}"]`);
+      await week.click();
+      if (!await until(async () => opens === 1)) throw new Error('first week request never arrived');
+      await week.click();
+      await page.locator('#evvl li').filter({ hasText: 'current reply' }).waitFor({ timeout: 5000 });
+      const late = page.waitForResponse(r => new URL(r.url()).searchParams.get('path') === recent.path, { timeout: 5000 });
+      release();
+      await (await late).finished();
+      const idle = await settle();
+      const rows = await page.locator('#evvl li').allTextContents();
+      step('W2-14 reopening the same week ignores the slow first reply and its count', idle && opens === 2 &&
+        rows.length === 1 && rows[0].includes('current reply') && /^1 of 1\b/.test(await page.locator('#evvmsg').innerText()));
+      await takeCsp();
+      step('W2-12/14 no unexpected browser errors', !cur.events.length && !cur.http.length);
+    } finally {
+      release();
+      await page.unroute(events);
+      dialogMode = previousMode;
+      cur = null;
+    }
+  }
   if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin/server') || CLICK_PAGES.includes('/admin/all'))) {
     const viewport=page.viewportSize();
     const rotate='[data-rotate="pc_inbox"]';
