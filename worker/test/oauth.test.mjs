@@ -259,13 +259,26 @@ test('consent: browser approval navigates only after authentication; public and 
   }
 });
 
-test('OAuth: global lock rejects mistakes but accepts valid approval from an unlocked address',async()=>{
+test('OAuth global lock: only a recent admin address can try, and five mistakes lock it too',async()=>{
   const {env,ctx}=setup();
   const {j}=await register(env,ctx);
   const req=reqOf(await (await consent(env,ctx,j.client_id)).text());
+  const attempt=async (ip,password)=>{
+    const init=form({req,password,decision:'approve'});
+    init.headers['cf-connecting-ip']=ip;
+    init.headers.accept='text/html'; // not a browser navigation; still expect 302
+    return (await call(env,ctx,'/oauth/authorize',init)).status;
+  };
+  const trusted='203.0.113.1', other='203.0.113.2';
+  await loginGuard.success(env,'admin',trusted);
+  await loginGuard.success(env,'oauth',other);
   for(let i=0;i<FAIL_MAX_ALL;i++) await loginGuard.fail(env,'oauth',`192.0.2.${i}`);
-  assert.equal((await approve(env,ctx,req,'wrong')).status,429);
-  assert.equal((await approve(env,ctx,req,PW)).status,302);
+  assert.equal(await attempt(other,PW),429,'OAuth alone never grants trust');
+  assert.equal((await approve(env,ctx,req,PW)).status,429,'missing address');
+  assert.equal(await attempt(trusted,PW),302);
+  assert.equal(await attempt(other,PW),429);
+  for(let i=0;i<5;i++) assert.equal(await attempt(trusted,'wrong'),429);
+  assert.equal(await attempt(trusted,PW),429,'address lock takes precedence');
 });
 test("app name is HTML-escaped on the consent page", async () => {
   const { env, ctx } = setup();

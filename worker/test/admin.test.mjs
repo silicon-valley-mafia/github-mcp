@@ -175,12 +175,18 @@ test('S4: no KV writes per failed login; global throttling never overrides the a
   env.STATE.put=async (...args)=>{writes++; return put(...args);};
   const attempt=async (ip,body)=> (await call(env,'/admin/login',{headers:{'cf-connecting-ip':ip},body})).r.status;
   const valid={password:MASTER,passcode:PASSCODE};
+  for (const ip of ['192.0.2.98','192.0.2.99']) assert.equal(await attempt(ip,valid),200);
+  writes=0;
   for(let i=0;i<50;i++) assert.equal(await attempt('192.0.2.'+Math.floor(i/5),{password:'wrong'}),401);
   assert.equal(await attempt('192.0.2.1',valid),429);
+  assert.equal(await attempt('192.0.2.100',valid),429,'untrusted even with correct credentials');
+  for(let i=0;i<5;i++) assert.equal(await attempt('192.0.2.98',{password:'wrong',passcode:PASSCODE}),429);
+  assert.equal(await attempt('192.0.2.98',valid),429,'trusted address has exhausted its own budget');
   assert.equal(await attempt('192.0.2.99',{password:MASTER}),429);
   assert.equal(writes,0);
   assert.equal(await attempt('192.0.2.99',valid),200);
   assert.ok(writes>0);
+  assert.equal(await attempt('192.0.2.100',valid),429,'trusted success does not reopen global budget');
   assert.equal(await attempt('192.0.2.1',valid),429);
 });
 
@@ -191,7 +197,8 @@ test('S4: no CORS on admin pages, JSON, preflight or refusals; admin writes chec
     for (const method of ['GET','OPTIONS','POST']) {
       const {r}=await call(env,path,{method,headers:{origin:'https://other.example','access-control-request-method':'POST'}});
       noCors(r);
-      if(method!=='GET') assert.equal(r.status,403,path);
+      // Malformed requests fail the JSON/header guard first; control uses its own guard.
+      if(method!=='GET') assert.equal(r.status,method==='POST' && path==='/admin/control'?403:400,path);
     }
   }
   const body={password:MASTER,passcode:PASSCODE};
@@ -204,6 +211,8 @@ test('S4: no CORS on admin pages, JSON, preflight or refusals; admin writes chec
     const {r}=await call(env,'/admin/login',{headers:{origin:base,'sec-fetch-site':site},body});
     assert.equal(r.status,200); noCors(r);
     const cookie=r.headers.get('set-cookie').split(';')[0];
+    const denied=await call(env,'/admin/logout',{body:{},cookie,headers:{origin:'https://other.example'}});
+    assert.equal(denied.r.status,403); noCors(denied.r);
     const handoff=await call(env,'/admin/manifest-post',{method:'GET',cookie});
     assert.equal(handoff.r.status,200); noCors(handoff.r);
     const html=await handoff.r.text();

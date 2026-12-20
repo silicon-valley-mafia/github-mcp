@@ -137,7 +137,7 @@ function blockObj(env, pred) { const real = env.AUTH_GUARD.get; env.AUTH_GUARD.g
 const addDown = (env) => blockObj(env, (b) => b.op === "ev" && b.args && b.args.op === "add");
 const control = (env, body) => worker.fetch(new Request("https://x.workers.dev/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY }, body: JSON.stringify(body) }), env, ctx);
 const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
-const MAIN_AUTH_GUARD_SHA256 = "693ba951c0d7f72b413b1d215b189a986d0c1580e4fdb663249434a105ac872d"; // worker/src/auth-guard.js at main 00987b89
+const AUTH_GUARD_SHA256 = '1fd5aef2a9a47ea7a8d9ac9a981c0a85e3eaa5b13dd498e8375cd2edb27caf48'; // PR 537, complete file at bd6d272e
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 
@@ -151,12 +151,10 @@ test("scope: the token page is not mirrored anywhere and the event files never r
   assert.ok(adm.includes('if (path === "/admin/api/tokens" && request.method === "GET") return j({ ...publicView(await loadExtra(env)), runner: await loadRunnerStatus(env) });'), "the token page route reads as on main");
   assert.equal(adm.includes("__docNotes"), false);
   assert.equal(EV_INSTANCE, "admin-events");
-  // auth-guard.js is main's file (00987b89) plus exactly three additions for the event queue: one import, one op
-  // of the object, and evCall at the end. With those three cut out, the bytes are main's bytes.
-  let a = ag.replace('import { evApply } from "./admin-events.js"; // the admin-event queue: pure steps, applied one at a time\n\n', "");
-  a = a.slice(0, a.indexOf("    // Weekly admin-event files: the queue of events not yet in the repository")) + a.slice(a.indexOf('    return Response.json({ error: "bad op" }, { status: 400 });'));
-  a = a.slice(0, a.indexOf("\n\n// ---- weekly admin-event files: the queue ----")) + "\n";
-  assert.equal(createHash("sha256").update(a).digest("hex"), MAIN_AUTH_GUARD_SHA256, "the lock object, the STATE view (what a save writes where) and the sign-in steps are byte for byte main's");
+  // PR 537: sign-in changed deliberately (no KV write on refusal; global lock exceptions
+  // only for recent admin addresses). Pin the whole file, including the event queue now.
+  assert.equal(createHash('sha256').update(ag.replace(/\r\n/g,'\n')).digest('hex'), AUTH_GUARD_SHA256,
+    'review changes to the lock object, STATE view, sign-in steps and event queue before repinning');
   assert.match(ag, /env\.AUTH_GUARD\.get\(env\.AUTH_GUARD\.idFromName\("auth"\)\)/, "sign-in and the lock use the instance \"auth\", as on main");
 });
 

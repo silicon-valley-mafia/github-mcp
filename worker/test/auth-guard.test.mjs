@@ -2,7 +2,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { ipKey, failCheck, failAdd, failClear, claimCode, rotate, hashValid, revokeKV, AuthGuard, FAIL_MAX, FAIL_MAX_ALL, REFRESH_GRACE_MS } from "../src/auth-guard.js";
+import { loginSuccess, ipKey, failCheck, failAdd, failClear, claimCode, rotate, hashValid, revokeKV, AuthGuard, FAIL_MAX, FAIL_MAX_ALL, REFRESH_GRACE_MS } from "../src/auth-guard.js";
 
 const mem = () => { const m = new Map(); return { m, get: async (k) => m.get(k), put: async (k, v) => { m.set(k, v); }, delete: async (k) => { m.delete(k); } }; };
 
@@ -23,6 +23,24 @@ test("G11 lockout: per address (IPv6 per /64); a stranger can't lock the owner o
   assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).locked, false, "the owner's right password clears the wide count");
 });
 
+test('recent admin addresses: hashes only, latest 20, exact IP, expiry at 30 days',async()=>{
+  const s=mem(), now=1e12, ttl=30*86400000;
+  for(let i=0;i<21;i++) await loginSuccess(s,'admin',`192.0.2.${i}`,now);
+  await loginSuccess(s,'admin','192.0.2.20',now);
+  await loginSuccess(s,'admin','unknown',now);
+  const recent=s.m.get('recent-admin-addresses');
+  assert.equal(recent.length,20);
+  assert.ok(recent.every(x=>/^[a-f0-9]{64}$/.test(x.hash)));
+  assert.ok(!JSON.stringify(recent).includes('192.0.2.'));
+  s.m.set('fail:oauth:all',{since:now+ttl-1,n:FAIL_MAX_ALL});
+  const allowed=async(ip,at)=>(await failCheck(s,'oauth',ip,at)).trusted;
+  assert.equal(await allowed('192.0.2.0',now+ttl-1),false);
+  assert.equal(await allowed('192.0.2.1',now+ttl-1),true);
+  assert.equal(await allowed('192.0.2.1',now+ttl),false);
+  await loginSuccess(s,'admin','2001:db8::1',now+ttl);
+  assert.equal(await allowed('2001:db8::1',now+ttl),true);
+  assert.equal(await allowed('2001:db8::2',now+ttl),false);
+});
 test("G10: an authorization code is claimed once", async () => {
   const s = mem();
   assert.equal(await claimCode(s, "g1", Date.now() + 60000), true);
