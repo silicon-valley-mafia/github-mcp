@@ -95,13 +95,8 @@ async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
 }
 
-export async function safeEqual(a, b) {
-  if (typeof a !== "string" || typeof b !== "string" || !a || !b) return false;
-  const [x, y] = await Promise.all([digest(a), digest(b)]);
-  let d = 0;
-  for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i];
-  return d === 0;
-}
+import { safeEqual } from './auth-guard.js';
+export { safeEqual };
 
 // G7 / G31 (agent review 2026-12-13): a connection that is switched off (also by the emergency stop) or expired.
 export function connectionOff(profile, now = Date.now()) {

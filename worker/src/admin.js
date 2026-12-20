@@ -726,10 +726,18 @@ async function adminAttempt(request, env, path, deps) {
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
   return res;
 }
+function foreignAdminWrite(request) {
+  if (request.method === 'GET') return false;
+  const origin = request.headers.get('origin'), site = request.headers.get('sec-fetch-site');
+  return (origin !== null && origin !== new URL(request.url).origin) ||
+    (site !== null && site !== 'same-origin' && site !== 'none');
+}
+const originRefusal = () => j({error:'cross-origin admin request refused'},403);
+
 async function handleAdminLocked(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
-  if (path === "/admin/control" && request.method === "POST") return control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
+  if (path === "/admin/control" && request.method === "POST") return foreignAdminWrite(request) ? originRefusal() : control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
 
   // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
   // B6: so does reading the event files (a GET that uses a GitHub credential): ONE read of the newest admin doc
@@ -752,17 +760,19 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   if (path === "/admin/login" && request.method === "POST") {
+    if (foreignAdminWrite(request)) return originRefusal();
     // G11: per address (+ a high all-addresses limit), in the AuthGuard object: a stranger can't lock the owner out
     const ip = clientIp(request);
     const lock = await guard.check(env, "admin", ip);
-    if (lock.locked) return j({ error: "too many failed logins; try again later", retry_after_s: Math.max(1, Math.ceil(lock.retry_ms / 1000)) }, 429);
-    const b = await readBody(request);
+    const limited = () => j({ error: 'too many failed logins; try again later', retry_after_s: Math.max(1, Math.ceil(lock.retry_ms / 1000)) }, 429);
+    if (lock.locked && (!lock.all || !lock.trusted)) return limited();
+    const b = (await readBody(request)) || {};
     const mode = loginMode(s, env);
     const c = await checkCreds(env, s, b.passcode, b.password, safeEqual, mode);
     if (!c.ok) {
       await guard.fail(env, "admin", ip);
-      logEvent(s, "login refused");
-      await saveState(env, s);
+      // AuthGuard owns the counters; never rewrite the admin document on refusal.
+      if (lock.all) return limited();
       return j({ error: c.reason || (mode === "both" ? "passcode and master password are both required" : "wrong passcode / password") }, 401);
     }
     const token = randomHex(32);
@@ -770,11 +780,13 @@ async function handleAdminLocked(request, env, path, deps) {
     s.sessions = [...(s.sessions || []).filter((x) => x.exp > now), { h: await sha256hex(token), exp: now + SESSION_MS }].slice(-5);
     logEvent(s, `login ok (${[c.passOk && "passcode", c.pwOk && "master password"].filter(Boolean).join(" + ")})`);
     await saveState(env, s);
-    await guard.clear(env, "admin", ip);
+    await guard.success(env, 'admin', ip);
     return j({ ok: true }, 200, { "set-cookie": `gm_admin=${token}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_MS / 1000}` });
   }
 
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
+  if (foreignAdminWrite(request)) return originRefusal();
+  if (path === '/admin/manifest-post' && request.method === 'GET') return manifestHandoff();
   if(path==='/admin/api/pc-fallback') {
     if(env.PC_PROVIDER!=='on')return notFound();
     return fallbackAdmin(env,request.method,request.method==='POST'?await readBody(request):null,j);
@@ -1499,6 +1511,30 @@ async function handleAdminLocked(request, env, path, deps) {
   return notFound();
 }
 
+// A separate authenticated, credential-free document submits only a GitHub App
+// manifest. Never permit external form destinations on the admin UI itself.
+function manifestHandoff() {
+  const nonce = randomHex(16);
+  return new Response(`<!doctype html><meta charset="utf-8"><title>Continue to GitHub</title>
+    <p id="status">No pending manifest. Return to the admin page to start again.</p>
+    <form method="post"><input type="hidden" name="manifest"></form>
+    <script nonce="${nonce}">
+    const key='github-manifest-once', pending=sessionStorage.getItem(key);
+    sessionStorage.removeItem(key);
+    if (pending) {
+      const {target,manifest,at}=JSON.parse(pending), url=new URL(target);
+      if (url.origin==='https://github.com' && !url.username && !url.password &&
+          new RegExp('^/(?:organizations/[a-zA-Z0-9-]+/)?settings/apps/new$').test(url.pathname) &&
+          Date.now()-at < 60000 && manifest) {
+        document.getElementById('status').textContent='Continuing to GitHub…';
+        const form=document.forms[0]; form.action=url.href;
+        form.elements.namedItem('manifest').value=JSON.stringify(manifest); form.submit();
+      }
+    }
+    </script>`, {headers:{'content-type':'text/html; charset=utf-8','cache-control':'no-store',
+      'referrer-policy':'no-referrer','x-frame-options':'DENY',
+      'content-security-policy':`default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'; form-action https://github.com`}});
+}
 function page(buildId, mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false) {
   const showFallback=pc && (view==='maintenance'||view==='all');
   const V = VIEW_NAMES.includes(view) ? view : "overview";
@@ -1556,7 +1592,6 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <h3>Make a new GitHub App with every permission</h3><p class="muted">One click creates a <b>public</b> GitHub App on your account (or an organization) with <b>every</b> GitHub permission at its highest level, and adds it to the list above with its key (GitHub hands the key over once; it is stored encrypted, never shown). Then install it on your account or a friend's (link shown after creation). <b>Each installation is used only after you approve it below</b> (anyone can install a public App). GitHub may add permissions later: tick them on the App's settings page. The list can be edited before creating (e.g. remove one GitHub refuses).</p>
 <p>Name here: <input id="fname" class="s8" placeholder="e.g. full-app"> App name on GitHub: <input id="fapp" class="s8" placeholder="e.g. svm-mcp-full" maxlength="34"> Organization (empty = your account): <input id="forg" class="s8" placeholder="optional"> <select id="fpref"><option value="default">default</option><option>mine</option><option>this</option></select> <button id="fmake">Create on GitHub</button> <span id="fmsg"></span></p>
 <details><summary>Permissions (${Object.keys(FULL_PERMISSIONS).length})</summary><p class="muted"><button type="button" id="fpver">Verified set (${Object.keys(FULL_PERMISSIONS).length})</button> <button type="button" id="fpall">Every permission the App commands use (${Object.keys(allCatalogPermissions(FULL_PERMISSIONS)).length}, experimental)</button> - GitHub's published manifest list is shorter than its web form; if GitHub refuses the long list, use the verified set and tick the rest on the App's settings page (Permissions).</p><textarea id="fperms" rows="12" cols="60" spellcheck="false">${JSON.stringify(FULL_PERMISSIONS, null, 1)}</textarea><textarea id="fpvset" hidden>${JSON.stringify(FULL_PERMISSIONS, null, 1)}</textarea><textarea id="fpaset" hidden>${JSON.stringify(allCatalogPermissions(FULL_PERMISSIONS), null, 1)}</textarea></details>
-<form id="fform" method="post" action="https://github.com/settings/apps/new"><input type="hidden" name="manifest" id="fman"></form>
 <h3>Installations of extra Apps</h3><p class="muted">Every account that installed one of the Apps above. Pending ones are <b>never used</b> until approved. A re-install gets a new id and needs a new approval. Revoke stops use within about a minute.</p>
 <table><thead><tr><th>App</th><th>account</th><th>installation</th><th>repositories</th><th>state</th><th></th></tr></thead><tbody id="irows"></tbody></table><p><span id="imsg2"></span></p>
 <h3>Signed-in users (App commands that act as a user)</h3>
@@ -2022,7 +2057,7 @@ $("xadd").onclick=async()=>{const {s,d}=await api("/admin/api/tokens",{action:"a
 $("afile").onchange=()=>{const f=$("afile").files[0];if(!f)return;if(f.size>10000){rmsg("amsg",400,{error:"that file is too big for a private key"});return}const r=new FileReader();r.onload=()=>{$("akey").value=String(r.result||"")};r.readAsText(f)};
 $("aadd").onclick=async()=>{const id=$("aid").value.trim(),key=$("akey").value;if(!id||!id.split("").every((ch)=>ch>="0"&&ch<="9")){rmsg("amsg",400,{error:"App ID: digits only (App settings page, \u201cApp ID\u201d)"});return}if(key.indexOf("BEGIN")<0||key.indexOf("PRIVATE KEY")<0){rmsg("amsg",400,{error:"paste the whole .pem file (-----BEGIN ... PRIVATE KEY-----)"});return}const {s,d}=await api("/admin/api/tokens",{action:"add_app",name:$("aname").value.trim(),app_id:id,private_key:key,prefer:$("apref").value,use:$("acls").value});if(s===200){$("akey").value="";$("afile").value="";$("aname").value="";$("aid").value=""}rmsg("amsg",s,d,s===200?"added App "+d.added.name+" ("+(d.added.account||"?")+", "+d.added.installs+" installation(s)"+(d.added.installations&&d.added.installations.length?": "+d.added.installations.join(", "):"")+")":"");xLoad()};
 $("fpver").onclick=()=>{$("fperms").value=$("fpvset").value};$("fpall").onclick=()=>{$("fperms").value=$("fpaset").value};
-$("fmake").onclick=async()=>{let perms;try{perms=JSON.parse($("fperms").value)}catch(e){rmsg("fmsg",400,{error:"the permission list is not valid JSON"},"");return}const {s,d}=await api("/admin/api/tokens",{action:"manifest_start",name:$("fname").value.trim(),app_name:$("fapp").value.trim(),org:$("forg").value.trim(),prefer:$("fpref").value,permissions:perms});if(s!==200){rmsg("fmsg",s,d,"");return}if(String(d.post_url).indexOf("https://github.com/")!==0){rmsg("fmsg",400,{error:"unexpected GitHub address"},"");return}$("fform").action=d.post_url;$("fman").value=JSON.stringify(d.manifest);$("fform").submit()};
+$("fmake").onclick=async()=>{let perms;try{perms=JSON.parse($("fperms").value)}catch(e){rmsg("fmsg",400,{error:"the permission list is not valid JSON"},"");return}const {s,d}=await api("/admin/api/tokens",{action:"manifest_start",name:$("fname").value.trim(),app_name:$("fapp").value.trim(),org:$("forg").value.trim(),prefer:$("fpref").value,permissions:perms});if(s!==200){rmsg("fmsg",s,d,"");return}if(String(d.post_url).indexOf("https://github.com/")!==0){rmsg("fmsg",400,{error:"unexpected GitHub address"},"");return}try{sessionStorage.setItem('github-manifest-once',JSON.stringify({target:d.post_url,manifest:d.manifest,at:Date.now()}));location.assign('/admin/manifest-post')}catch{rmsg('fmsg',400,{error:'Enable session storage to continue to GitHub.'},'')}};
 $("irows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ib]");if(!b)return;const tr=b.closest("tr");const a=b.dataset.ib,n=tr.dataset.in;if(!confirm(a==="approve_install"?"Approve "+n+" for App "+tr.dataset.ia+"? The MCP may then use every permission "+n+" granted this App on the repositories they chose.":"Revoke "+n+"? The MCP stops using this installation within about a minute."))return;const {s,d}=await api("/admin/api/tokens",{action:a,name:tr.dataset.ia,id:tr.dataset.ii});rmsg("imsg2",s,d,s===200?(a==="approve_install"?"approved ":"revoked ")+n:"");xLoad()});
 $("xdset").onclick=async()=>{const {s,d}=await api("/admin/api/tokens",{action:"default",prefer:$("xdef").value});xmsg(s,d,"default preference "+$("xdef").value);xLoad()};
 const xClass=async(tr)=>{const n=tr.dataset.x;const q={action:"class",name:n,use:tr.querySelector("[data-xu]").value,scope:tr.querySelector("[data-xs]").value};let {s,d}=await api("/admin/api/tokens",q);if(s===409&&d.confirm&&confirm(d.error)){q.confirm=true;({s,d}=await api("/admin/api/tokens",q))}xmsg(s,d,n+": class "+tr.querySelector("[data-xu]").value+(tr.querySelector("[data-xs]").value.trim()?", only for "+tr.querySelector("[data-xs]").value.trim():""));xLoad()};
@@ -2231,7 +2266,7 @@ load();
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "referrer-policy": "no-referrer",
-      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action https://github.com; frame-ancestors 'none'; base-uri 'none'`, // form: App manifest -> github.com (2026-12-15)
+      "content-security-policy": `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, // form: App manifest -> github.com (2026-12-15)
     },
   });
 }

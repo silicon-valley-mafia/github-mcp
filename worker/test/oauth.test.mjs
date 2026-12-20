@@ -1,3 +1,4 @@
+import {guard as loginGuard, FAIL_MAX_ALL} from '../src/auth-guard.js';
 // #76 A1: OAuth 2.1 sign-in for chat apps (worker/src/oauth.js), end to end through the Worker's fetch handler.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -190,13 +191,15 @@ test("consent: wrong password re-shows the page; 5 failures lock; deny returns a
   }
   const locked = await approve(env, ctx, req, PW);
   assert.equal(locked.status, 429, "even the right password waits for the lock");
-  // G11: counters live in the AuthGuard (KV "guard:" keys without the binding), per address
-  for (const k of [...env.STATE.m.keys()]) if (k.startsWith("guard:fail:oauth:")) env.STATE.m.delete(k);
+  // Clear the fallback counter explicitly; no refusal writes to KV.
+  await loginGuard.clear(env,'oauth','unknown');
   assert.equal((await approve(env, ctx, req, "wrong")).status, 401);
   assert.equal((await approve(env, ctx, req, PW)).status, 302);
-  assert.equal([...env.STATE.m.keys()].some((k) => k.startsWith("guard:fail:oauth:ip:")), false, "a right password clears earlier misses");
+  assert.equal((await loginGuard.check(env,'oauth','unknown')).left,5,'correct password clears earlier misses');
   const deny = await approve(env, ctx, req, "", "deny");
-  assert.equal(new URL(deny.headers.get("location")).searchParams.get("error"), "access_denied");
+  assert.equal(deny.status,403);
+  assert.equal(deny.headers.get('location'),null);
+  assert.match(await deny.text(),/access_denied/);
   const old = await sign(env, "gmq", { c: j.client_id, n: "x", ru: CB, ch: "c".repeat(43), st: "", exp: Date.now() - 1 });
   assert.equal((await approve(env, ctx, old)).status, 400);
   const forged = req.slice(0, -2) + (req.endsWith("AA") ? "BB" : "AA");
@@ -207,7 +210,7 @@ test("consent: wrong password re-shows the page; 5 failures lock; deny returns a
   assert.equal(r2.status, 503);
 });
 
-test("authorize: unknown client / unregistered redirect shown as a page (never redirected); PKCE + resource enforced via redirect", async () => {
+test('authorize: invalid clients, callbacks, PKCE, response types and resources stay on local pages', async () => {
   const { env, ctx } = setup();
   const { j } = await register(env, ctx);
   let r = await consent(env, ctx, "not-a-client");
@@ -216,16 +219,67 @@ test("authorize: unknown client / unregistered redirect shown as a page (never r
   r = await consent(env, ctx, j.client_id, { redirect_uri: "https://evil.example/cb" });
   assert.equal(r.status, 400);
   assert.equal(r.headers.get("location"), null);
-  r = await consent(env, ctx, j.client_id, { code_challenge_method: "plain" });
-  assert.equal(new URL(r.headers.get("location")).searchParams.get("error"), "invalid_request");
-  r = await consent(env, ctx, j.client_id, { code_challenge: "" });
-  assert.equal(new URL(r.headers.get("location")).searchParams.get("error"), "invalid_request");
-  r = await consent(env, ctx, j.client_id, { resource: "https://elsewhere.example/mcp" });
-  assert.equal(new URL(r.headers.get("location")).searchParams.get("error"), "invalid_target");
-  r = await consent(env, ctx, j.client_id, { response_type: "token" });
-  assert.equal(new URL(r.headers.get("location")).searchParams.get("error"), "unsupported_response_type");
+  for (const [extra, expected] of [[{code_challenge_method:'plain'},'invalid_request'],
+    [{code_challenge:''},'invalid_request'], [{code_challenge:'bad'},'invalid_request'],
+    [{resource:'https://elsewhere.example/mcp'},'invalid_target'], [{response_type:'token'},'unsupported_response_type']]) {
+    r = await consent(env,ctx,j.client_id,extra);
+    assert.equal(r.status,400);
+    assert.equal(r.headers.get('location'),null);
+    assert.match(r.headers.get('content-type'),/text\/html/);
+    assert.ok((await r.text()).includes(expected));
+  }
 });
 
+test('consent: browser approval navigates only after authentication; public and confidential clients exchange codes',async () => {
+  for (const [name,method] of [['ChatGPT','none'],['Claude','none'],['Copilot Studio','client_secret_post']]) {
+    const {env,ctx}=setup();
+    const redirect_uri='https://app.example/callback/return?tenant=example&tab=1';
+    const {j}=await register(env,ctx,{client_name:name,redirect_uris:[redirect_uri],token_endpoint_auth_method:method});
+    const page=await consent(env,ctx,j.client_id,{redirect_uri});
+    assert.match(page.headers.get('content-security-policy'),/form-action 'self';/);
+    const html=await page.text();
+    assert.ok(html.includes(redirect_uri.replace('&','&amp;')));
+    assert.match(html,/name not verified/i);
+    assert.match(html,/Registered \d{4}-/);
+    const post=form({req:reqOf(html),password:PW,decision:'approve'});
+    post.headers['sec-fetch-mode']='navigate';
+    const approved=await call(env,ctx,'/oauth/authorize',post);
+    assert.equal(approved.status,200);
+    const body=await approved.text();
+    const nonce=/<script nonce="([a-f0-9]+)">/.exec(body)[1];
+    assert.ok(approved.headers.get('content-security-policy').includes(`'nonce-${nonce}'`));
+    const dest=new URL(/id="callback" href="([^"]+)"/.exec(body)[1].replaceAll('&amp;','&'));
+    assert.ok(dest.href.startsWith(redirect_uri+'&'));
+    assert.equal(dest.searchParams.get('state'),'st-123');
+    assert.equal(dest.searchParams.get('iss'),HOST);
+    const token=await call(env,ctx,'/oauth/token',form({grant_type:'authorization_code',code:dest.searchParams.get('code'),
+      redirect_uri,client_id:j.client_id,code_verifier:VERIFIER,...(j.client_secret?{client_secret:j.client_secret}:{})}));
+    assert.equal(token.status,200,name);
+    assert.ok((await token.json()).access_token);
+  }
+});
+
+test('OAuth global lock: only a recent admin address can try, and five mistakes lock it too',async()=>{
+  const {env,ctx}=setup();
+  const {j}=await register(env,ctx);
+  const req=reqOf(await (await consent(env,ctx,j.client_id)).text());
+  const attempt=async (ip,password)=>{
+    const init=form({req,password,decision:'approve'});
+    init.headers['cf-connecting-ip']=ip;
+    init.headers.accept='text/html'; // not a browser navigation; still expect 302
+    return (await call(env,ctx,'/oauth/authorize',init)).status;
+  };
+  const trusted='203.0.113.1', other='203.0.113.2';
+  await loginGuard.success(env,'admin',trusted);
+  await loginGuard.success(env,'oauth',other);
+  for(let i=0;i<FAIL_MAX_ALL;i++) await loginGuard.fail(env,'oauth',`192.0.2.${i}`);
+  assert.equal(await attempt(other,PW),429,'OAuth alone never grants trust');
+  assert.equal((await approve(env,ctx,req,PW)).status,429,'missing address');
+  assert.equal(await attempt(trusted,PW),302);
+  assert.equal(await attempt(other,PW),429);
+  for(let i=0;i<5;i++) assert.equal(await attempt(trusted,'wrong'),429);
+  assert.equal(await attempt(trusted,PW),429,'address lock takes precedence');
+});
 test("app name is HTML-escaped on the consent page", async () => {
   const { env, ctx } = setup();
   const { j } = await register(env, ctx, { client_name: `<script>alert(1)</script>"x` });
