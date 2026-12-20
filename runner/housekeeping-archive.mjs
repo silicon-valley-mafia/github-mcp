@@ -5,12 +5,35 @@ export const reasonCode = e => Number.isInteger(e?.status) && e.status>=400 && e
 const emptyZip=Buffer.from('504b0506'+'00'.repeat(18),'hex');
 // GitHub can return a canonical empty ZIP when jobs never started. A rerun
 // can also list jobs inherited from earlier attempts; check the attempt itself.
+const allowedEmptyConclusion = value => ['cancelled','skipped','failure'].includes(value);
 async function emptyAttempt(gh,full,id,attempt,signal) {
-  const {data}=await gh('GET',`/repos/${full}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,undefined,{signal});
-  return Array.isArray(data?.jobs) && data.total_count===data.jobs.length && data.jobs.every(job=>
-    Number.isSafeInteger(job.run_attempt) && job.run_attempt>0 && (job.run_attempt<attempt ||
-      (job.run_attempt===attempt && job.status==='completed' && Array.isArray(job.steps) && !job.steps.length &&
-        !job.runner_id && ['cancelled','skipped','failure'].includes(job.conclusion))));
+  const {status,data}=await gh('GET',`/repos/${full}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,undefined,{signal});
+  const jobs=data?.jobs;
+  if ((status!==undefined && status!==200) || signal.aborted || !Array.isArray(jobs) ||
+      jobs.length>100 || data.total_count!==jobs.length) return null;
+  const conclusions=[];
+  for (const job of jobs) {
+    if (!Number.isSafeInteger(job?.run_attempt) || job.run_attempt<1 || job.run_attempt>attempt) return null;
+    if (job.run_attempt<attempt) continue;
+    if (job.status!=='completed' || !Array.isArray(job.steps) || job.steps.length!==0 ||
+        job.runner_id!=null || !allowedEmptyConclusion(job.conclusion)) return null;
+    conclusions.push(job.conclusion);
+  }
+  if (!conclusions.length) return null;
+  return {jobs_listed:jobs.length,jobs_this_attempt:conclusions.length,conclusions,
+    all_zero_steps:true,all_no_runner:true,checked_at:new Date().toISOString()};
+}
+
+// A pre-fix empty row without positive evidence cannot authorize a later delete.
+function verifiedLogRow(row) {
+  if (!Number.isSafeInteger(row.bytes) || !/^[a-f0-9]{64}$/.test(row.sha256)) return false;
+  if (row.bytes>emptyZip.length) return !row.logs_empty_per_github && row.sha256!==sha256(emptyZip);
+  const e=row.empty_evidence;
+  return row.bytes===emptyZip.length && row.sha256===sha256(emptyZip) && row.logs_empty_per_github===true &&
+    Number.isSafeInteger(e?.jobs_listed) && e.jobs_listed<=100 && Number.isSafeInteger(e.jobs_this_attempt) &&
+    e.jobs_this_attempt>0 && e.jobs_this_attempt<=e.jobs_listed && Array.isArray(e.conclusions) &&
+    e.conclusions.length===e.jobs_this_attempt && e.conclusions.every(allowedEmptyConclusion) &&
+    e.all_zero_steps===true && e.all_no_runner===true && typeof e.checked_at==='string' && Number.isFinite(Date.parse(e.checked_at));
 }
 import { checkRepo, commitChanges, gitBlobSha, sha256 } from './aggregator.mjs';
 import { buildZip } from './folder-tools.mjs';
@@ -88,7 +111,7 @@ async function archived(gh, sink, dir, deadline) {
     for (const row of rows) {
       const key = `${row.run_id}-${row.run_attempt}`;
       if (row.record?.id===row.run_id && row.record.run_attempt>=row.run_attempt && row.record.status==='completed' && row.part_blob_sha === part && (row.logs === 'expired' ||
-          (row.logs === `${key}.zip` && row.bytes > 0 && /^[a-f0-9]{64}$/.test(row.sha256)))) known.add(key);
+          (row.logs === `${key}.zip` && verifiedLogRow(row)))) known.add(key);
     }
   }
   return known;
@@ -177,12 +200,13 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         const key = `${run.id}-${attempt}`;
         if (known.has(key)) continue;
         const name = `${key}.zip`;
-        let data;
+        let data, evidence;
         try {
           data = await gh('GET', `/repos/${full}/actions/runs/${run.id}/attempts/${attempt}/logs`, undefined,
             { raw: true, maxRawBytes: limit - 1, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
           if (Buffer.isBuffer(data) && data.equals(emptyZip)) {
-            if (!await emptyAttempt(gh,full,run.id,attempt,AbortSignal.timeout(Math.max(1,deadline-Date.now()))).catch(()=>false))
+            evidence=await emptyAttempt(gh,full,run.id,attempt,AbortSignal.timeout(Math.max(1,deadline-Date.now()))).catch(()=>null);
+            if (!evidence)
               throw Object.assign(Error('Unconfirmed empty ZIP'),{code:'empty_unconfirmed'});
           } else if (!completeZip(data)) throw Object.assign(Error('Invalid ZIP'),{code:'invalid_zip'});
         } catch (e) {
@@ -210,7 +234,9 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         if (cost + 22 >= limit) { error='log_download:oversize'; skip = true; break; }
         if (size + cost >= limit || rows.length >= 100) yield* flush();
         if (data) entries.push({ name, data, unixMode: 0o100644 });
-        rows.push({ run_id: run.id, run_attempt: attempt, record:runRecord(run), ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
+        rows.push({ run_id: run.id, run_attempt: attempt, record:runRecord(run),
+          ...(evidence ? {logs_empty_per_github:true,empty_evidence:evidence} : {}),
+          ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
         size += cost;
       }
       pending.push({ run, skip, vanished, error });
