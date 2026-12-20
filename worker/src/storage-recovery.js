@@ -24,7 +24,7 @@ export async function lateFailure(command,env,b,read) {
 }
 export async function reconcile({command,read,write,event,refresh},request={}) {
   const info=await command({op:'inspect'});
-  if(!info||info.active||(request.action&&info.revision!==request.revision))return {error:'Plan changed or active. Refresh first.'};
+  if(!Array.isArray(info?.roles)||info.active||(request.action&&info.revision!==request.revision))return {error:'Plan changed or active. Refresh first.'};
   const clear=request.action==='clear';
   if(request.action&&request.confirm!==(clear?'CLEAR '+info.source:'resolve'))return {error:'Confirmation required.'};
   const claim=await command({op:clear?'clear':'recover',revision:info.revision});

@@ -1717,7 +1717,7 @@ await rpLoad(true);
 });
 p.append(b);return p;
 }));
-if(d.pending_plan){
+if(Array.isArray(d.pending_plan?.roles)){
   const plan=d.pending_plan,p=document.createElement('p');
   p.textContent='Pending '+plan.roles.join(', ')+': '+plan.source+' → '+plan.next+' · age '+(plan.since?Math.max(0,Math.floor((Date.now()-plan.since)/1000))+' s':'unknown')+' · '+(plan.active?'lease held':plan.error||'waiting for recovery')+' ';
   for(const action of (plan.canClear&&!plan.active?['resolve','clear']:['resolve'])){

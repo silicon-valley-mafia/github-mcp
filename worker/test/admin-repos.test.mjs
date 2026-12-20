@@ -127,7 +127,7 @@ test("POST: one click saves a writable repo; unwritable / missing refused before
   assert.equal(calls.filter((c) => c.url.includes("/actions/variables") && c.method !== "GET").length, 0);
   r = await call(env, "/admin/api/repos", { cookie, body: { name: "FETCH_URL_REPO", value: "o/logs-2" } });
   assert.equal(r.r.status, 200, JSON.stringify(r.d));
-  assert.deepEqual(repoVars, { FETCH_URL_REPO: "o/logs-2" });
+  assert.deepEqual(repoVars, { FETCH_URL_REPO: "o/logs-2", FETCH_URL_REPO_OLD: "o/github-mcp-artifacts-1" });
   assert.match(r.d.note, /Hand over now/);
   r = await call(env, "/admin/api/repos", { cookie, body: { name: "LOG_KEEP_REPO", value: "off" } });
   assert.equal(repoVars.LOG_KEEP_REPO, "off", "off needs no repository check");
