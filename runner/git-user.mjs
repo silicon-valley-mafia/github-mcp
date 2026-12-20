@@ -6,7 +6,7 @@
 // exports GIT_RUN_AS / GIT_RUN_ROOT / GIT_RUN_NODE / GIT_RUN_EXEC; otherwise git runs as before and GIT_ISOLATION says
 // why (server_info -> git_sessions.isolation). Off switch: repository variable GIT_SEPARATE_USER=off.
 //
-// Each git command then runs as:  sudo -n -u <user> -- <node> <git-env-exec.mjs>   with { args, env, cwd, timeoutMs }
+// Each git command then runs as:  sudo -n -u <user> -- <node> <git-env-exec.mjs>   with { args, env, cwd, timeoutMs, store? }
 // as JSON on stdin. The token stays out of every command line, and sudo -E is not needed (GitHub's runners drop the
 // variables with it).
 import path from "node:path";
