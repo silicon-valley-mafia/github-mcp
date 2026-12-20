@@ -7,6 +7,7 @@ import { numArg } from "./num-arg.mjs";
 import { regexRunner } from "./safe-regex.mjs";
 import { leadingFlags } from "./regex-flags.mjs";
 import zlib from "node:zlib";
+import { cleanupIO, cleanupWindow } from './cleanup-window.mjs';
 import { archiveTarget, archiveGroups, rateLimited, reasonCode } from './housekeeping-archive.mjs';
 import { checkRepo, checkWritePath, checkReadPath, commitChanges, checkWriteTargets, gitBlobSha, sha256, mimeOf, readCalls, startByte, sliceLength, pastEndNote, eolOf, toEol, readRaw, isUtf8Prefix } from "./aggregator.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, planArgs } from "./plan.mjs";
@@ -311,7 +312,7 @@ export const EXTRA_TOOLS = [
       "only their logs and artifacts (mode logs_artifacts: the run record stays). The newest keep_latest runs are " +
       "never touched, nor any run that is not completed. dry_run (default true) only reports what would go. Works " +
       "in batches of max_deletes; when done is false call again with the same arguments and pass " +
-      "below_run_id if returned. Archive batches report already_gone (count and up to 50 ids) separately from logs_missing. " +
+      "below_run_id and below_created_at if returned. Archive batches report already_gone (count and up to 50 ids) separately from logs_missing. " +
       "confirm must be exactly \"owner/repo\". The token needs Actions write.",
     inputSchema: S({
       owner: OWNER, repo: REPO, confirm: str("Type owner/repo again to confirm"),
@@ -323,6 +324,7 @@ export const EXTRA_TOOLS = [
       backup_repo: str("Require this exact deployment backup owner/repo"),
       max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
       below_run_id: num("Continue below this run ID when returned in logs_artifacts or in runs mode with archiving"),
+      below_created_at: str("UTC creation boundary; pass together with below_run_id when returned"),
       backed_attempts: { type:'array', maxItems:6000, items:{type:'string',pattern:'^[1-9][0-9]*:[1-9][0-9]*$'},
         description:'Restrict cleanup to committed metadata snapshot entries (id:attempt); never expands eligibility.' },
       retry_run_ids: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 50,
@@ -541,6 +543,9 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
       const started = Date.now();
       const budget = Math.min(150, Math.max(1, Number(a.max_deletes) || 40));
       const below = a.below_run_id ? Number(a.below_run_id) : Infinity;
+      const deadline = started + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
+      const io=cleanupIO(gh,Math.min(started+100000,deadline+10000));
+      const paired=a.below_created_at!==undefined;
       if (a.retry_run_ids !== undefined && (!Array.isArray(a.retry_run_ids) ||
           !a.retry_run_ids.length || a.retry_run_ids.length > 50 ||
           a.retry_run_ids.some(id => !Number.isSafeInteger(id) || id < 1))) {
@@ -560,45 +565,34 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
       const explain404 = async (e) => {
         if (!a.workflow) return new Error(`${e.message}: no Actions run list for ${full} (repository not found, or this token can't see its Actions); nothing deleted`);
         let names = null;
-        try { names = (((await gh("GET", `${base}/workflows?per_page=100`)).data || {}).workflows || []).map((w) => `${String(w.path || w.name).split("/").pop()} (id ${w.id})`); } catch { /* keep the short form */ }
+        try { names = (((await io.request("GET", `${base}/workflows?per_page=100`)).data || {}).workflows || []).map((w) => `${String(w.path || w.name).split("/").pop()} (id ${w.id})`); } catch { /* keep the short form */ }
         const known = names === null ? "" : names.length ? ` Workflows here: ${names.slice(0, 20).join(", ")}${names.length > 20 ? ", ..." : ""}.` : " This repository has no workflows.";
         return new Error(`workflow "${a.workflow}" not found in ${full}: give its file name (e.g. ci.yml) or numeric id.${known} Nothing deleted`);
       };
-      const getPage = async (page) => {
+      const getPage = async (page,boundary) => {
+        const filter=boundary ? '&created='+encodeURIComponent('<='+boundary) : '';
         for (let t = 0; ; t++) {
           try {
-            return await gh("GET", `${list}?per_page=${PER}&page=${page}&exclude_pull_requests=true`);
+            return await io.request("GET", `${list}?per_page=${PER}&page=${page}&exclude_pull_requests=true${filter}`);
           } catch (e) {
             if (e.status === 404 && page === 1) throw await explain404(e);
             if (!(e.status >= 500) || t >= 2) throw e;
-            await sleep(2000 * (t + 1));
+            await io.wait(()=>sleep(2000 * (t + 1)));
           }
         }
       };
-      // A short page is NOT the end: right after deletions GitHub serves pages with holes (seen live: 49 of ~90 runs
-      // listed, so the tool reported done too early). Page until an empty page or total_count; de-duplicate by id.
-      const byId = new Map();
-      let total = Infinity;
-      let pageCapHit = false;
-      for (let page = 1; page <= 60; page++) {
-        if (page === 60) pageCapHit = true;
-        const r = await getPage(page);
-        const batch = (r.data && r.data.workflow_runs) || [];
-        if (r.data && Number.isFinite(Number(r.data.total_count))) total = Number(r.data.total_count);
-        for (const x of batch) byId.set(x.id, x);
-        if (!batch.length || page * PER >= total) break;
-      }
-      const runs = [...byId.values()];
-      // low list: more runs than one call lists (60 pages of 50): never report done while some were not even seen
-      const unseen = pageCapHit && Number.isFinite(total) && total > runs.length ? total - runs.length : 0;
-      runs.sort((x, y) => String(y.created_at).localeCompare(String(x.created_at)) || y.id - x.id);
-      const kept = runs.slice(0, keep);
-      const older = runs.slice(keep);
-      const notDone = older.filter((r) => r.status !== "completed");
-      // Narrow only AFTER selecting the protected prefix on the full workflow list.
-      const cand = older.filter((r) => r.status === "completed" && r.id < below &&
-        (!backed || backed.has(`${r.id}:${r.run_attempt}`)) &&
-        (!retry || retry.has(r.id))).sort((x, y) => y.id - x.id);
+      const {runs,kept,older,unseen}=await cleanupWindow(getPage,keep,below,a.below_created_at);
+      const byId=new Map(runs.map(r=>[r.id,r]));
+      const notDone=older.filter(r=>r.status!=='completed');
+      const cand=older.filter(r=>r.status==='completed' && (paired || r.id<below) &&
+        (!backed || backed.has(`${r.id}:${r.run_attempt}`)) && (!retry || retry.has(r.id)));
+      const continuation=(out,row)=>{
+        if(row) {
+          out.below_run_id=row.id;
+          if(Number.isFinite(Date.parse(row.created_at))) out.below_created_at=new Date(row.created_at).toISOString().replace('.000Z','Z');
+        }
+        out.next=row ? `call again with below_run_id ${row.id} and below_created_at ${out.below_created_at}` : 'repeat with the same arguments and cursor';
+      };
       const out = {
         repo: full, mode, dry_run: dry, total_runs: runs.length, kept: kept.map((r) => r.id),
         skipped_not_completed: notDone.map((r) => r.id), candidates: cand.length,
@@ -606,7 +600,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
       };
       let sink;
       if(!dry || a.archive_logs===true) {
-        try { sink=await resolveArchive(gh,a,archiveOptions?.live); }
+        try { sink=await io.wait(()=>resolveArchive(io.request,a,archiveOptions?.live)); }
         catch(e) {
           if(e.code!=='destination_changed')throw e;
           return {...out,done:false,destination_changed:true};
@@ -617,20 +611,14 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         if (a.archive_logs === false) out.allow_unarchived = false;
         out.would_delete = cand.slice(0, 200).map((r) => ({ id: r.id, workflow: r.name, created_at: r.created_at, conclusion: r.conclusion }));
         out.done = !unseen;
-        if (unseen) { out.not_listed = unseen; out.next = `${unseen} older runs were not listed in this call (limit 3000); delete these first, then call again`; }
+        if (unseen) { out.not_listed=unseen; continuation(out,runs.at(-1)); }
         return out;
       }
       let used = 0;
       let last = null;
       let stopped = null;
-      // GitHub takes seconds per delete; stop the batch in time so a call never runs into the Worker's ~110 s limit.
-      const deadline = started + Math.min(90000, Math.max(5000, Number(a.time_budget_ms) || 70000));
       out.failure_reasons={};
-      // Allow verified runs to drain, but reserve at least 10s of the Worker window for the reply.
-      const bounded = sink && mode === 'logs_artifacts';
-      const drainUntil = !sink ? deadline : bounded ? Math.min(deadline + 10000, started + 100000) : Infinity;
-      const timeUp = () => Date.now() >= drainUntil;
-      const drainOpts = () => bounded ? { signal: AbortSignal.timeout(Math.max(1, drainUntil - Date.now())) } : {};
+      const timeUp=()=>io.expired() || (!sink && Date.now()>=deadline);
       if (sink) Object.assign(out, { archived_logs: 0, expired_logs: 0, logs_missing: [], already_gone: { count: 0, ids: [] } });
       const gone = id => {
         out.already_gone.count++;
@@ -642,12 +630,12 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         out.failure_reasons[id]=message;
         out.errors.push(`Run ${id}: ${message}`);
       };
-      const queue=sink?archiveGroups(gh,sink,full,cand.slice(0,budget),deadline,out,{...archiveOptions,backup_repo:a.backup_repo}):
+      const queue=sink?archiveGroups(io.request,sink,full,cand.slice(0,budget),deadline,out,{...archiveOptions,backup_repo:a.backup_repo,io}):
         cand.map(run=>({run}))[Symbol.iterator]();
       const unchanged=async run=>{
         if(!sink)return true;
         try {
-          const {data}=await gh('GET',`${base}/runs/${run.id}`,undefined,drainOpts());
+          const {data}=await io.request('GET',`${base}/runs/${run.id}`);
           if(data?.status==='completed' && data.run_attempt===run.run_attempt)return true;
           failed(run.id,'recheck:changed');
         } catch(e) {
@@ -659,7 +647,10 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         return false;
       };
       const del=async(url,run,stage)=>{
-        if(used && !timeUp())await sleep(GAP_MS);
+        if(used && !timeUp()) {
+          try { await io.wait(()=>sleep(GAP_MS)); }
+          catch(e) { if(!timeUp())throw e; exhausted=true;return false; }
+        }
         if(timeUp() || used>=budget){exhausted=true;return false;}
         // Never pace or list artifacts between this check and the run-wide DELETE.
         if(stage!=='artifact_delete' && !await unchanged(run))return false;
@@ -669,12 +660,12 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         }
         used++;
         try {
-          const r=await gh('DELETE',url,undefined,{allow:[404,410],...drainOpts()});
+          const r=await io.request('DELETE',url,undefined,{allow:[404,410]});
 
           return r.status<400;
         } catch(e) {
           if(e.status===404 || e.status===410)return false;
-          if(bounded && timeUp() && !e.status){exhausted=true;return false;}
+          if(timeUp() && !e.status){exhausted=true;return false;}
           if(e.status===403 && !/rate limit|secondary/i.test(e.message))throw Error(`GitHub 403: the token needs Actions: write on ${full}; stopped`);
           if(e.status===403 || e.status===429){stopped='GitHub rate limit';return false;}
           if(e.status===401)throw e;
@@ -683,7 +674,9 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         }
       };
       drain: while(!stopped && !exhausted && used<budget && out.errored.length<50 && !timeUp()) {
-        const item=await queue.next();
+        let item;
+        try { item=await io.wait(()=>queue.next()); }
+        catch(e) { if(!timeUp())throw e; break; }
         if(item.done || timeUp())break;
         const {run,skip,vanished,error}=item.value;
         if(error)failed(run.id,error);
@@ -699,7 +692,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
             if(!await unchanged(run))break;
             let arts;
             try {
-              arts=(await gh('GET',`${base}/runs/${run.id}/artifacts?per_page=100`,undefined,drainOpts())).data;
+              arts=(await io.request('GET',`${base}/runs/${run.id}/artifacts?per_page=100`)).data;
             } catch(e) {
               if(e.status===404){if(sink)gone(run.id);break;}
               if(timeUp())break drain;
@@ -731,12 +724,16 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
       out.remaining = cand.length - processed;
       out.processed_ids=cand.slice(0,processed).map(r=>r.id);
       // A filtered retry is complete once all its eligible IDs have been seen.
-      const outside = retry && unseen ? [...retry].filter(id=>id<below && !byId.has(id)) : [];
+      const outside = retry && unseen ? [...retry].filter(id=>(paired || id<below) && !byId.has(id)) : [];
       out.done = out.remaining === 0 && (retry ? !outside.length : !unseen);
       if (unseen) out.not_listed = unseen;
       if (stopped) out.stopped = stopped;
-      if ((sink || mode === "logs_artifacts" || retry || out.errored.length) && out.remaining && last !== null) out.below_run_id = last;
-      if (!out.done) out.next = out.below_run_id ? `call again with below_run_id ${out.below_run_id}` : 'repeat from the top without below_run_id';
+      if (!out.done) {
+        // Do not advance over an unverified, interrupted or partially drained run.
+        const edge=out.remaining ? byId.get(last) : runs.at(-1);
+        continuation(out,edge || (paired ? {id:below,created_at:a.below_created_at} : null));
+        if(timeUp())out.deadline_reached=true;
+      }
       return out;
     },
 
