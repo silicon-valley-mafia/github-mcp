@@ -404,6 +404,8 @@ repository, every real (non-dry) clean-up first commits the records of the runs 
 status, conclusion, branch, commit, title, actor, times, link). If that write fails, nothing is deleted.
 Both workflow modes require a **private** destination and verified logs and metadata before deletion. Artifacts are not copied. For an empty ZIP, the manifest stores `logs_empty_per_github: true` and `empty_evidence` with counts, current-attempt conclusions, zero-step and no-runner checks, and the check time. The original 22 bytes are kept.
 
+A queued run can be cancelled before any job starts. For a zero-job attempt, cleanup requires a fresh completed run with the same attempt and conclusion `cancelled`, `skipped` or `startup_failure`, two successful empty jobs listings at least 1 second apart, and a separate empty check-suite listing. No run timestamps are compared. The manifest marks `zero_job_attempt: true` and `logs_empty_per_github: true` and stores `jobs_this_attempt: 0`, `jobs_reads: 2`, `check_runs: 0`, `run_conclusion` and `checked_at` in `empty_evidence`. Missing proof blocks reuse; cleanup rechecks the source instead.
+
 Each `actions-logs/<owner>/<repo>/<yyyy-mm>/part-NNNN.zip` (run creation month, strictly under 95,000,000 bytes)
 contains `<run_id>-<attempt>.zip` files. Its sibling `part-NNNN.jsonl` maps run IDs and attempts to ZIP names, byte counts
 and SHA-256 digests. Both files are read back at the commit and verified before deletion. HTTP 410 is recorded
