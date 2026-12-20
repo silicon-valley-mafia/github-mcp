@@ -611,6 +611,10 @@ test('zero-job manifest without complete evidence never authorizes reuse',async(
   assert.deepEqual(f.events,[]);
 });
 
+const matrixZip=buildZip(Array.from({length:5},(_,i)=>({
+  name:i%2?`private-matrix-${i}/1_step.txt`:`${i}_private-matrix-${i}.txt`,
+  data:Buffer.from('log'),unixMode:0o100644
+})));
 function copiedFixture(change=()=>{},options={}) {
   const originals=Array.from({length:5},(_,i)=>({id:100+i,run_id:3,run_attempt:1,status:'completed',
     conclusion:'success',name:`private-matrix-${i}`,runner_id:1000020700+i,
@@ -622,7 +626,7 @@ function copiedFixture(change=()=>{},options={}) {
     {...stopped,id:205,run_attempt:attempts}]};
   change(jobs);
   const requests=[];
-  const f=fake({...options,attempts,intercept:async(gh,method,url,...rest)=>{
+  const f=fake({body:matrixZip,...options,attempts,intercept:async(gh,method,url,...rest)=>{
     const m=url.match(/\/attempts\/(\d+)\/(jobs|logs)/);
     if(m){
       const n=Number(m[1]);requests.push(`${n}/${m[2]}`);
@@ -644,8 +648,8 @@ test('50106602211: verify A1 before accepting 5 copied successes and a cancelled
   assert.deepEqual(f.requests,['1/logs','2/logs','2/jobs','1/jobs','commit,verify,verify']);
   assert.deepEqual(f.events,['commit','verify','verify','commit','verify','verify','delete 3']);
   const row=f.rows[1],e=row.empty_evidence;
-  assert.equal(row.logs_empty_per_github,true);assert.equal(e.jobs_this_attempt,6);assert.equal(e.never_started_jobs,1);
-  assert.deepEqual(e.conclusions,['cancelled']);assert.deepEqual(e.inherited_jobs,[{attempt:1,matched_by:'fingerprint',count:5,sha256:sha256(zip)}]);
+  assert.equal(row.logs_empty_per_github,true);assert.equal(e.jobs_this_attempt,6);assert.equal(e.source_entries_verified,true);assert.equal(e.never_started_jobs,1);
+  assert.deepEqual(e.conclusions,['cancelled']);assert.deepEqual(e.inherited_jobs,[{attempt:1,matched_by:'fingerprint',count:5,sha256:sha256(matrixZip)}]);
   assert.doesNotMatch(JSON.stringify(row),/private-matrix|10000207/);
   assert.equal((await f.clean(onlyThree)).deleted_runs,1);assert.equal(f.requests.length,5);
 });
@@ -690,4 +694,32 @@ test('reuse needs the referenced nonempty part and matching source digest',async
   f.files.set(path,Buffer.from(JSON.stringify(f.rows[1])+'\n'));
   f.files.delete([...f.files.keys()].find(p=>p.endsWith('0001.zip')));
   assert.equal((await f.clean(onlyThree)).deleted_runs,0);
+});
+
+for(const method of ['id','fingerprint'])test(`missing exact job log retains even with matching ${method}`,async()=>{
+  const body=buildZip(Array.from({length:5},(_,i)=>({name:`${i}_private-matrix-${i===4?'40':i}.txt`,data:Buffer.from('log'),unixMode:0o100644})));
+  const f=copiedFixture(j=>{if(method==='id')j[2][4].id=j[1][4].id;},{body});
+  const r=await f.clean(onlyThree);
+  assert.equal(r.deleted_runs,0);assert.equal(r.failure_reasons[3],'log_download:empty_unconfirmed');
+  assert.deepEqual(f.rows.map(row=>row.run_attempt),[1]);
+});
+test('corrupt local filename in an otherwise complete ZIP is not source proof',async()=>{
+  const body=Buffer.from(matrixZip);body[30]^=1;
+  const f=copiedFixture(undefined,{body});const r=await f.clean(onlyThree);
+  assert.equal(r.deleted_runs,0);assert.equal(r.failure_reasons[3],'log_download:empty_unconfirmed');
+});
+test('legacy inheritance requires fresh proof from the archived nested ZIP index',async()=>{
+  const f=copiedFixture();assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  const path=[...f.files.keys()].find(p=>p.endsWith('0002.jsonl'));
+  const row=JSON.parse(f.files.get(path).toString());delete row.empty_evidence.source_entries_verified;
+  f.files.set(path,Buffer.from(JSON.stringify(row)+'\n'));f.requests.length=0;
+  assert.equal((await f.clean(onlyThree)).deleted_runs,1);
+  assert.deepEqual(f.requests.slice(0,3),['2/logs','2/jobs','1/jobs']);
+  assert.equal(f.rows.at(-1).empty_evidence.source_entries_verified,true);
+});
+test('a previous nonempty part containing only unrelated jobs still retains on retry',async()=>{
+  const f=copiedFixture(undefined,{body:zip});
+  assert.equal((await f.clean(onlyThree)).deleted_runs,0);f.requests.length=0;
+  const r=await f.clean(onlyThree);assert.equal(r.deleted_runs,0);
+  assert.equal(r.failure_reasons[3],'log_download:empty_unconfirmed');assert.ok(!f.requests.includes('1/logs'));
 });
