@@ -541,3 +541,25 @@ test("audit 2026-12-15: git_session_close takes owner / repo like git_push; anot
   assert.deepEqual(await g.tools.git_session_close({ session_id: s.session_id, owner: "ME", repo: "R" }), { closed: true, session_id: s.session_id });
   g.closeAll?.();
 });
+
+test('transfer child environments stay clean through source and target fetch',async t=>{
+  const root=tmp(), token='transfer-fixture', snapshots=[];
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
+  const exec=async(args,{env})=>{
+    snapshots.push({args,env});
+    if(args.includes('init'))fs.mkdirSync(args.at(-1),{recursive:true});
+    if(args.includes('fetch') && args.includes('origin'))return {code:1,stdout:'',stderr:'fixture stop'};
+    return {code:0,stdout:'',stderr:''};
+  };
+  const g=makeGitSessions({root,token,env:ENV,exec,runAs:null});
+  t.after(()=>g.closeAll());
+  await assert.rejects(g.tools.git_branch_transfer({source_repo:'s',source_branch:'feat',owner:'me',repo:'t'}),/fixture stop/);
+  assert.equal(snapshots.filter(c=>c.args.includes('fetch')).length,2);
+  for(const {args,env} of snapshots){
+    const snapshot=JSON.stringify([args,env]);
+    assert.doesNotMatch(snapshot,/transfer-fixture|extraheader|authorization:/i);
+    assert.ok(!snapshot.includes(Buffer.from(`x-access-token:${token}`).toString('base64')));
+    if(args.includes('fetch'))assert.ok(env.MCP_GIT_STORE && !fs.existsSync(env.MCP_GIT_STORE));
+    if(args.includes('config'))assert.equal(env.MCP_GIT_STORE,undefined);
+  }
+});
