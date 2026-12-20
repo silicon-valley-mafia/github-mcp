@@ -599,16 +599,40 @@ const MAIN = {
 
 // ---------------------------------------------------------------- B3: the lifecycle is main's
 
-test("B3: DISABLE with a failing read, DISABLE with writes refused, the timer running out with writes refused, an OAuth exchange during a hanging admin read and ENABLE after DISABLE all do what main does", async () => {
-  const real = globalThis.fetch;
-  const got = await parity({ worker, sha256hex, AuthGuard, reset: () => { _resetMemory(); _resetEventsMemory(); }, resetOAuth: () => { _resetOAuth(); _resetRate(); }, idle: () => eventsIdle() });
-  globalThis.fetch = real;
-  // The cron scenarios run the real scheduled(); the schedule backstop writes a "schedule_backstop:<file>" key only
-  // for workflows that are due at the current wall-clock time (e.g. e2e.yml from 03:15 UTC), so those puts depend on
-  // when the suite runs and say nothing about the expiry / sign-in parity checked here. Compare without them.
+for (const [instant, due] of [
+  ["2026-12-20T03:29:00Z", false],
+  ["2026-12-20T03:30:00Z", true],
+]) test(`B3: DISABLE with a failing read, DISABLE with writes refused, the timer running out with writes refused, an OAuth exchange during a hanging admin read and ENABLE after DISABLE all do what main does (${instant})`, async () => {
+  // scheduled() calls housekeepingTick with its default new Date(), not scheduledTime.
+  // Pin both Date entry points but leave the real timers driving the lock races alone.
+  const RealDate = globalThis.Date, realFetch = globalThis.fetch;
+  const now = RealDate.parse(instant);
+  let got;
+  try {
+    globalThis.Date = class extends RealDate {
+      constructor(...args) { super(...(args.length ? args : [now])); }
+      static now() { return now; }
+    };
+    got = await parity({ worker, sha256hex, AuthGuard, reset: () => { _resetMemory(); _resetEventsMemory(); }, resetOAuth: () => { _resetOAuth(); _resetRate(); }, idle: () => eventsIdle() });
+  } finally {
+    globalThis.Date = RealDate;
+    globalThis.fetch = realFetch;
+  }
+  // Keep the original due snapshot intact. Before 03:30 only the expected
+  // housekeeping write differs; never filter it out of the observed operations.
+  const expected = structuredClone(MAIN);
+  for (const pause of ["delete", "mark"]) {
+    const key = `oauth_while_expiry_${pause}_hangs_cron`;
+    const writes = expected[key].kv_writes;
+    const index = writes.indexOf("kv put housekeeping_backstop");
+    assert.notEqual(index, -1, key);
+    if (!due) writes.splice(index, 1);
+    assert.equal(got[key].kv_writes.filter(op => op === "kv put housekeeping_backstop").length, due ? 1 : 0, key);
+  }
+  // As before, unrelated per-workflow schedule keys are outside the parity contract.
   const noClock = (v) => Array.isArray(v) ? v.filter((o) => !(typeof o === "string" && o.startsWith("kv put schedule_backstop:"))).map(noClock)
     : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([a, b]) => [a, noClock(b)])) : v;
-  for (const k of Object.keys(MAIN)) assert.deepEqual(noClock(got[k]), noClock(MAIN[k]), k);
+  for (const k of Object.keys(MAIN)) assert.deepEqual(noClock(got[k]), noClock(expected[k]), k);
   assert.deepEqual(Object.keys(got), Object.keys(MAIN));
   // the points the review named, spelled out
   assert.equal(got.disable_read_fails.status, 200); assert.equal(got.disable_read_fails.admin_reads, 0, "DISABLE does not read the admin doc at all");

@@ -4,7 +4,8 @@
 #   owner/repo  [runs|logs_artifacts]  [keep_latest]  [dry]
 # Defaults: mode runs, keep 5, real deletion (add "dry" to only report). Blank lines and "#" comments are skipped.
 # No variable = nothing to do (exit 0). Each target is masked in the log (this repository is public).
-# Exit 1 if any line is invalid or any clean-up fails; the other targets still run.
+# The client owns the retry pass and treats a clean cap as success. Never rerun
+# an entire target here. Only invalid lines and actual failures fail the plan.
 set -u
 NODE_BIN="${HK_NODE:-node}"
 plan="${PLAN:-}"
@@ -33,7 +34,7 @@ while IFS= read -r raw || [ -n "$raw" ]; do
   if [ $# -gt 4 ]; then echo "line $lineno: too many fields"; fail=1; continue; fi
   n=$((n + 1))
   echo "--- target $n (line $lineno): mode $mode, keep $keep, dry_run $dryrun"
-  if ! TARGET="$target" MODE="$mode" KEEP="$keep" DRY_RUN="$dryrun" WORKFLOW="" "$NODE_BIN" runner/housekeeping.mjs; then
+  if ! TARGET="$target" MODE="$mode" KEEP="$keep" DRY_RUN="$dryrun" WORKFLOW="" "$NODE_BIN" runner/housekeeping.mjs </dev/null; then
     echo "target $n failed"; fail=1
   fi
 done <<< "$plan"
