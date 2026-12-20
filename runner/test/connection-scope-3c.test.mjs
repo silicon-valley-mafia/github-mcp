@@ -44,6 +44,9 @@ test('S3c-01: owner-only operations require that owner wildcard; searches must a
   }
   assert.equal(checkCall(owner,'search_repositories',{query:'org:acme'}).ok,true);
   assert.equal(checkCall(owner,'github_api',{path:'/user/repos',org:'acme'}).ok,false);
+  const list = {method:'GET',path:'/user/repos',completionList:true};
+  assert.equal(checkCall(limited,'github_api',list).code,'repo_not_allowed');
+  assert.equal(checkCall({...limited,deny_tools:['github_api']},'github_api',list,Date.now(),{completionList:true}).code,'tool_denied');
   assert.equal(checkCall(limited,'github_api',{path:'/search/repositories',query:{q:'repo:acme/widget'}}).ok,true);
   assert.equal(checkCall(normalizeProfile({tier:'full'}),'get_teams',{}).ok,true);
 });
@@ -51,7 +54,7 @@ test('S3c-01: owner-only operations require that owner wildcard; searches must a
 test('S3c-02: even a broad write glob cannot authorize a prefixed branch or revision expression', () => {
   for (const rule of ['*','agent/*']) {
     const p = normalizeProfile({tier:'full',write_branches:[rule],workflow_writes:'on'});
-    for (const branch of ['heads/agent/x','refs/heads/agent/x','refs/tags/x','agent/a..b','agent/x@{1}']) {
+    for (const branch of ['heads/agent/x','refs/heads/agent/x','refs/tags/x','tags/x','tags/agent/x','agent/a..b','agent/x@{1}']) {
       for (const [tool,fields] of [['git_push',{branch}],['commit_files',{branch}],['update_ref',{ref:branch}],
         ['git_branch_transfer',{source_branch:branch}],['git_branch_transfer',{branch,source_branch:'agent/a'}],
         ['git_branch_transfer',{branch:'agent/a',source_branch:branch,delete_source:true}],

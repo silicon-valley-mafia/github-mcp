@@ -772,7 +772,8 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
   if (p.repos.length) {
     const targets = reposOf(tool, args);
     const quotaOnly = api?.method === 'GET' && api.path === '/rate_limit';
-    if (!targets.length && !REPO_FREE.has(tool) && !quotaOnly)
+    const completionOnly = opts?.completionList === true && api?.method === 'GET' && api.path === '/user/repos';
+    if (!targets.length && !REPO_FREE.has(tool) && !quotaOnly && !completionOnly)
       return no('repo_not_allowed', 'This connection requires a listed repository. Name an allowed repository or use a scoped search.');
     const bad = targets.find(full => full === '*/*' || !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full)
       || (full.endsWith('/*') && !p.repos.some(rule => rule.toLowerCase() === full.toLowerCase())));
@@ -781,8 +782,8 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
   if (p.write_branches.length) {
     const fields = [args.branch, args.from_branch, args.source_branch, args.target_branch, args.save_to?.branch,
       ...(effect !== 'read' && tool !== 'download_folder' ? [args.ref] : [])];
-    if (fields.some(b => b != null && (typeof b !== 'string' || /^(?:heads|refs)\/|\.\.|@\{/.test(b.trim()))))
-      return no('branch_not_allowed', 'Use a plain branch name without heads/, refs/, .. or @{.');
+    if (fields.some(b => b != null && (typeof b !== 'string' || /^(?:heads|refs|tags)\/|\.\.|@\{/.test(b.trim()))))
+      return no('branch_not_allowed', 'Use a plain branch name without heads/, refs/, tags/, .. or @{.');
   }
   if (tool === "wait_for_checks" && effect !== "read" && p.write_branches.length) {
     return no("branch_not_allowed", "This connection may write only to listed branches, and re-running CI jobs (rerun_cancelled) cannot be tied to one branch; call wait_for_checks without rerun_cancelled (admin page → write branches).");

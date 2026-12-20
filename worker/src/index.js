@@ -802,7 +802,12 @@ async function handleMcp(request, env, ctx) {
     if (plan.error) return json({ jsonrpc: "2.0", id, error: plan.error });
     if (plan.empty) return reply(EMPTY_COMPLETION);
     const hit = cachedList();
-    if (hit) return reply(suggest(plan, hit, readable(await connectionProfile(env, clientKey))));
+    if (hit) {
+      const c = await connectionProfile(env, clientKey);
+      if (c && !checkCall(c.profile, LIST_CALL.name, LIST_CALL.arguments, Date.now(), {completionList:true}).ok)
+        return reply(EMPTY_COMPLETION);
+      return reply(suggest(plan, hit, readable(c)));
+    }
     completion = { plan };
     method = "tools/call";
     params = LIST_CALL;
@@ -884,7 +889,9 @@ async function handleMcp(request, env, ctx) {
     const cg = conn.codeGuard || codeGuardOf(null, env);
     const prof = cg.lock ? { ...conn.profile, workflow_writes: "off" } : conn.profile;
     const callAt = Date.now(); // the clock this call is decided at (3f-2: the tap gets the same one)
-    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, callAt, { codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
+    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, callAt, {
+      // Only our own object, never an equivalent caller-supplied tools/call.
+      completionList: !!completion && params === LIST_CALL, codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
       fullApp: name === "full_app" ? await loadFullAppCfg(env) : null });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
@@ -1248,18 +1255,26 @@ async function handleFilesRoute(request, env, path, ctx) {
   }
 }
 
+export function registrationMaxBytes(env = {}) {
+  const raw = String(env.RUNNER_REGISTER_MAX_BYTES ?? '').trim();
+  const bytes = Number(raw);
+  return /^\d+$/.test(raw) && bytes >= 1 && bytes <= 16 * 1024 * 1024 ? bytes : 4 * 1024 * 1024;
+}
 async function handleRegister(request, env) {
   if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
   // Check actual streamed bytes even when a small Content-Length is supplied.
   let b;
   try {
-    const body = await readBodyCapped(request, 1048576, true);
-    if (body.tooLarge) return json({error:'registration exceeds 1048576 bytes'}, 413);
+    const cap = registrationMaxBytes(env);
+    const body = await readBodyCapped(request, cap, true);
+    if (body.tooLarge) return json({error:`registration exceeds ${cap} bytes`}, 413);
     b = JSON.parse(body.text);
   } catch { return json({error:'bad json'}, 400); }
   if (!b || typeof b !== 'object' || Array.isArray(b)) return json({error:'expected a JSON object'}, 400);
   const runId = typeof b.run_id === 'string' || Number.isSafeInteger(b.run_id) ? String(b.run_id) : '';
-  if (!/^[0-9]{1,20}$/.test(runId)) return json({error:'registration needs the numeric run_id'}, 400);
+  // run.sh uses exactly 'local' outside Actions. VPC must attest an Actions run.
+  const localQuick = b.transport !== 'vpc' && runId === 'local';
+  if (!localQuick && !/^[0-9]{1,20}$/.test(runId)) return json({error:'registration needs the numeric run_id'}, 400);
   if (b.tools !== undefined) {
     if (!Array.isArray(b.tools) || b.tools.length > 512) return json({error:'expected at most 512 tools'},400);
     const names = new Set();
