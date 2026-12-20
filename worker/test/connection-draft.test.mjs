@@ -4,6 +4,14 @@ import {connectionDraft} from '../src/connection-draft.js';
 const base={label:'first',calls_per_minute:20,repos:['o/r'],oauth_idle_days:0};
 const draft={...base,label:'draft',calls_per_minute:'20',oauth_idle_days:'off'};
 const create=()=>{const d=connectionDraft(String);d.open('a',base);return d;};
+for(const key of ['enabled','label','expires_at'])test('Take theirs leaves a missing '+key+' unresolved',()=>{
+  const d=create(),before=d.base;
+  for(const input of [null,undefined])assert.equal(d.takeField(input,key,'value',assert.fail,assert.fail),false);
+  assert.equal(d.base,before);
+  const field={},value=key==='enabled'?false:'value';
+  assert.equal(d.takeField(field,key,value,v=>'local:'+v,assert.fail),true);
+  assert.deepEqual(field,key==='enabled'?{checked:false}:{value:key==='expires_at'?'local:value':value});
+});
 test('baseline is detached and immutable through changes to the list',()=>{
   const d=create(), row=structuredClone(base);d.open('a',row);row.repos.push('x');row.calls_per_minute=30;
   assert.deepEqual(d.base,base);assert.throws(()=>d.base.repos.push('x'));

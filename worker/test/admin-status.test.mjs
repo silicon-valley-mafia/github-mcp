@@ -1,3 +1,4 @@
+import {connectionRequest} from './connection-request.mjs';
 // #135 (2026-12-06): admin page status panel + alerts, "Hand over runner now", emergency stop / resume, and the
 // "this save widens access" check (same function runs in the page).
 import test from "node:test";
@@ -35,6 +36,7 @@ globalThis.fetch = async (url, init = {}) => {
 };
 const ctx = { waitUntil() {} };
 async function call(env, path, { method = "POST", body, headers = {}, cookie } = {}) {
+  if(path==='/admin/api/connection' && body && !Object.hasOwn(body,'page_build'))body=await connectionRequest(env,body);
   const h = { ...headers };
   if (body !== undefined) { h["content-type"] = "application/json"; h["x-admin"] = "1"; }
   if (cookie) h.cookie = cookie;
@@ -444,13 +446,35 @@ test("the page: compact list + side panel with grouped, explained fields and pre
   assert.doesNotThrow(() => new Function(js));
 });
 
-test("edit-conflict guard: a save from a stale page is refused (409 stale); a matching base or no base saves", async () => {
+test('connection save and reset require base and the deployed page build before mutation',async()=>{
+  const env=setup();env.ADMIN_BUILD={id:'deployment-1'};
+  const cookie=await loggedIn(env),id=await keyId(KEY);
+  const html=await (await worker.fetch(new Request('https://x.workers.dev/admin/connections',{headers:{cookie}}),env,ctx)).text();
+  assert.ok(html.includes('const editorBuild="deployment-1";'));
+  assert.ok(html.includes('if(body.reset||body.profile)body.page_build=editorBuild;'));
+  assert.ok(html.includes('page outdated - reload. Draft kept.'));
+  const base=(await call(env,'/admin/api/state',{method:'GET',cookie})).d.rows.find(x=>x.id===id).profile;
+  const snapshot=env.STATE.m.get('profiles');env.ADMIN_BUILD={id:'deployment-2'};
+  for(const action of [{profile:{...base,label:'must not land'}},{reset:true}]){
+    const missing=await call(env,'/admin/api/connection',{cookie,body:{id,...action,page_build:'deployment-2'}});
+    assert.equal(missing.r.status,400);assert.equal(missing.d.error,'base required (reload the admin page)');
+    for(const page_build of [undefined,'deployment-1']){
+      const old=await call(env,'/admin/api/connection',{cookie,body:{id,...action,base,page_build}});
+      assert.equal(old.r.status,409);assert.equal(old.d.error,'page outdated - reload');assert.equal(old.d.code,'page_outdated');
+    }
+    assert.equal(env.STATE.m.get('profiles'),snapshot);
+  }
+  const ok=await call(env,'/admin/api/connection',{cookie,body:{id,profile:base,base,page_build:'deployment-2'}});
+  assert.equal(ok.r.status,200);
+});
+
+test("edit-conflict guard: a save from a stale page is refused (409 stale); only a matching base saves", async () => {
   const env = setup();
   const cookie = await loggedIn(env);
   const id = await keyId(KEY);
   const base = (await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile;
   // someone else (another tab) changes it
-  assert.equal((await call(env, "/admin/api/connection", { body: { id, profile: { ...base, label: "other tab" } }, cookie })).r.status, 200, "no base = old clients still work");
+  assert.equal((await call(env, "/admin/api/connection", { body: { id, base, profile: { ...base, label: "other tab" } }, cookie })).r.status, 200, "second tab opened the same baseline");
   let { r, d } = await call(env, "/admin/api/connection", { body: { id, profile: { ...base, tier: "read-only" }, base }, cookie });
   assert.equal(r.status, 409);
   assert.equal(d.code, "stale");
@@ -463,7 +487,7 @@ test("edit-conflict guard: a save from a stale page is refused (409 stale); a ma
   const fresh = (await call(env, "/admin/api/state", { method: "GET", cookie })).d.rows.find((x) => x.id === id).profile;
   ({ r, d } = await call(env, "/admin/api/connection", { body: { id, profile: { ...fresh, tier: "read-only" }, base: fresh }, cookie }));
   assert.equal(r.status, 200, JSON.stringify(d));
-  // the page sends base on save and reset, and offers a reload on a stale answer
+  // the page sends base on save and reset, and offers explicit field choices on a stale answer
   const html = await (await worker.fetch(new Request("https://x.workers.dev/admin"), env, ctx)).text();
   assert.ok(html.includes('{id,reset:true,base:editor.base}:{id,profile:rf(),base:editor.base,'));
   assert.ok(html.includes('Keep mine') && html.includes('Take theirs') && html.includes('conflictView(tr,id,'));
