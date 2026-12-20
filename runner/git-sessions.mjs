@@ -315,9 +315,9 @@ export function spawnGit(args, { cwd, env, timeoutMs, cmd = "git", runAs = null,
   });
 }
 
+const SESSION_MISSING = 'git session not found for this connection; open a new one with git_session_open';
 export function sessionBindingError(session,caller) {
-  if(!session.connection) return 'git session has no connection binding; open a new session';
-  return session.connection===caller ? null : 'git session belongs to a different connection; open a new session';
+  return session?.connection && session.connection === caller ? null : SESSION_MISSING;
 }
 
 export function makeGitSessions({ token, secrets = null, gh = null, env = process.env, runAs = gitRunAs(env),
@@ -325,7 +325,14 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   remoteUrl = (o, r) => `https://github.com/${o}/${r}.git`, exec = spawnGit, now = () => Date.now(), cfg = gitConfig(env), tokenFor = null,
   sourceOf = null } = {}) {
   const DIR_MODE = dirMode(runAs); // TODO 376b step 2 (git-user.mjs)
-  // #131 tokenFor(owner, repo, write) -> an extra account's token for that repository (kept on the session as s.tok).
+  // Resolve name and token atomically. Never infer identity from a possibly expired secret.
+  async function repositoryCredential(owner, repo) {
+    const entry = tokenFor ? await tokenFor(owner, repo, true) : null;
+    if (entry == null) return null;
+    if (typeof entry.name !== 'string' || !entry.name.trim() || typeof entry.token !== 'string' || !entry.token)
+      refuse('git session repository credential unavailable; open a new session');
+    return entry;
+  }
   const sessions = new Map();
   const gone = new Map(); // #172: id -> why it was dropped
   // #172: first 4 hex of every session id name this runner (from GITHUB_RUN_ID, else random per process), so an id from
@@ -414,7 +421,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   function drop(id, reason = "deleted") {
     const s = sessions.get(id);
     if (!s) return;
-    if (!s.internal) { gone.set(id, reason); if (gone.size > 500) gone.delete(gone.keys().next().value); }
+    if (!s.internal) { gone.set(id, {reason, connection:s.connection}); if (gone.size > 500) gone.delete(gone.keys().next().value); }
     sessions.delete(id);
     try { fs.rmSync(s.base, { recursive: true, force: true }); } catch {}
   }
@@ -427,10 +434,14 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     sweep();
     const found = typeof id === "string" ? sessions.get(id) : null;
     const s = found && !found.internal ? found : null; // git_branch_transfer's own workspaces are not reachable
-    if (!s) refuse(`git session ${goneWhy(id)}; open a new one with git_session_open (unpushed changes in it are lost)`);
-    // Before touching idle time, private worktree, command queue or pinned token.
-    const problem=sessionBindingError(s,binding());
-    if(problem) refuse(problem);
+    const caller = binding();
+    // Only the opener can see a tombstone. Never reveal another connection's session.
+    if (!s) {
+      const why = goneWhy(id, caller);
+      if (why) refuse(`git session ${why}; open a new one with git_session_open (unpushed changes in it are lost)`);
+    }
+    const problem = sessionBindingError(s, caller);
+    if (problem) refuse(problem);
     s.last = now();
     return s;
   }
@@ -438,22 +449,22 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const s=get(id);
     // A changed selection or withdrawn extra-token grant must not silently
     // switch identities or reuse a credential the opener can no longer use.
-    if(s.tok) {
-      const current=await tokenFor(s.owner,s.repo,true).catch(()=>null);
-      if(current!==s.tok) refuse('git session repository credential changed or unavailable; open a new session');
-      if(sessions.get(id)!==s) refuse('git session expired; open a new session');
+    if (s.credentialSource) {
+      const current = await repositoryCredential(s.owner, s.repo).catch(() => null);
+      if (current?.name !== s.credentialSource) refuse('git session repository credential changed or unavailable; open a new session');
+      if (sessions.get(id) !== s) refuse(SESSION_MISSING);
+      s.tok = current.token; // same pool entry, possibly a renewed installation token
     }
     return s;
   }
-  function goneWhy(id) {
-    const r = typeof id === "string" ? gone.get(id) : undefined;
+  function goneWhy(id, caller) {
+    const entry = typeof id === 'string' ? gone.get(id) : undefined;
+    const r = entry?.connection === caller ? entry.reason : null;
     if (r === "closed") return "was already closed";
     if (r === "expired") return `expired after ${cfg.idleMs / 60000} idle minutes`;
     if (r) return `was deleted (${r})`;
-    if (typeof id === "string" && /^[0-9a-f]{24}$/.test(id) && id.slice(0, 4) !== runTag) {
-      return "was opened on an earlier runner: sessions live on one runner and do not move with a hand-over or restart";
-    }
-    return `not found (closed, expired after ${cfg.idleMs / 60000} idle minutes, or opened on an earlier runner)`;
+    // A prior runner tag alone is not evidence that the caller owned the session.
+    return null;
   }
   // 2026-12-09: at the limit, say WHICH sessions are open and when they free up (several agents share the runner; a
   // bare "close one" left callers stuck). Session ids are never shown: only their owner may close them.
@@ -512,7 +523,9 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const s = { id, connection, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner, repo, last: now(), busy: false, chain: Promise.resolve() };
     // #131: a repository an extra token serves is cloned and pushed with it (write = a session may push).
     // The pinned repository credential is accessible only via the bound session.
-    s.tok = tokenFor ? await tokenFor(owner, repo, true).catch(() => null) : null;
+    const credential = await repositoryCredential(owner, repo);
+    s.credentialSource = credential?.name ?? null;
+    s.tok = credential?.token ?? null;
     fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
     const args = ["clone", "--no-tags", "--filter=blob:none", ...(a.depth ? ["--depth", String(a.depth)] : []), ...(a.ref ? ["--branch", a.ref] : []), "--", remoteUrl(owner, repo), s.dir];
@@ -776,7 +789,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     const id = `x${crypto.randomBytes(11).toString("hex")}`;
     const base = path.join(root, id);
     const s = { id, base, dir: path.join(base, "w"), home: path.join(base, "h"), owner: to, repo: tr, last: now(), busy: false, chain: Promise.resolve(), internal: true };
-    s.tok = tokenFor ? await tokenFor(to, tr, true).catch(() => null) : null; // #131: the target's token (pushes there)
+    s.tok = (await repositoryCredential(to, tr))?.token ?? null; // target credential, single call
     s.scopes=[`${to}/${tr}`,`${so}/${sr}`];
     fs.mkdirSync(s.home, { recursive: true, mode: DIR_MODE });
     sessions.set(id, s);
@@ -877,12 +890,11 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
   }
 
   async function git_session_close(a = {}) {
-    // Closing a session that is already gone is done, not an error (#172: 41% of live closes failed this way).
-    const found = typeof a.session_id === "string" ? sessions.get(a.session_id) : null;
-    if (!found || found.internal) {
-      if (typeof a.session_id !== "string" || !a.session_id) refuse("session_id is required");
-      return { closed: true, session_id: a.session_id, already_gone: true, note: `nothing to close: the session ${goneWhy(a.session_id)}` };
-    }
+    // Repeat close is idempotent only for a known tombstone owned by this connection.
+    if (typeof a.session_id !== 'string' || !a.session_id) refuse('session_id is required');
+    sweep();
+    const why = goneWhy(a.session_id, binding());
+    if (why) return { closed:true, session_id:a.session_id, already_gone:true, note:`nothing to close: the session ${why}` };
     const s = get(a.session_id); // opener can still discard a revoked session
     // owner / repo accepted (audit 2026-12-15: agents pass them because git_push requires them); never close another repo's session.
     if ((a.owner !== undefined && String(a.owner).toLowerCase() !== s.owner.toLowerCase()) || (a.repo !== undefined && String(a.repo).toLowerCase() !== s.repo.toLowerCase())) {
