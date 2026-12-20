@@ -1651,12 +1651,20 @@ $('cp').addEventListener('change',expiryInput);
 const editorBuild=${JSON.stringify(buildId)};
 const editor=(${connectionDraft.toString()})(fapT);
 let listGeneration=0;
+// Keep only the selected ID on this navigation entry, never the form contents.
+function selectDraft(id){
+  try{
+    if((history.state?.connectionDraft??null)!==id)history.replaceState({...history.state,connectionDraft:id},'');
+  }catch{}
+}
+try{cur=history.state?.connectionDraft??null}catch{}
 function draftFields(box){
   return Object.fromEntries([...box.querySelectorAll('[data-k]')].map(el=>[el.dataset.k,el.type==='checkbox'?el.checked:el.value]));
 }
 function keepDraft(box){
   const stored=editor.remember(draftFields(box),exactExpiry,box.dataset.fh);
   box.querySelector('[data-storage-warning]').hidden=stored;
+  selectDraft(stored?cur:null);
 }
 function restoreDraft(box,id,profile){
   const draft=editor.restore(id,profile,draftFields(box));
@@ -1741,7 +1749,7 @@ const popts=()=>{const b=Object.keys(presets.builtin);const og=(l,i)=>{const a=b
 const pget=(v)=>!v?null:v.startsWith("b:")?presets.builtin[v.slice(2)]:(presets.custom[v.slice(2)]||{}).fields;
 const fill=(box,p)=>{const J=(v)=>Array.isArray(v)?v.join(", "):v===true?"on":v===false?"off":(v??"");for(const k of ["tier","repos","write_branches","deny_paths","workflow_writes","copy_needs_workflows","api_rules","extra_tokens","token_choice","token_access","listing","allow_tools","deny_tools","calls_per_minute","full_app"]){const e=box.querySelector('[data-k="'+k+'"]');if(e&&k in p)e.value=k==="full_app"?fapT(p[k]):J(p[k])}if(typeof pkSync==="function")pkSync(box)};
 const selRow=()=>{for(const tr of document.querySelectorAll("#rows tr"))tr.classList.toggle("sel",tr.dataset.id===cur)};
-function closeP(){editor.open(null,null);cur=null;dirty=false;$("cp").style.display="none";selRow()}
+function closeP(){selectDraft(null);editor.open(null,null);cur=null;dirty=false;$("cp").style.display="none";selRow()}
 function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;editor.open(id,p);exactExpiry=p.expires_at??null;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;delete box.dataset.fh;
 box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection</b> <code>'+id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default: nothing stored yet)</span>')+'</p>'
 +'<div role="status" data-restored-draft hidden>Restored draft from this tab. Review your changes before saving.</div>'
@@ -1776,6 +1784,7 @@ box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection<
 +((r.history||[]).length?'<ol class="hv">'+r.history.map((e,i)=>'<li'+(i>=5?' hidden data-hx':'')+'><span class="muted">'+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC · '+esc(e.reason||"")+(e.stored?'':' · was the default')+'</span><br>'+esc(psum(e.profile))+' <button data-a="hload" data-i="'+i+'">Load</button></li>').join("")+'</ol>'+(r.history.length>5?'<button data-a="hall">Show all '+r.history.length+' earlier versions</button>':''):'<div class="muted">none yet: the first save will keep the version it replaces</div>')+'</fieldset>'
 +'<div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
 restoreDraft(box,id,p);
+selectDraft(dirty?id:null);
 $("cp").style.display="block";$("cp").scrollTop=0;pkSync(box);selRow()}
 $("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr||dirty&&cur===tr.dataset.id)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Leave unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
 $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)edited()});
@@ -1898,6 +1907,7 @@ if(s===200){
   if(!editor.owns(ticket)||d.publish_pending)return;
   if(a==='save'){
     editor.saved(ticket);
+    selectDraft(null);
     tr.querySelector('[data-restored-draft]').hidden=true;
     tr.querySelector('[data-storage-warning]').hidden=true;
   }

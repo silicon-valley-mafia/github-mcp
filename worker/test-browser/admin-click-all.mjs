@@ -854,9 +854,11 @@ try {
       });
       await row(id).click();
     };
-    const reopen = async key => {
+    const reopen = async (key, savedAlready = false) => {
+      await settle();
       await page.reload();
-      await row(key).click();
+      if (savedAlready) await row(key).click();
+      else await page.locator(`#cpb[data-id="${key}"] [data-restored-draft]`).waitFor({timeout:5000});
     };
     const banner = page.locator('#cpb [data-restored-draft]');
     const finish = async (name, expected) => {
@@ -902,7 +904,7 @@ try {
         step('W2-01 ' + choice + ': explicit Save rebases and persists both choices', retry.ok() &&
           retry.request().postDataJSON().base.calls_per_minute === 45 && await outcome(saved) &&
           (await profile()).label === draft && (await profile()).calls_per_minute === selected);
-        await reopen(id);
+        await reopen(id, true);
         step('successful Save clears the matching draft', !await banner.isVisible() && await label.inputValue() === draft);
         await finish('W2-01', e => e.kind === 'console' && /status of 409/.test(e.text));
         if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
@@ -995,6 +997,16 @@ try {
         sent.base.expires_at === expiry && sent.profile.expires_at === expiry &&
         stored.label === 'label only' && stored.expires_at === expiry && await outcome(saved));
       await finish('W2-15', () => false);
+
+      await start();
+      await page.evaluate(() => Object.defineProperty(window, 'sessionStorage', {
+        configurable:true, get(){throw new DOMException('Unavailable','SecurityError');}
+      }) && true);
+      await label.fill('storage blocked');
+      step('storage refusal warns without blocking edits', await page.locator('#cpb [data-storage-warning]').isVisible());
+      await save.click();
+      step('storage refusal still permits Save', await outcome(saved) && (await profile()).label === 'storage blocked');
+      await finish('blocked draft storage', () => false);
     } finally {
       cur = null;
       if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
