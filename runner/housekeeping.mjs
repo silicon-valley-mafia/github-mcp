@@ -51,7 +51,7 @@ const say = (s) => { console.log(s); if (process.env.GITHUB_STEP_SUMMARY) append
 await callTool("wake_runner", {});
 
 // Back up the records of the runs that may be deleted (BACKUP_REPO, e.g. the private artifacts repo). A failed backup
-// stops here. Only the runner's owner-controlled escape hatch permits unarchived cleanup.
+// stops here. Never request unarchived deletion.
 const backupRepo = String(process.env.BACKUP_REPO || "").trim();
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const hide = (s) => String(s).replace(new RegExp(esc(target), "gi"), "<repo>").replace(backupRepo ? new RegExp(esc(backupRepo), "gi") : /$^/, "<backup repo>").slice(0, 300);
@@ -60,7 +60,11 @@ if (!args.dry_run) {
     console.log(`::add-mask::${backupRepo}`);
     if (!/^[\w-]+\/[\w.-]+$/.test(backupRepo) || /\/\.{1,2}$/.test(backupRepo)) throw new Error('Invalid backup repository');
     args.backup_repo = backupRepo;
-    args.archive_logs = process.env.ARCHIVE_LOGS !== 'false';
+    args.archive_logs = true;
+    await preflight();
+  } else throw Error('Deletion refused: configure a private backup repository');
+}
+async function preflight() {
     // Check before writing even the metadata, and require an archive-aware runner before deleting.
     let info;
     for (let attempt = 0; attempt < 6; attempt++) {
@@ -72,20 +76,18 @@ if (!args.dry_run) {
     if (meta?.private !== true || meta.visibility && meta.visibility !== 'private') throw new Error('An accessible private backup repository is required');
     {
       const probe = await callTool('actions_cleanup', { ...args, dry_run: true });
-      if (args.archive_logs ? probe.data?.archive_version !== 2 : !probe.data?.allow_unarchived) {
+      if(probe.data?.destination_changed)throw Error('destination_changed: refresh backup configuration and restart');
+      if (probe.data?.archive_version !== 2 || !probe.data.metadata_scope) {
         throw new Error('Archive preflight failed; enable archiving and check runner version, configuration and permissions');
       }
     }
+}
+if(!args.dry_run) {
     const b = await backupRuns({ callTool, owner: args.owner, repo: args.repo, keep: args.keep_latest, workflow: args.workflow || "",
       backupRepo, waitMs: Number(process.env.RETRY_MS) || 20000 });
-    if (b.error) { say(`**FAIL** (backup; nothing was deleted): ${hide(b.error)}`); process.exit(1); }
+    if (b.error) { say(`**FAIL** (backup; nothing was deleted): metadata listing or commit failed`); process.exit(1); }
     say(`- backed up: ${b.records} run records in ${b.files} file(s) before deleting`);
-  } else {
-    if (process.env.ARCHIVE_LOGS === 'true') throw new Error('Archiving requires a private backup repository');
-    args.archive_logs = false;
-    const probe = await callTool('actions_cleanup', { ...args, dry_run: true });
-    if (!probe.data?.allow_unarchived) throw new Error('Deletion refused: configure a private backup repository');
-  }
+    args.backed_attempts=b.attempts??[];
 }
 
 const tot = { runs: 0, logs: 0, artifacts: 0, batches: 0, archived: 0, expired: 0, gone: 0 };
@@ -93,9 +95,12 @@ const missing = new Set(), retry = new Set(), persistent = new Set();
 const archiveFailure = 'Archive lookup, commit or verification failed';
 const validId = id => Number.isSafeInteger(id) && id > 0;
 const pause = ms => sleep(Number(process.env.RETRY_MS) || ms);
-let last, capped = false, retried = 0;
+const processed=new Set(), reasons=new Map();
+let initial,last, capped = false, retried = 0;
 
 function count(d) {
+  initial??=d;last=d;
+  for(const id of d.processed_ids||[])if(validId(id))processed.add(id);
   tot.batches++;
   tot.runs += d.deleted_runs || 0;
   tot.logs += d.deleted_logs || 0;
@@ -119,12 +124,20 @@ async function batch(request, failures) {
       if (typeof data.done !== 'boolean' || !Array.isArray(errors)) throw Error('Invalid cleanup answer');
       if (request.dry_run) return data;
       count(data);
+      if(data.destination_changed){
+        await preflight();
+        throw Error('destination_changed: restart with a fresh metadata snapshot');
+      }
       const failed = data.errored ?? [];
       if (!Array.isArray(failed) || failed.length > 50 ||
           failed.some(id => !validId(id) || (request.retry_run_ids && !request.retry_run_ids.includes(id)))) {
         throw Error('Invalid cleanup retry list');
       }
-      for (const id of failed) failures.add(id);
+      for (const id of failed) {
+        failures.add(id);
+        const code=data.failure_reasons?.[id];
+        if(typeof code==='string' && /^(log_download|metadata|recheck|artifact_list|artifact_delete|run_delete|log_delete):(http_[45]\d\d|invalid_zip|empty_unconfirmed|transport|timeout|changed|oversize|invalid|incomplete)$/.test(code))reasons.set(id,code);
+      }
       if (errors.some(e => !e.startsWith(archiveFailure)) && !failed.length)
         throw Error('Unattributed cleanup error; check runner version');
     }
@@ -146,7 +159,7 @@ async function pass(ids) {
   if (ids) request.retry_run_ids = ids;
   for (let i = 0; i < 60; i++) {
     const d = await batch(request, ids ? persistent : retry);
-    if (!ids) last = d;
+    if(args.dry_run)initial=last=d;
     if (args.dry_run || d.done) return;
     if (d.below_run_id) request.below_run_id = d.below_run_id;
     else if (!d.stopped && !d.remaining) delete request.below_run_id;
@@ -166,12 +179,17 @@ try {
   }
 } catch (e) { fatal = e; }
 say(`### Actions housekeeping (${args.mode}${args.dry_run ? ", dry run" : ""})`);
-if (last) say(`- runs in scope: ${last.total_runs}; kept newest: ${last.kept.length}; skipped (not completed): ${last.skipped_not_completed.length}`);
+for(const [label,snapshot] of [['initial',initial],['final',last]])if(snapshot)
+  say(`- ${label} snapshot: ${snapshot.total_runs} runs in scope; kept newest: ${snapshot.kept.length}; skipped (not completed): ${snapshot.skipped_not_completed.length}`);
 if (args.dry_run && last) say(`- would process: ${last.candidates} runs`);
 if (!args.dry_run) {
   say(`- deleted: ${tot.runs} runs, ${tot.logs} logs, ${tot.artifacts} artifacts in ${tot.batches} batches`);
   say(`- archived: ${tot.archived}; expired: ${tot.expired}; logs_missing: ${missing.size}; already_gone: ${tot.gone}`);
   say(`- retried: ${retried}; still failing: ${persistent.size}`);
+  say(`- cumulative distinct runs processed: ${processed.size}`);
+  const counts=new Map();
+  for(const id of persistent){const code=reasons.get(id)||'unknown';counts.set(code,(counts.get(code)||0)+1);}
+  for(const [code,n] of counts)say(`- persistent ${code}: ${n}`);
   if (capped) say('- batch cap reached; continues next run');
 }
 if (fatal) say(`**FAIL**: ${hide(fatal.message)}`);
