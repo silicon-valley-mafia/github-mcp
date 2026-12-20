@@ -566,3 +566,57 @@ test('writer deadline attributes timeout to the active writer without exception 
   assert.match(lines.at(-1),/failed=user PAT:not answering within 6\.5 s$/);
   assert.doesNotMatch([...lines,live.stats().error].join(' '),/private-fixture/);
 });
+
+for(const [token,limited] of [['main',true],['reserve',true],['reserve',false],['archive',true],['archive',false],['app:team',true]]) {
+  test(`only rule ${token}: ${limited?'quota exhausted':'unavailable'}`,async()=>{
+    const f=fixture({INTERNAL_TOKEN:'logs=auto',MCP_GH_PAT:'primary-fixture'}),lines=[];
+    if(token==='reserve' && limited)f.env.RESERVE_PAT='reserve-fixture';
+    const extras={internalToken:()=>f.env.INTERNAL_TOKEN,ruleFor:()=>({repo:next,token,only:true}),
+      useNamed:()=>({problem:'private-fixture',rateLimited:limited})};
+    const pool=makeTokenPool({primary:f.env.MCP_GH_PAT,reservePat:f.env.RESERVE_PAT,extras,env:f.env});
+    if(limited && ['main','reserve'].includes(token))
+      pool.observe(token==='main'?'primary':'reserve_pat',{'x-ratelimit-remaining':'0'},403,'');
+    const sources=storageProofSources(pool,extras,f.env,async()=>Response.json(f.repos.get(next)));
+    const live=makeRollover({env:f.env,admin:f.admin,control:f.control,credential:()=>f.admin,...sources,
+      log:(...parts)=>lines.push(parts.join(' '))});
+    assert.equal(await live.rotate(source),false);
+    const kind=(['main','reserve'].includes(token)?'repository rule ':'extra token ')+token;
+    const reason=limited?'rate limited':'no access';
+    assert.equal(live.stats().error,`Storage rollover failed; writer check failed: ${kind} - ${reason}`);
+    assert.ok(lines.at(-1).endsWith(`failed=${kind}:${reason}`));
+    assert.doesNotMatch(lines.join(' '),/fixture/);
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),source);assert.deepEqual(f.creates,['art-3']);
+  });
+}
+
+for(const app of [false,true])for(const mode of ['deployment push','deployment blob','role name']) {
+  test(`${mode} mismatch: ${app?'App group aborts':'PAT only skips'}`,async()=>{
+    const f=fixture(app?{...appEnv,INTERNAL_TOKEN:'logs=user'}:{});
+    const existing='me/art-2',nameMismatch=mode==='role name';
+    if(nameMismatch)f.repos.set(existing,{...f.repos.get(source),full_name:existing,size:1});
+    const admin=async(method,url,body,opts)=>{
+      if(url===`/repos/${next}/git/blobs`)return {status:201,data:{sha:'wrong'}};
+      const r=await f.admin(method,url,body,opts);
+      if(!nameMismatch && url===`/repos/${next}` && r.data)
+        return {data:{...r.data,permissions:mode==='deployment push'?{push:false}:{}}};
+      return r;
+    };
+    const userPat=async(method,url)=>url===`/repos/${existing}`?
+      {data:{...f.repos.get(existing),full_name:'me/different'}}:f.admin(method,url);
+    const live=makeRollover({env:f.env,admin,control:f.control,credential:()=>f.admin,userPat,probePause:async()=>{}});
+    assert.equal(await live.rotate(source),!app);
+    assert.deepEqual(f.creates,nameMismatch?(app?[]:['art-3']):(app?['art-3']:['art-3','art-4']));
+    assert.equal(f.vars.get('LOG_KEEP_REPO'),app?source:nameMismatch?next:'me/art-4');
+    if(app)assert.match(live.stats().error,/user PAT - (wrong probe result|no write access)/);
+    else assert.equal(live.stats().error,null);
+  });
+}
+
+test('a role PAT name mismatch on a newly created repo still aborts',async()=>{
+  const f=fixture();
+  const live=makeRollover({env:f.env,admin:f.admin,control:f.control,credential:()=>f.admin,
+    userPat:async()=>({data:{...f.repos.get(next),full_name:'me/different'}})});
+  assert.equal(await live.rotate(source),false);assert.deepEqual(f.creates,['art-3']);
+  assert.match(live.stats().error,/user PAT - wrong probe result/);
+  assert.equal(f.vars.get('LOG_KEEP_REPO'),source);
+});
