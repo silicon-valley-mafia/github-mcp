@@ -58,6 +58,18 @@ test('failed or inconsistent remote verification refuses the push',async()=>{
   await assert.rejects(defaultMergeBase(async()=>({code:128}),main),/cannot verify remote/);
 });
 
+test('transfer verifies its private ref and computes the merge base with the outgoing commit',async()=>{
+  const calls=[], ref='refs/mcp/verified-target';
+  const replies=[ok(`${main}\tHEAD\n`),ok(''),ok(main),ok(main)];
+  const run=async args=>{calls.push(args);return replies.shift();};
+  const evidence=await remotePushBase(run,'copy',async()=>null,ref);
+  assert.deepEqual(evidence,{tip:null,base:main});
+  assert.equal(calls[1].at(-1),`+HEAD:${ref}`);
+  assert.equal(calls[2].at(-1),`${ref}^{commit}`);
+  assert.equal(await defaultMergeBase(run,main,target),main);
+  assert.deepEqual(calls[3],['merge-base',main,target]);
+});
+
 test('nested metadata aliases are refused by custom, official and staged file paths',async()=>{
   const guard=makeOfficialWriteGuard(assert.fail,{checked:0,refused:0});
   for(const part of ['.git','.GIT.','.git ', 'Git~1']) {

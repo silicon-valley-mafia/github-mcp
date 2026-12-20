@@ -106,6 +106,7 @@ test("G8 git_push / git_branch_transfer: guarded or workflow changes already on 
       await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "r", branch: "main" }), re, br);
       // An existing non-default tip is not an allowed base for a new ref.
       const fresh=`new-${br}`;
+      await assert.rejects(g.tools.git_branch_transfer({owner:'me',repo:'r',source_repo:'r',source_branch:br,branch:fresh}),re);
       await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:fresh}),re);
       assert.equal(Gt(dir,'--git-dir',bare,'branch','--list',fresh),'');
       const file=br==='wfb'?'.github/workflows/x.yml':'runner/run.sh';
