@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker, { _resetMemory } from '../src/index.js';
 import { restoreState } from '../src/backups.js';
+import { publisher, bookOptions } from './book-fixture.mjs';
 
 const A='a'.repeat(16), B='b'.repeat(16), C='c'.repeat(16);
 function fixture(rows,paused,admin=true) {
@@ -72,8 +73,37 @@ test('F1 identical effective import leaves stored bytes, history, timestamps and
   const f=fixture({[A]:{tier:'read-only',enabled:true,extra_server_field:'keep'}});
   const before=[...f.m];
   const r=await f.send({[A]:{tier:'read-only'}});
-  assert.deepEqual(r,{ok:true,imported:1,changed:0,snapshot:null});
+  assert.deepEqual(r,{ok:true,accepted:true,published:true,publish_pending:false,imported:1,changed:0,snapshot:null});
   assert.deepEqual(f.writes,[]);assert.deepEqual([...f.m],before);
+});
+
+test('W2-06 an accepted Book import remains pending across no-op imports until its revision publishes', bookOptions, async t => {
+  const {env, send, m} = fixture({[A]:{tier:'full'}});
+  const {book} = publisher(t, env.STATE);
+  const seed = await book.seed(m.get('profiles'));
+  assert.ok((await book.setMode('book', seed.digest)).ok);
+  Object.assign(env, {POLICY_COPY:'on', POLICY_FOLLOW:'on', POLICY_BOOK:{idFromName:v=>v, get:()=>book}});
+  const put = env.STATE.put;
+  env.STATE.put = async (k,v) => { if (k === 'profiles') throw Error('offline'); return put(k,v); };
+  const input = {[A]:{tier:'read-only'}};
+  const first = await send(input);
+  assert.deepEqual([first.accepted, first.published, first.publish_pending], [true, false, true]);
+  const unchanged = await send(input);
+  assert.equal(unchanged.changed, 0);
+  assert.equal(unchanged.publish_pending, true);
+  env.STATE.put = put;
+  const check = async publication_id => {
+    const response = await worker.fetch(new Request('https://fixture.invalid/admin/control', {
+      method:'POST', headers:{'content-type':'application/json','x-runner-key':env.RUNNER_KEY},
+      body:JSON.stringify({action:'import_profiles_status', publication_id})
+    }), env, {waitUntil(){}});
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  const status = await check(first.publication_id);
+  assert.equal(status.published, true);
+  assert.equal(status.publish_pending, false);
+  assert.equal((await check('0'.repeat(64))).published, false);
 });
 
 test('F1 validates all rows before writes, including malformed maps and mixed valid and invalid rows',async()=>{

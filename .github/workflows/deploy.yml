@@ -296,12 +296,8 @@ jobs:
           # Config-file route for connection permissions (docs/OWNER-SETUP.md section 5). Listed connections are set on
           # every deploy; the admin page can still change them until the next deploy.
           if [ -z "$PROFILES_CONFIG" ]; then echo "PROFILES_CONFIG not set: permissions are managed on the admin page only"; exit 0; fi
-          printf '%s' "$PROFILES_CONFIG" | jq -e '.connections | type == "object"' > /dev/null || { echo "PROFILES_CONFIG is not JSON with a connections object"; exit 1; }
-          printf '%s' "$PROFILES_CONFIG" | jq '{action: "import_profiles", config: .}' > imp.json
-          r=$(curl -sS -X POST "$WORKER_URL/admin/control" -H "x-runner-key: $RUNNER_KEY" -H 'content-type: application/json' --data @imp.json)
-          rm -f imp.json
-          echo "$r" | jq '{ok, imported, error}'
-          [ "$(echo "$r" | jq -r '.ok')" = "true" ]
+          # Check publish_pending against this import only; warn in GITHUB_STEP_SUMMARY if still unconfirmed.
+          node scripts/deploy-profiles.mjs
       - name: "Apply runtime settings (variables DEFAULT_TIER, PROFILES, AUDIT, MCP_ALLOWED_ORIGINS)"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
