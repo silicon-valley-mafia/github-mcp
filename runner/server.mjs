@@ -64,7 +64,7 @@ export function storageProofSources(pool,extras,env,fetchImpl=fetch) {
         ![selected.token,env.MCP_GH_PAT,env.RESERVE_PAT,env.AUDIT_LOG_TOKEN].some(t=>t && (t===name || (name.length>=6 && t.startsWith(name))));
       const kind=rule?.error && ['main','reserve'].includes(name)?'repository rule '+name:
         safe?'extra token '+name:'extra token';
-      if(rule?.error || !selected.token)return {kind,denied:true};
+      if(rule?.error || !selected.token)return {kind,denied:true,rateLimited:rule?.rateLimited===true};
       return {kind,client:fixed(selected.token,fetchImpl)};
     },{inherit:false}),
     appLimited:()=>pool.storageAppLimited?.()===true,

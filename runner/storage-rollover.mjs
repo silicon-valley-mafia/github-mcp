@@ -68,7 +68,7 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
     return r;
   };
   const validate=(d,pat=false)=>{
-    if(!d || !eq(d.full_name,full))fail('wrong probe result');
+    if(!d || !eq(d.full_name,full))fail('wrong probe result',pat && !!d?.full_name);
     if(!d.private || d.visibility!=='private')fail('repo not private',pat);
     if(!isPrivateRepo(full,d))fail('no access',pat);
   };
@@ -115,7 +115,7 @@ async function writerAccess(full,writers,{pause,log,branch,appLimited}) {
         } finally {signal.removeEventListener('abort',abort);}
         if(!writer)continue;
         kind=writer.kind;
-        if(writer.denied)fail('no access');
+        if(writer.denied)fail(writer.rateLimited?'rate limited':'no access');
       }
       let client=writer.client,data;
       const meta=writer.pin?null:writer.metadata??await request(client,'GET',path);
@@ -327,14 +327,17 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},now=Dat
           const listing=await admin('GET',`/repos/${full}/contents`,undefined,{allow:[404]});
           if(!Array.isArray(listing.data)||listing.data.length!==1||
             listing.data.some(x=>x.type!=='file'||!/^readme(\.md)?$/i.test(x.name)))continue;
-          // Reuse the candidate read. Only existing PAT-only candidates can be skipped.
+          // The deployment PAT screens even a new candidate. Role PATs can
+          // reject an existing candidate, but must not trigger repeated creation.
           const checks=group.map(role=>[role,writersFor(role)]);
           const hasApp=checks.some(([,writers])=>writers.some(w=>w.pin));
+          let screening=true;
           try {
             await writerAccess(full,[{kind:'user PAT',client:admin,metadata:{data:d}}],{pause:probePause,log});
+            screening=false;
             for(const [role,writers] of checks)await verifyWriter(role,full,true,writers);
           } catch(e) {
-            if(hasApp || r.status===201 || !(e instanceof WriterFailure && e.skipCandidate))throw e;
+            if(hasApp || (!screening && r.status===201) || !(e instanceof WriterFailure && e.skipCandidate))throw e;
             lastSkipped=e;
             continue;
           }

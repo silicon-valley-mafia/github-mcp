@@ -274,18 +274,25 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     if (tokenChoice() !== "auto" || hardInternal() || !extras || !extras.ruleFor) return null;
     const rule = extras.ruleFor(owner, repo);
     if (!rule) return null;
-    let s = null, problem = null;
+    let s = null, problem = null, rateLimited = false;
     if (rule.token === "main") { s = mainIfUsable(); if (!s) problem = tokenAccess().main ? "the main token has no calls left this hour" : "this connection may not use the main token"; }
     else if (rule.token === "reserve") { s = reserveIfUsable(); if (!s) problem = !tokenAccess().reserve ? "this connection may not use the reserve" : "the reserve GitHub App is not set up, switched off or out of calls"; }
     else {
       const ex = extras.useNamed({ name: rule.token, owner, repo, write });
       if (ex && ex.token) { bump("rules", `${rule.token}`); return { name: ex.name, token: ex.token }; }
       problem = ex && ex.problem;
+      rateLimited = ex?.rateLimited === true;
     }
     if (s) { bump("rules", rule.token); return { name: s.name, token: s.token, src: s }; }
     bump("rules", `${rule.token}:${rule.only ? "refused" : "fallback"}`);
     if (!rule.only) return null;
-    return { error: `REPO_TOKEN_RULE: the rule "${ruleText(rule)}" allows only that token for ${owner}/${repo}, and ${problem || "it cannot do this call now"} (admin page -> Extra GitHub tokens -> Token rules per repository). Nothing was sent to GitHub.` };
+    // A disabled, missing or expired source is not evidence of quota exhaustion.
+    const t = now();
+    const exhausted = x => x.enabled && !!x.token && (x.kind !== 'app' || x.expiresAt - t > 60000) &&
+      (x.remaining === 0 || x.exhaustedUntil > t);
+    if (rule.token === 'main') rateLimited = tokenAccess().main && exhausted(sources[0]);
+    if (rule.token === 'reserve') rateLimited = tokenAccess().reserve && switchAt() >= 0 && sources.slice(1).some(exhausted);
+    return { ...(rateLimited ? { rateLimited: true } : {}), error: `REPO_TOKEN_RULE: the rule "${ruleText(rule)}" allows only that token for ${owner}/${repo}, and ${problem || "it cannot do this call now"} (admin page -> Extra GitHub tokens -> Token rules per repository). Nothing was sent to GitHub.` };
   }
 
   // #152: the reserve an explicit "reserve" call uses: usable, most calls left (an exhausted one only if nothing else).

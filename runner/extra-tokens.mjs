@@ -528,7 +528,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const k = `${owner}/${repo}`.toLowerCase();
       if (!r) return { problem: `extra token "${name}" is not on this server` };
       if (!r.enabled || !r.login) return { problem: `extra token "${name}" is not working (${r.reason || "not checked yet"})` };
-      if (r.exhaustedUntil > now()) return { problem: `extra token "${name}" has no calls left this hour` };
+      if (r.exhaustedUntil > now()) return { rateLimited: true, problem: `extra token "${name}" has no calls left this hour` };
       if (!r.repos.has(k)) return { problem: `extra token "${name}" does not reach ${owner}/${repo}` };
       const ac = accessOf(r, k, write);
       if (ac.problem) return { problem: ac.problem };

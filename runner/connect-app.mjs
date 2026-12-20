@@ -164,7 +164,7 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
     if (!x) return { problem: `${login} has not installed the connect App (or it was not seen yet)` };
     if (!isApproved(x)) return { problem: `the installation of ${login} is not approved on the admin page` };
     if (!mayUse(name)) return { problem: `this connection may not use "${name}"` };
-    if (x.exhaustedUntil > now()) return { problem: `"${name}" has no calls left this hour` };
+    if (x.exhaustedUntil > now()) return { rateLimited: true, problem: `"${name}" has no calls left this hour` };
     if (write && x.permissions.contents !== "write") return { problem: `${login} gave the App no write access to code` };
     if (!x.reposAt) return { problem: `"${name}": repository list not loaded yet (${x.reason || "try again in a minute"})` };
     if (!x.repos.has(`${o}/${String(repo || "").toLowerCase()}`)) return { problem: `${login} did not give the App access to ${owner}/${repo}` };
