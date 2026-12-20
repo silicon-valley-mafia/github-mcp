@@ -273,6 +273,36 @@ function fixture() {
   return { dir, bare, seed, g };
 }
 
+test('real git: merge-only workflow on a tag is refused before publishing either ref', {skip:!hasGit}, async t=>{
+  const {dir,bare,g}=fixture();
+  t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(dir,'sessions',session_id,'w');
+  G(work,'checkout','-b','side');
+  fs.writeFileSync(path.join(work,'ordinary.txt'),'side');
+  G(work,'add','-A');G(work,'commit','-m','side');
+  G(work,'checkout','main');G(work,'merge','--no-ff','--no-commit','side');
+  fs.mkdirSync(path.join(work,'.github','workflows'),{recursive:true});
+  fs.writeFileSync(path.join(work,'.github','workflows','merge.yml'),'fixture');
+  G(work,'add','-A');G(work,'commit','-m','merge');
+  G(work,'tag','-a','merge-only','-m','tagged merge');
+  G(work,'reset','--hard','HEAD^1');
+  await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:'clean',tags:['merge-only']}),/tag merge-only.*workflow files are off limits/);
+  assert.equal(G(dir,'--git-dir',bare,'tag','--list','merge-only'),'');
+  assert.equal(G(dir,'--git-dir',bare,'branch','--list','clean'),'');
+});
+
+test('real git: orphan history receives full-tree workflow check', {skip:!hasGit}, async t=>{
+  const {dir,g}=fixture();
+  t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(dir,'sessions',session_id,'w');
+  G(work,'checkout','--orphan','unrelated');
+  await g.tools.git_session_write({session_id,files:[{path:'.github/workflows/orphan.yml',text:'fixture'}]});
+  G(work,'add','-A');G(work,'commit','-m','independent root');
+  await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:'unrelated'}),/workflow files are off limits/);
+});
+
 test("real git: exec bit + annotated tag + push; workflow commit refused; stale push rejected", { skip: !hasGit && "git not installed" }, async () => {
   const { dir, bare, seed, g } = fixture();
   const { session_id, branch } = await g.tools.git_session_open({ owner: "me", repo: "r" });
