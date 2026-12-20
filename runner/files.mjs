@@ -15,7 +15,7 @@ import { checkUploadPiece } from "./upload-store.mjs";
 
 export const MAX_FILE = 100_000_000;
 const PUT_RE = /^\/files\/([0-9a-f]{32})$/;
-const BLOB_RE = /^\/files\/blob\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9_-][A-Za-z0-9._-]{0,99})\/([0-9a-f]{40})$/;
+const BLOB_RE = /^\/files\/blob\/([A-Za-z0-9-]{1,39})\/((?!\.{1,2}\/)[A-Za-z0-9._-]{1,100})\/([0-9a-f]{40})$/;
 
 export function withFiles(inner, { root, keyOk, fetchBlob, ownerAllowed = () => true, hooks = {}, env = process.env }) {
   const stats = { uploads: 0, upload_bytes: 0, upload_refused: 0, downloads: 0 };

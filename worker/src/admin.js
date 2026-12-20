@@ -805,7 +805,16 @@ async function handleAdminLocked(request, env, path, deps) {
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
   if (foreignAdminWrite(request)) return originRefusal();
   // Validate once before handlers with their own catch blocks (including logout).
-  const postBody = request.method === 'POST' ? await readBody(request) : null;
+  let postBody = null;
+  if (request.method === 'POST') {
+    try { postBody = await readBody(request); }
+    catch (error) {
+      // These handlers own the shadow_only response. Null is invalid for all
+      // three; keep size failures as 413 and never substitute an empty save.
+      if (!(error instanceof AdminBodyError) || error.message === 'too large' || !timedAdminOn(env) ||
+          ![TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH].includes(path)) throw error;
+    }
+  }
   if (path === '/admin/manifest-post' && request.method === 'GET') return manifestHandoff();
   if(path==='/admin/api/pc-fallback') {
     if(env.PC_PROVIDER!=='on')return notFound();

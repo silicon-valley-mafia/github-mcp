@@ -79,12 +79,12 @@ test("PUT respects the upload limits (UPLOAD_MAX_OPEN)", async () => {
   assert.equal(r.status, 507); assert.match(r.json().error, /UPLOAD_MAX_OPEN/);
   assert.equal(fs.existsSync(path.join(root, ID)), false);
 });
-test('blob path rejects leading dots before fetch and failures hide private details',async t=>{
+test('blob path rejects dot segments before fetch and failures hide private details',async t=>{
   let calls=0;
   const {h,root}=setup({fetchBlob:async()=>{calls++;throw Error('private-path');}});
   t.after(()=>fs.rmSync(root,{recursive:true,force:true}));
   const get=async name=>{const r=res(); await h(req('GET',`/files/blob/o/${name}/${'a'.repeat(40)}`),r);return r;};
-  for(const name of ['.','..','.hidden','%2e%2e']) assert.equal((await get(name)).status,400);
+  for(const name of ['.','..','%2e%2e']) assert.equal((await get(name)).status,400);
   assert.equal(calls,0);
   const r=await get('valid.repo');
   assert.equal(r.status,502); assert.equal(r.json().error,'could not fetch blob');
@@ -100,6 +100,11 @@ test("GET blob streams; owner check; other paths and methods pass through", asyn
   const r = res();
   await h(req("GET", `/files/blob/o/r.x/${sha}`), r);
   assert.equal(r.status, 200); assert.equal(r.text(), `o/r.x/${sha}`);
+  for (const repo of ['.github','.hidden','...']) {
+    const response=res();
+    await h(req('GET',`/files/blob/o/${repo}/${sha}`),response);
+    assert.equal(response.status,200); assert.equal(response.text(),`o/${repo}/${sha}`);
+  }
   const r2 = res();
   await h(req("GET", `/files/blob/evil/r/${sha}`), r2);
   assert.equal(r2.status, 403);
