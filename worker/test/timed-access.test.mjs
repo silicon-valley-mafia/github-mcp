@@ -2080,7 +2080,7 @@ async function bundleInputs(entry) {
 // timed-classic.js (the seed translates classic rows itself); timed-shadow-do.js is its ONLY importer.
 const base = (p) => nodePath.basename(p);
 const CHAIN = [["worker-entry.js", "timed-shadow-entry.js"], ["timed-shadow-entry.js", "timed-shadow-do.js"], ["timed-shadow-do.js", "timed-access.js"], ["timed-shadow-do.js", "timed-classic.js"]];
-const OUT_ALLOWED = { "timed-shadow-entry.js": ["timed-shadow-do.js"], "timed-shadow-do.js": ["timed-access.js", "timed-classic.js"] };
+const OUT_ALLOWED = { "timed-shadow-entry.js": ["timed-shadow-do.js"], "timed-shadow-do.js": ["timed-access.js", "timed-classic.js", "timed-reconcile.js"] };
 function wiringProblems(inputs, entry = "src/worker-entry.js") {
   const bad = [];
   const files = Object.keys(inputs);
@@ -2109,6 +2109,12 @@ function wiringProblems(inputs, entry = "src/worker-entry.js") {
   // 3f-2: ... and timed-tap.js (the sampled tap, off by default), which itself imports only timed-mirror.js
   else if (edges("src/index.js").some((e) => /^timed-/.test(base(e.path)) && !["timed-mirror.js", "timed-tap.js"].includes(base(e.path)))) bad.push("index.js imports a timed module");
   for (const f of find("timed-tap.js")) if (edges(f).some((e) => base(e.path) !== "timed-mirror.js")) bad.push("timed-tap.js imports " + JSON.stringify(edges(f).map((e) => e.path)));
+  // The shared outcome classifier must remain a leaf, reachable only from admin and the shadow object.
+  for (const f of find("timed-reconcile.js")) {
+    if (inputs[f].imports.length) bad.push("timed-reconcile.js must not import anything");
+    const callers = importers("timed-reconcile.js").map(base).sort();
+    if (callers.join(",") !== "timed-admin.js,timed-shadow-do.js") bad.push("timed-reconcile.js imported by " + callers);
+  }
   // ... and timed-mirror.js imports nothing, so it cannot reach the model, the classic translation or the object
   for (const f of find("timed-mirror.js")) if ((inputs[f].imports || []).length) bad.push("timed-mirror.js imports " + JSON.stringify(inputs[f].imports.map((e) => e.path)));
   return bad;
@@ -2134,7 +2140,7 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
   // (3e-2: timed-admin.js imports the classic TRANSLATION, so timed-classic.js is in this bundle too; the model
   //  timed-access.js and the object timed-shadow-do.js / timed-shadow-entry.js still are not)
   // (3f-2: and timed-tap.js, the sampled tap: it imports only timed-mirror.js - asserted in wiringProblems)
-  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js" && n !== "timed-admin.js" && n !== "timed-classic.js" && n !== "timed-tap.js");
+  const timedInIdx = idxNames.filter((n) => /^timed-/.test(n) && n !== "timed-mirror.js" && n !== "timed-admin.js" && n !== "timed-classic.js" && n !== "timed-reconcile.js" && n !== "timed-tap.js");
   assert.equal(timedInIdx.length, 0, timedInIdx.join(","));
   // only timed-mirror.js (the one 3d call site, imports nothing) names the binding; only the chain files name the model /
   // classic translation / object modules
@@ -2148,9 +2154,9 @@ test("3b-2 bound, not called: the wrangler bundle reaches the shadow modules onl
     if (base(f) !== "timed-mirror.js") assert.doesNotMatch(t, /\bTIMED_SHADOW\b/, f);
     if (!/^timed-/.test(base(f)) && base(f) !== "worker-entry.js") assert.doesNotMatch(t, /timed-(access|classic|shadow)/, f);
   }
-  // 3e: timed-admin.js is in the Worker bundle, so its imports are pinned: timed-mirror.js and classic's own modules only
+  // 3e: timed-admin.js is in the Worker bundle, so its imports are pinned: mirror, classic modules and the pure outcome classifier only
   const adminImports = [...codeOnly(fs.readFileSync(nodePath.join(srcDir, "timed-admin.js"), "utf8")).matchAll(/^\s*import\b[^;]*?from\s+"([^"]+)"/gm)].map((m) => m[1]).sort();
-  assert.deepEqual(adminImports, ["./profiles.js", "./runner-settings.js", "./timed-classic.js", "./timed-mirror.js"]);
+  assert.deepEqual(adminImports, ["./profiles.js", "./runner-settings.js", "./timed-classic.js", "./timed-mirror.js", "./timed-reconcile.js"]);
   assert.doesNotMatch(codeOnly(fs.readFileSync(nodePath.join(srcDir, "timed-admin.js"), "utf8")), /\bimport\(/, "no dynamic import");
   // negative controls: the same check SEES an extra route to the model or to the classic translation
   const dir = fs.mkdtempSync(nodePath.join(WORKER_DIR, "test", ".ctl-"));

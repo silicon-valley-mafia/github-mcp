@@ -12,7 +12,8 @@
 //   - classic is only READ (the permissions document); no classic write, no KV write, no shadow write
 import { mirrorOn, shadowStub, RECON_DELETES_KEY, RECON_OAUTH_KEY, RECON_PENDING_KEY, OBSERVE_KINDS, OBSERVE_REASONS } from "./timed-mirror.js";
 import { loadProfiles, profileFor, TIERS } from "./profiles.js";
-import { reconcileOutcome, translateRow, COPIED_FIELDS } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)
+import { reconcileOutcome } from "./timed-reconcile.js";
+import { translateRow, COPIED_FIELDS } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)
 import { parseRunnerSetting, TIMED_MIRROR_SETTINGS } from "./runner-settings.js";
 
 export const TIMED_STATUS_PATH = "/admin/api/timed-shadow/status";

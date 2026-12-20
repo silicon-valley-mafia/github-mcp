@@ -22,7 +22,8 @@
 // A replay (the request id already has a receipt) is answered READ-ONLY. Every other command also compacts at most
 // COMPACT_BATCH expired receipts (oldest first, via the index) into tombstones, keeping receipts of active grants.
 import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS, permissionKey, fingerprint } from "./timed-access.js";
-import { reconcileOutcome, translateRow, inheritsTier, retierProfile, CLASSIC_TIERS as TIERS_OK } from "./timed-classic.js";
+import { reconcileOutcome } from "./timed-reconcile.js";
+import { translateRow, inheritsTier, retierProfile, CLASSIC_TIERS as TIERS_OK } from "./timed-classic.js";
 const SEED_RID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CONN_ID = /^[a-f0-9]{16}$/;
 
