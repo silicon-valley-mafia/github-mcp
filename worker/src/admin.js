@@ -800,7 +800,7 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path.startsWith(policyPath)) {
     const action = path.slice(policyPath.length);
-    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear'].includes(action)) {
+    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear','reconcile'].includes(action)) {
       try {
         const result=await policyControl(env,action,await readBody(request),clientKeys);
         return j(result,result.ok?200:409);
