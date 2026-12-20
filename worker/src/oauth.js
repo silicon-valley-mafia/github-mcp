@@ -16,7 +16,7 @@
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 // Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
-import { guard, clientIp, withStateLock } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock, safeEqual } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, bookBase, replayPolicy, pendingPrefix, queueRegistration } from './policy-writer.js';
 import { keyId, loadProfiles, loadForWrite, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
@@ -88,7 +88,7 @@ function json(obj, status = 200, extra = {}) {
 const oauthError = (error, description, status = 400, extra = {}) => json({ error, error_description: description }, status, extra);
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const PAGE_HEADERS = { "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY",
-  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; frame-ancestors 'none'; base-uri 'none'",
+  "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
   "referrer-policy": "no-referrer", "x-content-type-options": "nosniff" };
 function htmlPage(title, body, status = 200) {
   return new Response(`<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">` +
@@ -187,7 +187,7 @@ async function resolveClient(env, clientId) {
   if (id.startsWith("gmc.")) {
     const c = await verify(env, "gmc", id);
     if (!c || !Array.isArray(c.r)) return { error: "unknown client_id (registered with another key? register again)" };
-    return { id, name: String(c.n || "unnamed app"), uris: c.r, method: AUTH_METHODS.includes(c.m) ? c.m : "none", kind: "dcr" };
+    return { id, name: String(c.n || "unnamed app"), uris: c.r, method: AUTH_METHODS.includes(c.m) ? c.m : "none", kind: "dcr", registeredAt: c.t };
   }
   if (/^https:\/\//i.test(id)) return cimdClient(id);
   return { error: "unknown client_id" };
@@ -285,11 +285,11 @@ function redirectWith(uri, params) {
 }
 
 function consentPage(q, req, o, error) {
-  let host = q.ru;
-  try { const u = new URL(q.ru); host = u.host || u.protocol; } catch {}
+  const registered = q.registeredAt ? ` Registered ${esc(new Date(q.registeredAt).toISOString())}.` : '';
   return htmlPage("Connect an app to custom GitHub MCP",
     `<div class="box"><p><b>${esc(q.n)}</b> wants to use the custom GitHub MCP at <b>${esc(new URL(o).host)}</b>.</p>` +
-    `<p class="muted">After approval you are sent back to: ${esc(host)}</p>` +
+    `<p>App name not verified. The app supplied this name.${registered}</p>` +
+    `<p>Check the full return address before approving:<br><bdi dir="ltr" style="overflow-wrap:anywhere">${esc(q.ru)}</bdi></p>` +
     `<p>The new connection starts with the <b>default permissions</b> (read-only unless the owner changed them). ` +
     `The owner can widen, narrow or switch it off on the admin page, where it shows as "OAuth: ${esc(q.n)}".</p>` +
     (error ? `<p class="err">${esc(error)}</p>` : "") +
@@ -309,13 +309,14 @@ async function authorizeGet(request, env) {
   if (!ru || !client.uris.some((r) => redirectMatches(r, ru))) {
     return htmlPage("Cannot connect", `<p class="err">redirect_uri is missing or not registered for this app.</p>`, 400);
   }
-  const back = (error, description) => redirectWith(ru, { error, error_description: description, state: p.state, iss: o });
-  if (p.response_type !== "code") return back("unsupported_response_type", "only response_type=code");
+  // Registration is open: a registered callback is not permission to navigate there.
+  const problem = (error, description) => htmlPage('Cannot connect', `<p class="err">${esc(error)}: ${esc(description)}</p>`, 400);
+  if (p.response_type !== "code") return problem("unsupported_response_type", "only response_type=code");
   if (!p.code_challenge || p.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(p.code_challenge)) {
-    return back("invalid_request", "PKCE with code_challenge_method=S256 is required");
+    return problem("invalid_request", "PKCE with code_challenge_method=S256 is required");
   }
-  if (p.resource && !sameResource(p.resource, o)) return back("invalid_target", `resource must be ${resourceOf(o)}`);
-  const q = { c: client.id, n: client.name, ru, implicitRedirect: p.redirect_uri === undefined, ch: p.code_challenge, st: p.state || "", exp: Date.now() + CONSENT_TTL_MS };
+  if (p.resource && !sameResource(p.resource, o)) return problem("invalid_target", `resource must be ${resourceOf(o)}`);
+  const q = { c: client.id, n: client.name, registeredAt: client.registeredAt, ru, implicitRedirect: p.redirect_uri === undefined, ch: p.code_challenge, st: p.state || "", exp: Date.now() + CONSENT_TTL_MS };
   return consentPage(q, await sign(env, "gmq", q), o);
 }
 
@@ -324,7 +325,7 @@ async function authorizePost(request, env) {
   const f = await readForm(request);
   const q = await verify(env, "gmq", f.req);
   if (!q) return htmlPage("Cannot connect", `<p class="err">This approval page expired. Start the connection again from the app.</p>`, 400);
-  if (f.decision !== "approve") return redirectWith(q.ru, { error: "access_denied", error_description: "the owner denied the request", state: q.st, iss: o });
+  if (f.decision !== 'approve') return htmlPage('Access denied', '<p>access_denied: No connection was authorized. You can close this page.</p>', 403);
   if (!env.ADMIN_MASTER_PASSWORD) {
     return htmlPage("Cannot connect", `<p class="err">Approving needs the owner's master password, and the secret ADMIN_MASTER_PASSWORD is not set (docs/OWNER-SETUP.md).</p>`, 503);
   }
@@ -332,18 +333,29 @@ async function authorizePost(request, env) {
   // no longer lock the owner out
   const ip = clientIp(request);
   const lock = await guard.check(env, "oauth", ip);
-  if (lock.locked) {
+  if (lock.locked && !lock.all) {
     return htmlPage("Try again later", `<p class="err">Too many wrong passwords. Approval is locked for about ${Math.max(1, Math.ceil(lock.retry_ms / 60000))} minutes.</p>`, 429);
   }
   const pw = String(f.password || "");
-  const ok = !!pw && hex(await crypto.subtle.digest("SHA-256", enc.encode(pw))) === hex(await crypto.subtle.digest("SHA-256", enc.encode(String(env.ADMIN_MASTER_PASSWORD))));
+  const ok = await safeEqual(pw, String(env.ADMIN_MASTER_PASSWORD));
   if (!ok) {
     const r = await guard.fail(env, "oauth", ip);
+    if (lock.all) return htmlPage('Try again later', '<p>Too many failed approvals. Try again later.</p>', 429);
     return consentPage(q, f.req, o, `Wrong password (${r.left} tries left before a 15-minute lock).`);
   }
   if (lock.left < FAIL_MAX) await guard.clear(env, "oauth", ip); // a right password clears earlier misses
   const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, implicitRedirect: q.implicitRedirect, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
-  return redirectWith(q.ru, { code, state: q.st, iss: o });
+  const approved = redirectWith(q.ru, { code, state: q.st, iss: o });
+  // Some browsers apply form-action to redirects too. End the form submission
+  // locally, then navigate from a fresh document only after successful approval.
+  if (request.headers.get('sec-fetch-mode') === 'navigate' || request.headers.get('accept')?.includes('text/html')) {
+    const nonce = randomHex(16);
+    const page = htmlPage('Connection approved', `<p><a id="callback" href="${esc(approved.headers.get('location'))}">Return to the app</a></p>` +
+      `<script nonce="${nonce}">location.replace(document.getElementById('callback').href)</script>`);
+    page.headers.set('content-security-policy', `${PAGE_HEADERS['content-security-policy']}; script-src 'nonce-${nonce}'`);
+    return page;
+  }
+  return approved;
 }
 
 // Client authentication at /token and /revoke: public clients send only client_id; DCR clients registered with a
@@ -363,7 +375,7 @@ async function authClient(request, env, f) {
   if (client.error) return { error: client.error };
   if (client.method !== "none") {
     const want = await clientSecretFor(env, client.id);
-    if (!secret || hex(await crypto.subtle.digest("SHA-256", enc.encode(String(secret)))) !== hex(await crypto.subtle.digest("SHA-256", enc.encode(want)))) {
+    if (!secret || !(await safeEqual(String(secret), want))) {
       return { error: "client authentication failed" };
     }
   }

@@ -13,6 +13,15 @@
 
 import { evApply } from "./admin-events.js"; // the admin-event queue: pure steps, applied one at a time
 
+// Compare fixed-size digests without an early exit on the first unequal byte.
+export async function safeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a || !b) return false;
+  const hash = async value => new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(value)));
+  const [x,y] = await Promise.all([hash(a),hash(b)]);
+  let d = 0;
+  for (let i=0; i<x.length; i++) d |= x[i] ^ y[i];
+  return d === 0;
+}
 export const FAIL_WINDOW_MS = 15 * 60000;
 export const FAIL_MAX = 5; // per address
 export const FAIL_MAX_ALL = 50; // all addresses together (a wide attack still stops, but needs 10x more tries)
