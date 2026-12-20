@@ -85,10 +85,19 @@ test("page helpers: empty / bad values mean 'never' and never throw", async () =
   assert.equal(h.localToIso("junk"), null);
 });
 
-test("save sends localToIso(picker) and 'never' clears the picker without saving", async () => {
-  const html = await pageHtml();
-  assert.match(html, /expires_at:localToIso\(g\("expires_at"\)\.value\)/);
-  assert.match(html, /if\(a==="noexp"\)\{g\("expires_at"\)\.value="";return\}\nconst body=/);
+test('untouched expiry preserves exact ISO; explicit edit uses picker minutes; never clears', async () => {
+  const html=await pageHtml();
+  const line=html.split('\n').find(l=>l.startsWith('const readExpiry='));
+  const read=vm.runInNewContext(line+';readExpiry',{localToIso:helpers(html).localToIso});
+  const iso='2026-12-10T12:34:56.789Z';
+  const input={value:helpers(html).isoToLocal(iso)};
+  assert.equal(read(iso,input),iso);
+  assert.equal(read(undefined,input),'2026-12-10T12:34:00.000Z');
+  assert.equal(read(null,input),null);
+  assert.equal(read(undefined,{value:''}),null);
+  assert.ok(html.includes('expires_at:readExpiry(exactExpiry,g("expires_at"))'));
+  assert.ok(html.includes('if(a==="noexp"){exactExpiry=null;g("expires_at").value="";edited();return}'));
+  assert.ok(html.includes("if(ev.target.dataset.k==='expires_at')exactExpiry=undefined"));
 });
 
 test("the value the page sends is accepted by the API and shown back", async () => {
