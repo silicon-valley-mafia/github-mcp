@@ -841,18 +841,58 @@ try {
       step(label+' five roles, size, history and rollover',await panel.locator('button').count()===5 &&
         (await panel.innerText()).includes('801 MB · warn · Previous: me/other · Last rollover: 2023') &&
         await panel.evaluate(el=>el.scrollWidth<=el.clientWidth+1));
-      const before=admin.rotations.length;
-      cur={events:[],http:[],dialogs:[]};dialogMode='dismiss';await page.click(rotate);
-      step(label+' cancel',admin.rotations.length===before);
-      dialogMode='accept';await page.click(rotate);
-      step(label+' confirmed rotation',await until(async()=>admin.rotations.length===before+1 &&
-        (await page.innerText('#rpmsg')).includes('Rotation completed')));
-      await page.waitForSelector(rotate+':enabled');
+      for(const role of ['audit','logs','housekeeping','fetch_url','pc_inbox']) {
+        const button=page.locator(`[data-rotate="${role}"]`);
+        const repo=role==='pc_inbox'?'me/site':'me/'+role;
+        const before=admin.rotations.length;
+        cur={events:[],http:[],dialogs:[],sent:[]};
+        dialogMode='dismiss';await button.click();
+        step(label+' '+role+' cancel',cur.dialogs.length===1 && cur.dialogs[0].message.includes(repo) &&
+          !cur.sent.length && admin.rotations.length===before);
+        dialogMode='accept';await button.click();
+        // rpLoad replaces the disabled button after each POST. Wait for that refresh, not a previous success message.
+        await page.waitForSelector(`[data-rotate="${role}"]:enabled`);
+        const call=admin.rotations[before];
+        step(label+' '+role+' confirmed rotation',cur.dialogs.length===2 && cur.sent.join()==='POST /admin/api/repos' &&
+          admin.rotations.length===before+1 && call?.role===role && call.repo===repo &&
+          (await page.innerText('#rpmsg')).includes('Rotation completed. Runner handover requested.'));
+      }
       await page.fill('[data-rp="PC_INBOX_REPO"]','me/other');
       await page.click('[data-rpsave="PC_INBOX_REPO"]');
       step(label+' switch back',await until(async()=>admin.vars.get('PC_INBOX_REPO')==='me/other' &&
         admin.vars.get('PC_INBOX_REPO_OLD')==='me/site'));
       await page.waitForSelector('#rphand');
+      cur=null;
+    }
+    for(const [scenario,error] of [
+      ['changed','Repository changed. Refresh first.'],
+      ['unconfirmed','Rotation not confirmed. Refresh and check runner status and permissions.'],
+      ['pc','Rotate now requires a hosted Actions runner; PC_PROVIDER=on disables runner rotation.'],
+      ['pending','A storage change is pending. Refresh first.']
+    ]) {
+      const save=scenario==='pending';
+      admin.storageFixture(true,{confirm:scenario!=='unconfirmed',pending:save});
+      await openLogged('/admin/server');
+      await page.waitForSelector(rotate+(save?':disabled':':enabled'));
+      // Change the server behind a ready button to exercise the POST-time guards.
+      if(scenario==='changed')admin.vars.set('PC_INBOX_REPO','me/other');
+      if(scenario==='pc')admin.env.PC_PROVIDER='on';
+      const before=admin.rotations.length,vars=JSON.stringify([...admin.vars]);
+      cur={events:[],http:[],dialogs:[]};
+      if(save)await page.fill('[data-rp="PC_INBOX_REPO"]','me/other');
+      await page.click(save?'[data-rpsave="PC_INBOX_REPO"]':rotate);
+      const visible=await until(async()=>await page.isVisible('#rpmsg') && (await page.innerText('#rpmsg'))===error);
+      await Promise.all(cur.bodies||[]);
+      const denied=cur.http.filter(r=>r.method==='POST' && r.url==='/admin/api/repos');
+      const attempts=admin.rotations.slice(before);
+      step('Repos refusal: '+scenario,visible && denied.length===1 && denied[0].status===409 && denied[0].said===error &&
+        JSON.stringify([...admin.vars])===vars && (scenario==='unconfirmed'?
+          attempts.length===1 && attempts[0].role==='pc_inbox' && attempts[0].repo==='me/site':!attempts.length));
+      if(scenario==='pc') {
+        step('Repos PC provider disables every rotation with a reason',await until(async()=>
+          await page.locator('#rpstorage [data-rotate]:disabled').count()===5 && (await page.innerText('#rpstorage')).includes(error)));
+        delete admin.env.PC_PROVIDER;
+      }
       cur=null;
     }
     admin.storageFixture(false);

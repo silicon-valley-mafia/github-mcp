@@ -88,23 +88,33 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const realFetch = globalThis.fetch;
   const vars = new Map();
   const rotations=[];
-  function storageFixture(on) {
+  const {roles}=await import('../src/storage-roles.js');
+  function storageFixture(on,{confirm=true,pending=false}={}) {
     W._resetMemory();
+    delete env.WAKE_LOCK;
     if(!on) {
       m.delete('runner');delete env.RUNNER_VPC;
-      for(const k of ['LOG_KEEP_REPO','PC_INBOX_REPO','PC_INBOX_REPO_OLD'])vars.delete(k);
+      for(const k of [...Object.values(roles),'PC_INBOX_REPO_OLD'])vars.delete(k);
       return;
     }
-    vars.set('LOG_KEEP_REPO','me/site');
-    vars.set('PC_INBOX_REPO','me/site');
+    const active={};
+    for(const [role,key] of Object.entries(roles)) {
+      const repo=role==='pc_inbox'?'me/site':'me/'+role;
+      vars.set(key,repo);
+      active[role]={repo,old:[]};
+    }
     vars.set('PC_INBOX_REPO_OLD','me/other');
+    if(pending)env.WAKE_LOCK={idFromName:name=>name,get:()=>({fetch:async(url,init)=>
+      J(200,JSON.parse(init.body).op==='manual'?{lease:null}:{})})};
     m.set('runner',JSON.stringify({transport:'vpc',run_id:'123',at:Date.now()}));
     env.RUNNER_VPC={async fetch(url,init){
-      const repo=vars.get('PC_INBOX_REPO');
-      if(url.endsWith('/status'))return J(200,{storage:{roles:{pc_inbox:{repo,old:[]}},
-        repos:[{repo,size_mb:801,level:'warn'}],rollover:{lastByRole:{pc_inbox:{at:1700000000000}}}}});
-      if(url.endsWith('/storage/rotate') && init.headers['x-storage-role']==='pc_inbox' && init.headers['x-storage-repo']===repo) {
-        rotations.push(repo);return new Response(null,{status:204});
+      if(url.endsWith('/status'))return J(200,{storage:{roles:active,
+        repos:[{repo:'me/site',size_mb:801,level:'warn'}],rollover:{pending,lastByRole:{pc_inbox:{at:1700000000000}}}}});
+      if(url.endsWith('/storage/rotate')) {
+        const role=init.headers['x-storage-role'],repo=init.headers['x-storage-repo'];
+        rotations.push({role,repo});
+        const ok=confirm && init.method==='POST' && active[role]?.repo===repo && !!repo;
+        return new Response(null,{status:ok?204:409});
       }
       return new Response(null,{status:404});
     }};
