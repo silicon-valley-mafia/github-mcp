@@ -66,6 +66,7 @@ test('commit and verify both files before deleting; only 410 counts as expired',
   assert.equal(f.rows[0].bytes, zip.length);
   assert.equal(f.rows[1].logs, 'expired');
   assert.deepEqual(result.logs_missing, [1]);
+  assert.deepEqual(result.errored, []);
   assert.equal(result.errors.length, 0);
 });
 test('size includes ZIP headers and strict boundary; no overwrite', async () => {
@@ -207,10 +208,25 @@ test('logs_artifacts verifies before deleting artifacts or logs; repeat uses man
 test('invalid or truncated downloads retain source; permission failure throws immediately', async () => {
   for (const body of [Buffer.from('not a zip'), zip.subarray(0, -1)]) {
     const f = fake({ body });
-    assert.equal((await f.clean()).deleted_runs, 0);
+    const result = await f.clean();
+    assert.equal(result.deleted_runs, 0);
+    assert.deepEqual(result.errored, [3,2,1]);
     assert.deepEqual(f.events, []);
   }
   await assert.rejects(fake({ failures: { 3: 403 } }).clean(), /403/);
+  await assert.rejects(fake({ failures: { 3: 401 } }).clean(), e => e.status===401);
+});
+
+test('attempt and recheck failures report parent run IDs; retries still require verification',async()=>{
+  const f=fake({attempts:2,failures:{'/repos/me/src/actions/runs/2/attempts/2/logs':502}});
+  const first=await f.clean();
+  assert.deepEqual(first.errored,[2]);
+  assert.equal(first.deleted_runs,2);
+  assert.deepEqual((await f.clean({retry_run_ids:first.errored})).errored,[2]);
+  assert.ok(!f.events.includes('delete 2'));
+  const changed=await fake({changed:true}).clean({retry_run_ids:[3,2],keep_latest:1});
+  assert.deepEqual(changed.errored,[2]);
+  assert.equal(changed.deleted_runs,0);
 });
 
 test('no client-side opt-out in either mode, even with no backup configured', async () => {
@@ -375,7 +391,7 @@ for (const failures of [2, 3]) {
     assert.equal(new Set(calls).size, 1);
     assert.equal(child.status, failures === 2 ? 0 : 1, child.stdout + child.stderr);
     if (failures === 2) {
-      assert.equal(child.stdout.match(/already gone .*: 3/g)?.length, 1);
+      assert.equal(child.stdout.match(/already_gone: 3/g)?.length, 1);
       assert.doesNotMatch(child.stdout, /987654321/);
     }
   });

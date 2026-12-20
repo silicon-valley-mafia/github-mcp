@@ -323,6 +323,8 @@ export const EXTRA_TOOLS = [
       backup_repo: str("Require this exact deployment backup owner/repo"),
       max_deletes: num("Delete calls per batch (default 40, max 150; a batch also stops at time_budget_ms)"),
       below_run_id: num("Continue below this run ID when returned in logs_artifacts or in runs mode with archiving"),
+      retry_run_ids: { type: "array", items: { type: "integer", minimum: 1 }, minItems: 1, maxItems: 50,
+        description: "Restrict cleanup to 1–50 previously errored run IDs. Keep, completion and archive checks still apply." },
       time_budget_ms: num("Stop a batch after this long (default 70000, 5000-90000); the answer then says done: false"),
     }, ["owner", "repo", "confirm"]),
   },
@@ -537,6 +539,12 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       const started = Date.now();
       const budget = Math.min(150, Math.max(1, Number(a.max_deletes) || 40));
       const below = a.below_run_id ? Number(a.below_run_id) : Infinity;
+      if (a.retry_run_ids !== undefined && (!Array.isArray(a.retry_run_ids) ||
+          !a.retry_run_ids.length || a.retry_run_ids.length > 50 ||
+          a.retry_run_ids.some(id => !Number.isSafeInteger(id) || id < 1))) {
+        throw new Error('retry_run_ids requires 1–50 positive integer run IDs; nothing deleted');
+      }
+      const retry = a.retry_run_ids && new Set(a.retry_run_ids);
       const base = `/repos/${a.owner}/${a.repo}/actions`;
       const list = a.workflow ? `${base}/workflows/${encodeURIComponent(String(a.workflow))}/runs` : `${base}/runs`;
 
@@ -584,11 +592,13 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
       const kept = runs.slice(0, keep);
       const older = runs.slice(keep);
       const notDone = older.filter((r) => r.status !== "completed");
-      const cand = older.filter((r) => r.status === "completed" && r.id < below).sort((x, y) => y.id - x.id);
+      // Narrow only AFTER selecting the protected prefix on the full workflow list.
+      const cand = older.filter((r) => r.status === "completed" && r.id < below &&
+        (!retry || retry.has(r.id))).sort((x, y) => y.id - x.id);
       const out = {
         repo: full, mode, dry_run: dry, total_runs: runs.length, kept: kept.map((r) => r.id),
         skipped_not_completed: notDone.map((r) => r.id), candidates: cand.length,
-        deleted_runs: 0, deleted_logs: 0, deleted_artifacts: 0, errors: [],
+        deleted_runs: 0, deleted_logs: 0, deleted_artifacts: 0, errors: [], errored: [],
       };
       if (dry) {
         if (a.archive_logs === true) out.archive_ready = Boolean(await archiveTarget(gh, a, archiveOptions?.live));
@@ -616,8 +626,12 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
         if (out.already_gone.ids.length < 50) out.already_gone.ids.push(id);
       };
       let exhausted = false;
+      const failed = (id,message) => {
+        if (!out.errored.includes(id)) out.errored.push(id);
+        out.errors.push(message);
+      };
       const queue = sink ? archiveGroups(gh, sink, full, cand.slice(0, budget), deadline, out, archiveOptions) : cand.map(run => ({ run }))[Symbol.iterator]();
-      const del = async (url) => {
+      const del = async (url,runId) => {
         if (used > 0 && !timeUp()) await sleep(GAP_MS);
         if (timeUp() || used >= budget) { exhausted = true; return false; }
         used++;
@@ -629,15 +643,17 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
           if (bounded && timeUp() && !e.status) { exhausted = true; return false; }
           if (e.status === 403 && !/rate limit|secondary/i.test(e.message)) throw new Error(`${e.message} (the token needs Actions: write on ${full}); stopped`);
           if (e.status === 403 || e.status === 429) { stopped = `GitHub rate limit: ${e.message}`; return false; }
-          out.errors.push(`${url.split("/actions/")[1]}: ${e.message}`.slice(0, 200));
+          if (e.status === 401) throw e;
+          failed(runId,`${url.split("/actions/")[1]}: ${e.message}`.slice(0, 200));
           return false;
         }
       };
       // The archive generator controls admission by time. Drain an already verified group even after deadline.
-      while (!stopped && !exhausted && used < budget && !timeUp()) {
+      while (!stopped && !exhausted && used < budget && out.errored.length < 50 && !timeUp()) {
         const item = await queue.next();
         if (item.done || timeUp()) break;
-        const { run, skip, vanished } = item.value;
+        const { run, skip, vanished, error } = item.value;
+        if (error) failed(run.id,error);
         if (vanished) gone(run.id);
         if (skip) { last = run.id; continue; }
         if (sink) {
@@ -648,13 +664,13 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
             if (e.status === 404) { gone(run.id); last = run.id; continue; }
             if (bounded && timeUp() && !e.status) break;
             if (rateLimited(e)) { stopped = 'Run rate limit'; break; }
-            out.errors.push(`Run ${run.id}: cannot confirm unchanged attempt`);
+            failed(run.id,`Run ${run.id}: cannot confirm unchanged attempt`);
             last = run.id; continue;
           }
         }
         if (mode === "runs") {
           if (used >= budget) break;
-          if (await del(`${base}/runs/${run.id}`)) out.deleted_runs++;
+          if (await del(`${base}/runs/${run.id}`,run.id)) out.deleted_runs++;
         } else {
           if (timeUp()) break;
           let arts;
@@ -664,26 +680,31 @@ export function makeExtraTools({ gh, archiveOptions, sleep = (ms) => new Promise
             if (e.status === 404) { if (sink) gone(run.id); last = run.id; continue; }
             if (bounded && timeUp() && !e.status) break;
             if (rateLimited(e)) { stopped = 'Artifact rate limit'; break; }
-            throw e;
+            failed(run.id,`Run ${run.id}: cannot list artifacts`);
+            last = run.id; continue;
           }
           const ids = ((arts && arts.artifacts) || []).map((x) => x.id);
           if (used + ids.length + 1 > budget && used > 0) break;
           for (const id of ids) {
             if (stopped || exhausted || used >= budget || timeUp()) break;
-            if (await del(`${base}/artifacts/${id}`)) out.deleted_artifacts++;
+            if (await del(`${base}/artifacts/${id}`,run.id)) out.deleted_artifacts++;
+            if (out.errored.includes(run.id)) break;
           }
+          if (out.errored.includes(run.id)) { last = run.id; continue; }
           if (exhausted || used >= budget || timeUp()) break;
           if (stopped) break;
-          if (await del(`${base}/runs/${run.id}/logs`)) out.deleted_logs++;
+          if (await del(`${base}/runs/${run.id}/logs`,run.id)) out.deleted_logs++;
         }
         if (!stopped && !exhausted) last = run.id;
       }
       const processed = last === null ? 0 : cand.findIndex((r) => r.id === last) + 1;
       out.remaining = cand.length - processed;
-      out.done = out.remaining === 0 && !unseen;
+      // A filtered retry is complete once all its eligible IDs have been seen.
+      const outside = retry && unseen ? [...retry].filter(id=>id<below && !byId.has(id)) : [];
+      out.done = out.remaining === 0 && (retry ? !outside.length : !unseen);
       if (unseen) out.not_listed = unseen;
       if (stopped) out.stopped = stopped;
-      if ((sink || mode === "logs_artifacts") && out.remaining && last !== null) out.below_run_id = last;
+      if ((sink || mode === "logs_artifacts" || retry || out.errored.length) && out.remaining && last !== null) out.below_run_id = last;
       if (!out.done) out.next = out.below_run_id ? `call again with below_run_id ${out.below_run_id}` : 'repeat from the top without below_run_id';
       return out;
     },
