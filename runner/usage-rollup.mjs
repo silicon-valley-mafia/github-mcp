@@ -296,7 +296,8 @@ export function summarise(rollups, { tests = false, conn: only = null } = {}) {
   const ghBySource = {}, repos = {}, series = [], days = [], missing = [], rateLow = {}, examples = {}, fa = {}, faRisk = {}, rw = {};
   let slowest = [];
   const hourly = rollups.length === 1;
-  for (const { day, rollup } of [...rollups].sort((a, b) => (a.day < b.day ? -1 : 1))) {
+  for (const { day, rollup, issue } of [...rollups].sort((a, b) => (a.day < b.day ? -1 : 1))) {
+    if(issue&&!rollup)continue;
     if (!rollup) { missing.push(day); if (!hourly) series.push({ t: day, calls: 0, errors: 0, internal_gh: 0 }); continue; }
     days.push(day);
     const dayPoint = { t: day, calls: 0, errors: 0, internal_gh: 0 };
@@ -398,42 +399,57 @@ export function usagePeriod(q, today, firstRecorded = null, max = USAGE_RANGE_MA
 
 // readDay(day) -> text | null (missing). listDays() (optional) -> every day that has a rollup file, so "all" knows
 // where the data starts and days without a file cost no GitHub request. Past days are cached 10 min, today 60 s.
-export function makeUsageReader({ readDay, listDays = null, now = () => Date.now(), maxDays = USAGE_RANGE_MAX }) {
+export function makeUsageReader({ readDay, snapshot = null, listDays = null, now = () => Date.now(), maxDays = USAGE_RANGE_MAX }) {
   const cache = new Map(); // day -> { at, rollup }
   let reads = 0, listed = null;
   async function recorded() {
     if (!listDays) return null;
     if (listed && now() - listed.at < 600000) return listed.days;
-    try { listed = { at: now(), days: [...new Set((await listDays()) || [])].filter(isDay).sort() }; } catch { listed = null; return null; }
+    const days=await listDays();
+    if(!Array.isArray(days))throw Error('Usage listing unavailable');
+    listed={at:now(),days:[...new Set(days)].filter(isDay).sort()};
     return listed.days;
   }
   async function one(day, today, known) {
-    const c = cache.get(day);
-    const ttl = day === today ? 60000 : 600000;
-    if (c && now() - c.at < ttl) return { day, rollup: c.rollup };
-    // A listed set says which past days exist; today may be written after the list was taken.
-    if (known && day !== today && !known.has(day)) return { day, rollup: null };
+    const {index,reader,failed,key}=known;
+    const cacheKey=key?key(day)+day:day;
+    const c=cache.get(cacheKey);
+    if(!failed && c && now()-c.at<(day===today?60000:600000))return {day,rollup:c.rollup};
+    if(!failed && index && day!==today && !index.has(day))return {day,rollup:null};
     reads++;
-    let text = null;
-    try { text = await readDay(day); } catch { text = null; }
-    const rollup = text ? parseRollup(text, day) : null;
-    const r = rollup && rollup.events ? rollup : null;
-    cache.set(day, { at: now(), rollup: r });
+    let r=null,issue;
+    try {
+      const value=await reader(day,today);
+      if(value && Object.hasOwn(value,'rollup')){r=value.rollup;issue=value.issue;}
+      else {
+        const parsed=inspectRollup(value,day);
+        if(parsed.status==='valid')r=parsed.rollup;
+        else if(parsed.status!=='missing')issue=parsed.status;
+        else if(index?.has(day))issue='unavailable';
+      }
+    } catch {issue='unavailable';}
+    if(issue||failed){listed=null;cache.delete(cacheKey);return {day,rollup:r,issue:issue||'unavailable'};}
+    cache.set(cacheKey,{at:now(),rollup:r});
     if (cache.size > USAGE_CACHE_DAYS) cache.delete(cache.keys().next().value);
     return { day, rollup: r };
   }
   async function period(q) {
     const today = new Date(now()).toISOString().slice(0, 10);
-    const rec = await recorded();
+    let rec=null,source,failed=false;
+    try {
+      if(snapshot){source=await snapshot();rec=[...new Set(source.days)].filter(isDay).sort();failed=!!source.incomplete;}
+      else rec=await recorded();
+    } catch {failed=true;listed=null;}
     const per = usagePeriod(q, today, rec && rec.length ? rec[0] : null, maxDays);
     const list = [];
     for (let d = per.to; d >= per.from; d = addDays(d, -1)) list.push(d);
     // an empty list (folder not found, wrong branch) is "unknown", not "no data": every day is then read
-    const known = rec && rec.length ? new Set(rec) : null;
+    const known={index:rec?.length?new Set(rec):null,reader:source?.readDay||readDay,failed,key:source?.cacheKey};
     // 8 reads at a time: a long period must not fire hundreds of GitHub requests at once.
     const out = [];
     for (let i = 0; i < list.length; i += 8) out.push(...(await Promise.all(list.slice(i, i + 8).map((d) => one(d, today, known)))));
-    return { rollups: out, range: { from: per.from, to: per.to, days: list.length, ...(rec && rec.length ? { first_recorded: rec[0] } : {}), ...(per.clamped ? { clamped: true, max_days: maxDays } : {}) } };
+    const issues=out.filter(x=>x.issue).map(({day,issue})=>({day,reason:issue}));
+    return { rollups: out, range: { ...(failed||issues.length?{incomplete:true,issues,...(failed?{listing_failed:true}:{})}:{}),from: per.from, to: per.to, days: list.length, ...(!failed && rec && rec.length ? { first_recorded: rec[0] } : {}), ...(per.clamped ? { clamped: true, max_days: maxDays } : {}) } };
   }
   return {
     stats: () => ({ reads, cached: cache.size }),
@@ -466,14 +482,15 @@ export function withUsage(httpHandler, reader, keyOk) {
       // usage batch 2: the same number of days just before (periods up to COMPARE_MAX_DAYS; days with no file cost nothing)
       let previous;
       const rg = got.range;
-      if (sp.get("compare") === "1" && rg && reader.period && rg.days <= COMPARE_MAX_DAYS) {
+      if (sp.get("compare") === "1" && rg && !rg.incomplete && reader.period && rg.days <= COMPARE_MAX_DAYS) {
         const to = addDays(rg.from, -1), from = addDays(rg.from, -rg.days);
         if (!rg.first_recorded || to >= rg.first_recorded) {
           try {
             const p = await reader.period({ from, to });
             const pv = summarise(p.rollups, opts);
-            previous = { range: { from, to, days: rg.days }, totals: pv.totals, days_with_data: pv.days.length };
-          } catch { previous = undefined; }
+            if(p.range?.incomplete)rg.comparison_incomplete=true;
+            else previous = { range: { from, to, days: rg.days }, totals: pv.totals, days_with_data: pv.days.length };
+          } catch { rg.comparison_incomplete=true;previous = undefined; }
         } else previous = { range: { from, to, days: rg.days }, totals: { calls: 0, errors: 0, refused: 0, writes: 0, gh: 0 }, days_with_data: 0 }; // before the first record
       }
       res.writeHead(200, { "content-type": "application/json" });

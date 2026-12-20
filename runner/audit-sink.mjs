@@ -49,17 +49,26 @@ export function makeFileAppend(rootDir, fsp = fs.promises, env = process.env) {
   const append = async ({ path: rel, text, also = [] }) => {
     const file = fileOf(rel);
     await fsp.mkdir(path.dirname(file), { recursive: true });
+    const prior=also.length?await fsp.stat(file).then(s=>s.size,e=>e.code==='ENOENT'?0:null):0;
     await fsp.appendFile(file, String(text), "utf8");
     // also (#160 usage rollup): rewrite small side files; a failure never loses the audit lines above.
     for (const x of also) {
       try {
         const f = fileOf(x.path);
-        let prev = "";
-        try { prev = await fsp.readFile(f, "utf8"); } catch (e) { if (e.code !== "ENOENT") throw e; }
+        let prev = null;
+        try { prev = new TextDecoder('utf-8',{fatal:true}).decode(await fsp.readFile(f)); } catch (e) { if (e.code !== 'ENOENT') throw e; }
+        if(prev===null && prior!==0 && /\d{4}-\d{2}-\d{2}\.json$/.test(f))throw Object.assign(Error('Rebuild needed'),{rollupStatus:prior===null?'unavailable':'missing'});
         await fsp.mkdir(path.dirname(f), { recursive: true });
         await fsp.writeFile(f + ".tmp", String(x.update(prev)), "utf8");
         await fsp.rename(f + ".tmp", f);
-      } catch {}
+      } catch(e) {
+        const day=/(\d{4}-\d{2}-\d{2})\.json$/.exec(x.path)?.[1];
+        if(day)try {
+          const marker=fileOf(x.path.replace(/\.json$/,'.rebuild.json'));
+          await fsp.mkdir(path.dirname(marker),{recursive:true});
+          await fsp.writeFile(marker,JSON.stringify({day,status:e.rollupStatus||(e.code==='ERR_ENCODING_INVALID_ENCODED_DATA'?'invalid':'unavailable')})+'\n');
+        } catch { console.warn('Usage rebuild marker unavailable for '+day); }
+      }
     }
     return { file };
   };

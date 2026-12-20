@@ -36,6 +36,8 @@ import { WIKI_TOOLS, makeWikiTools } from "./wiki-tools.mjs";
 import { UNDO_TOOLS, makeUndoTools } from "./undo-tools.mjs";
 import { makeAuditLog, withAudit, makeAuditAppend, auditSettings, makeCallTally } from "./audit.mjs";
 import { auditSink, makeFileAppend } from "./audit-sink.mjs";
+import { usageSnapshot } from './usage-history.mjs';
+import { parseHistory } from '../worker/src/storage-roles.js';
 import { makeUsageReader, withUsage, usageSettings } from "./usage-rollup.mjs";
 
 // Fixed clients for rollover only. Normal writes still use the live pool.
@@ -86,89 +88,28 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env, l
   const rel = (day) => `${usage.dir}/${day.slice(0, 7)}/${day}.json`;
   if (sink.mode === "file") {
     return makeUsageReader({ readDay: async (day) => {
-      try { return await fs.promises.readFile(path.join(sink.dir, ...rel(day).split("/")), "utf8"); } catch (e) { if (e.code === "ENOENT") return null; throw e; }
+      const file=path.join(sink.dir,...rel(day).split('/'));
+      try { await fs.promises.access(file.replace(/\.json$/,'.rebuild.json'));return {rollup:null,issue:'rebuild'}; }
+      catch(e){if(e.code!=='ENOENT')throw e;}
+      try { return await fs.promises.readFile(file); } catch (e) { if (e.code === 'ENOENT') return null; throw e; }
     }, listDays: async () => {
       const root = path.join(sink.dir, ...usage.dir.split("/"));
       const out = [];
       let months = [];
       try { months = await fs.promises.readdir(root); } catch (e) { if (e.code === "ENOENT") return []; throw e; }
       for (const m of months.filter((x) => /^\d{4}-\d{2}$/.test(x))) {
-        for (const f of await fs.promises.readdir(path.join(root, m)).catch(() => [])) { const d = /^(\d{4}-\d{2}-\d{2})\.json$/.exec(f); if (d) out.push(d[1]); }
+        for (const f of await fs.promises.readdir(path.join(root,m))) { const d=/^(\d{4}-\d{2}-\d{2})(?:\.rebuild)?\.json$/.exec(f);if(d)out.push(d[1]); }
       }
       return out;
     } });
   }
   const m = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/.exec(String(env.AUDIT_LOG_REPO || "").trim());
   if (!m) return null;
-  let branch = auditSettings(env).branch || null;
-  const readFrom = async (repo, ref, day) => {
-    try {
-      const b = await auditGh("GET", `/repos/${repo}/contents/${rel(day)}?ref=${encodeURIComponent(ref)}`, undefined, { accept: "application/vnd.github.raw", raw: true });
-      return Buffer.from(b).toString("utf8");
-    } catch (e) { if (e.status === 404) return null; throw e; }
-  };
-  // #162 step 2: after a log repo rollover, the days written before it live in the old repo(s). AUDIT_LOG_REPOS_OLD
-  // (up to 5, newest first) is only READ, and only for a day the current repo does not have. An old repo that can't
-  // be read (no access, deleted) counts as "no data" for that day; it never breaks the page.
-  let old = oldLogRepos(env, `${m[1]}/${m[2]}`);
-  const sync=async()=>{
-    if (!live) return;
-    const role=await live.resolve('audit');
-    if (role.repo && role.repo!==`${m[1]}/${m[2]}`) {
-      [m[1],m[2]]=role.repo.split('/');
-      branch=auditSettings(env).branch||null;
-    }
-    old=role.old;
-  };
-  const oldBranch = new Map();
-  // Owner request 2026-12-09 ("all" = everything recorded): which days have a rollup file - one git tree read per
-  // repo (current + old ones), cached 10 min by the reader. An unreadable repo adds nothing.
-  const daysIn = async (repo, ref) => {
-    try {
-      const t = await auditGh("GET", `/repos/${repo}/git/trees/${encodeURIComponent(ref + ":" + usage.dir)}?recursive=1`);
-      return ((t.data && t.data.tree) || []).map((e) => /^\d{4}-\d{2}\/(\d{4}-\d{2}-\d{2})\.json$/.exec(e.path || "")).filter(Boolean).map((x) => x[1]);
-    } catch (e) { if (e.status === 404) return []; throw e; }
-  };
-  const listDays = async () => {
-    await sync();
-    if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
-    const out = await daysIn(`${m[1]}/${m[2]}`, branch);
-    for (const repo of old) {
-      try {
-        if (!oldBranch.has(repo)) oldBranch.set(repo, (await auditGh("GET", `/repos/${repo}`)).data.default_branch || "main");
-        out.push(...(await daysIn(repo, oldBranch.get(repo))));
-      } catch { /* unreadable old repo: no days from it */ }
-    }
-    return out;
-  };
-  return makeUsageReader({ listDays, readDay: async (day) => {
-    await sync();
-    if (!branch) branch = (await auditGh("GET", `/repos/${m[1]}/${m[2]}`)).data.default_branch || "main";
-    const cur = await readFrom(`${m[1]}/${m[2]}`, branch, day);
-    if (cur !== null) return cur;
-    for (const repo of old) {
-      try {
-        if (!oldBranch.has(repo)) oldBranch.set(repo, (await auditGh("GET", `/repos/${repo}`)).data.default_branch || "main");
-        const t = await readFrom(repo, oldBranch.get(repo), day);
-        if (t !== null) return t;
-      } catch { /* unreadable old repo: no data from it */ }
-    }
-    return null;
-  } });
+  return makeUsageReader({snapshot:()=>usageSnapshot(auditGh,env,live,usage,auditSettings(env))});
 }
 
-// #162 step 2: AUDIT_LOG_REPOS_OLD = "owner/repo, owner/repo2" (comma or space separated). Invalid names, duplicates
-// and the current repo are dropped; at most 5 are kept.
-export function oldLogRepos(env, current = "") {
-  const seen = new Set([String(current).toLowerCase()]);
-  const out = [];
-  for (const s of String(env.AUDIT_LOG_REPOS_OLD || "").split(/[\s,]+/)) {
-    if (!/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(s) || seen.has(s.toLowerCase())) continue;
-    seen.add(s.toLowerCase());
-    out.push(s);
-    if (out.length === 5) break;
-  }
-  return out;
+export function oldLogRepos(env,current='') {
+  return parseHistory('audit',env.AUDIT_LOG_REPOS_OLD,current).old.slice(0,5);
 }
 import { uploadDir, scratchRoot } from "./paths.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
