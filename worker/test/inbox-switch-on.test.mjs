@@ -16,7 +16,7 @@ const names=deploy.match(/for v in ([\s\S]*?); do/)[1].replaceAll('\\','').trim(
 const target='[{"role":"pc_inbox","auth":"app"}]';
 
 test('deploy covers Worker PC, policy, timed and storage reads; bindings and secrets stay separate',()=>{
-  const reads=new Set(['PC_INBOX_REPO','LOG_KEEP_REPO','STORAGE_VIEW_MIN','AUDIT']);
+  const reads=new Set(['PC_INBOX_REPO','LOG_KEEP_REPO','STORAGE_VIEW_MIN','STORAGE_ROLLOVER_MAX_CREATES','AUDIT']);
   const root=new URL('../src/',import.meta.url);
   for(const file of readdirSync(root,{recursive:true}).filter(f=>/\.[cm]?js$/.test(f))) {
     const src=readFileSync(new URL(file.replaceAll('\\','/'),root),'utf8');
@@ -38,6 +38,13 @@ test('deploy covers Worker PC, policy, timed and storage reads; bindings and sec
   assert.match(upload,/worker-inbox-secrets\.mjs sync/);
   for(let i=1;i<=3;i++)assert.ok(upload.includes(`secrets[steps.inbox_refs.outputs.pat${i}]`));
   assert.doesNotMatch(workflow,/toJSON\(\s*secrets\s*\)/i);
+});
+
+test('rollover creation cap reaches both deploy and hosted runner',()=>{
+  const key='STORAGE_ROLLOVER_MAX_CREATES';
+  assert.ok(names.includes(key));
+  for(const yaml of [deploy,read('../../.github/workflows/runner.yml')])
+    assert.ok(yaml.includes(`${key}: \${{ vars.${key} }}`));
 });
 
 test('actual deployment argument loop preserves multiline JSON as a single value and omits blanks',
