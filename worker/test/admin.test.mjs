@@ -166,3 +166,51 @@ test("weakening to either never asks for the password again (owner 2026-12-16: o
   await call(env, "/admin/control", { body: { action: "disable" }, headers: { "x-runner-key": RUNNER_KEY } });
   assert.equal((await call(env, "/admin/api/state", { method: "GET", cookie })).r.status, 404);
 });
+
+test('S4: no KV writes per failed login; global throttling never overrides the address lock or both-factor mode', async () => {
+  const env = setup({ADMIN_LOGIN_MODE:'both'});
+  await enable(env);
+  const put=env.STATE.put;
+  let writes=0;
+  env.STATE.put=async (...args)=>{writes++; return put(...args);};
+  const attempt=async (ip,body)=> (await call(env,'/admin/login',{headers:{'cf-connecting-ip':ip},body})).r.status;
+  const valid={password:MASTER,passcode:PASSCODE};
+  for(let i=0;i<50;i++) assert.equal(await attempt('192.0.2.'+Math.floor(i/5),{password:'wrong'}),401);
+  assert.equal(await attempt('192.0.2.1',valid),429);
+  assert.equal(await attempt('192.0.2.99',{password:MASTER}),429);
+  assert.equal(writes,0);
+  assert.equal(await attempt('192.0.2.99',valid),200);
+  assert.ok(writes>0);
+  assert.equal(await attempt('192.0.2.1',valid),429);
+});
+
+test('S4: no CORS on admin pages, JSON, preflight or refusals; admin writes check both browser signals', async () => {
+  const env=setup(); await enable(env);
+  const noCors=r=>assert.deepEqual([...r.headers.keys()].filter(k=>k.startsWith('access-control-')),[]);
+  for(const path of ['/admin','/admin/login','/admin/control','/admin/api/state','/admin/logout','/admin/manifest-post','/admin/no-such-route']) {
+    for (const method of ['GET','OPTIONS','POST']) {
+      const {r}=await call(env,path,{method,headers:{origin:'https://other.example','access-control-request-method':'POST'}});
+      noCors(r);
+      if(method!=='GET') assert.equal(r.status,403,path);
+    }
+  }
+  const body={password:MASTER,passcode:PASSCODE};
+  for (const headers of [{origin:'null'},{origin:'https://other.example','sec-fetch-site':'same-origin'},
+    {origin:base,'sec-fetch-site':'same-site'},{'sec-fetch-site':'cross-site'}]) {
+    const {r}=await call(env,'/admin/login',{headers,body});
+    assert.equal(r.status,403); noCors(r); assert.equal(r.headers.has('set-cookie'),false);
+  }
+  for(const site of ['same-origin','none']) {
+    const {r}=await call(env,'/admin/login',{headers:{origin:base,'sec-fetch-site':site},body});
+    assert.equal(r.status,200); noCors(r);
+    const cookie=r.headers.get('set-cookie').split(';')[0];
+    const handoff=await call(env,'/admin/manifest-post',{method:'GET',cookie});
+    assert.equal(handoff.r.status,200); noCors(handoff.r);
+    const html=await handoff.r.text();
+    assert.doesNotMatch(html,/type="password"/);
+    assert.match(html,/github-manifest-once/);
+    assert.doesNotThrow(()=>new Function(/<script nonce="[^"]+">([\s\S]+?)<\/script>/.exec(html)[1]));
+  }
+  const {r}=await call(env,'/admin',{method:'GET'});
+  assert.match(r.headers.get('content-security-policy'),/form-action 'self';/); noCors(r);
+});
