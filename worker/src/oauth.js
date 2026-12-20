@@ -15,7 +15,7 @@
 //     owner changed DEFAULT_TIER). The admin page shows it as "OAuth: <app name>" and can widen, narrow or switch it off.
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
-// Signing key: derived from the secret RUNNER_KEY (no new secret). Changing RUNNER_KEY signs every app out.
+import {signingRoot, signingStatus} from './signing-key.js';
 import { guard, clientIp, withStateLock, safeEqual } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, bookBase, replayPolicy, pendingPrefix, queueRegistration } from './policy-writer.js';
 import { keyId, loadProfiles, loadForWrite, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
@@ -32,7 +32,7 @@ const FAIL_WINDOW_MS = 15 * 60000;
 const FAIL_MAX = 5;
 const AUTH_METHODS = ["none", "client_secret_post", "client_secret_basic"];
 
-export const oauthOn = (env) => String(env.OAUTH || "").toLowerCase() === "on" && !!env.RUNNER_KEY && !!env.STATE;
+export const oauthOn = (env) => String(env.OAUTH || "").toLowerCase() === "on" && !signingStatus(env).error && !!signingRoot(env) && !!env.STATE;
 
 // ---------- encoding / signing ----------
 const b64u = (bytes) => btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
@@ -44,13 +44,18 @@ const randomHex = (n) => { const a = new Uint8Array(n); crypto.getRandomValues(a
 
 const keyCache = new Map();
 async function hmacKey(env) {
-  const secret = String(env.RUNNER_KEY || "");
+  const secret = String(signingRoot(env) || '');
   if (!secret) return null;
   if (!keyCache.has(secret)) {
     const raw = await crypto.subtle.digest("SHA-256", enc.encode(`github-mcp oauth v1\n${secret}`));
     keyCache.set(secret, await crypto.subtle.importKey("raw", raw, { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]));
   }
   return keyCache.get(secret);
+}
+// Legacy opaque refresh tokens used unkeyed hashes. Bind new ones to this
+// signing root too, including clients identified by a metadata URL.
+async function refreshDigest(env, token) {
+  return signingStatus(env).mode === 'runner_key' ? sha256hex(token) : sha256hex(await mac(env, `refresh.v1.${token}`));
 }
 async function mac(env, text) { return b64u(new Uint8Array(await crypto.subtle.sign("HMAC", await hmacKey(env), enc.encode(text)))); }
 // kind is part of what is signed, so a token of one kind (e.g. a consent request) is never accepted as another.
@@ -62,6 +67,7 @@ export async function verify(env, kind, tok, now = Date.now()) {
   if (typeof tok !== "string" || tok.length > 12000) return null;
   const p = tok.split(".");
   if (p.length !== 3 || p[0] !== kind) return null;
+  if (signingStatus(env).error) return null;
   const k = await hmacKey(env);
   if (!k) return null;
   let o;
@@ -417,7 +423,7 @@ export async function idleInfo(env, data, conn) {
 
 async function issueTokens(env, o, grant, data = null) {
   const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
-  grant.refresh_hash = await sha256hex(refresh);
+  grant.refresh_hash = await refreshDigest(env, refresh);
   grant.hashes = [{ h: grant.refresh_hash, until: 0 }]; // G12: valid refresh hashes (auth-guard.js rotate)
   grant.last_used = new Date().toISOString();
   let days = OAUTH_IDLE_DAYS_DEFAULT;
@@ -476,13 +482,13 @@ async function token(request, env) {
     const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(String(f.refresh_token || ""));
     const grant = m ? await env.STATE.get(`oauth_grant:${m[1]}`, "json") : null;
     if (!grant || grant.client_id !== client.id.slice(0, 600)) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
-    const h = await sha256hex(f.refresh_token);
+    const h = await refreshDigest(env, f.refresh_token);
     // G12: the rotation runs serialized in the AuthGuard object (two refreshes at once no longer sign the app out);
     // a refresh token that was already retired is a stolen copy -> the whole sign-in ends (reuse detection)
     let days = OAUTH_IDLE_DAYS_DEFAULT;
     try { days = idleDaysOf(await loadProfiles(env), grant.conn, env); } catch {}
     const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
-    const r = await guard.refresh(env, { gid: m[1], client: client.id.slice(0, 600), presented: h, next: await sha256hex(refresh), ttl_s: days > 0 ? days * DAY_S : 0, idle_days: days });
+    const r = await guard.refresh(env, { gid: m[1], client: client.id.slice(0, 600), presented: h, next: await refreshDigest(env, refresh), ttl_s: days > 0 ? days * DAY_S : 0, idle_days: days });
     if (r.reuse) {
       grantSeen.set(m[1], { ok: false, at: Date.now() });
       try { await forgetSignIn(env, await keyId(`oauth:${m[1]}`)); } catch {}
@@ -506,7 +512,7 @@ async function revoke(request, env) {
   const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(t);
   if (m) {
     // checked in the AuthGuard object: it holds the newest grant (KV here may predate the last refresh)
-    const r = await guard.revoke(env, { gid: m[1], client: a.client.id.slice(0, 600), hash: await sha256hex(t) });
+    const r = await guard.revoke(env, { gid: m[1], client: a.client.id.slice(0, 600), hash: await refreshDigest(env, t) });
     if (r && r.ok) gid = m[1];
   } else if (t.startsWith("gma.")) {
     const v = await verify(env, "gma", t);

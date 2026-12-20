@@ -1,3 +1,4 @@
+import {signingRoot} from './signing-key.js';
 // F2: a person confirms destructive calls (MCP 2026-07-28 Multi Round-Trip Requests, SEP-2322).
 // Only for modern clients that declare form elicitation in _meta io.modelcontextprotocol/clientCapabilities: the
 // first tools/call of a destructive action (effectOf(...) === "destructive", the same table the permission tiers use)
@@ -5,7 +6,7 @@
 // The client asks the person and repeats the call with inputResponses + the same requestState; accept + confirm:true
 // runs it, anything else cancels it (nothing changed). Legacy clients and clients without elicitation see no change:
 // the existing safeguards (typed confirm, dry_run, expected_sha) still apply to everyone, this is an extra human step.
-// requestState is attacker-controlled input (spec): HMAC-SHA256 (key derived from RUNNER_KEY) over
+// requestState is attacker-controlled input (spec): HMAC-SHA256 (key derived from the Worker signing root) over
 // { connection, expiry (10 min), digest of tool name + arguments }; a forged / foreign state is a JSON-RPC error,
 // an expired one or one for other arguments is asked again. CONFIRM_DESTRUCTIVE=off (Worker variable) switches it off.
 import { effectOf } from "./profiles.js";
@@ -114,7 +115,7 @@ export async function readState(secret, state, principal, name, args, now = Date
 // Returns { pass } (run it; confirmed:true after a yes), { ask: InputRequiredResult }, { cancel: text } or
 // { error: { code, message } }.
 export async function confirmGate({ env, name, args, outer, caps, principal, now = Date.now() }) {
-  const secret = env && env.RUNNER_KEY;
+  const secret = env && signingRoot(env);
   if (!secret || !needsConfirm(name, args, env) || !elicitsForms(caps)) return { pass: true };
   const ask = async (note) => ({
     ask: { resultType: "input_required", inputRequests: { [CONFIRM_KEY]: confirmRequest(name, args, note) }, requestState: await makeState(secret, principal, name, args, now) },

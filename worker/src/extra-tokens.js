@@ -1,6 +1,7 @@
+import {signingRoot} from './signing-key.js';
 // custom GitHub MCP Worker - extra GitHub tokens, source A (TODO #131).
 // PATs of OTHER accounts (e.g. a friend's PAT for a joint project) added on the admin page. Stored in KV
-// "extra_tokens" encrypted with AES-GCM; the key is derived (HKDF-SHA256) from RUNNER_KEY, so a KV dump alone does
+// "extra_tokens" encrypted with AES-GCM; the key is derived (HKDF-SHA256) from the Worker signing root, so a KV dump alone does
 // not reveal a token. The runner fetches the decrypted list from GET /runner/tokens with its runner key every 60 s and
 // picks a token per call (runner/extra-tokens.mjs). The admin page only ever sees name, account, hint, expiry.
 // KV shape: { version, prefer_default: "mine"|"this", tokens: [{ name, enc, iv, hint, prefer, account, expires, added_at }] }
@@ -155,7 +156,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!USES.includes(u)) return { status: 400, error: "class: full, read or off" };
     const sc = parseScope(b.scope);
     if (sc.error) return { status: 400, error: sc.error };
-    const s = await sealToken(env.RUNNER_KEY, token);
+    const s = await sealToken(signingRoot(env), token);
     d.tokens.push({ name, ...s, hint: `${token.slice(0, 4)}…${token.slice(-4)}`, prefer: p, account: c.account, expires: c.expires, added_at: now().toISOString(), use: u, scope: sc.scope });
     await saveExtra(env, d);
     return { ok: true, added: { name, account: c.account, expires: c.expires }, ...publicView(d) };
@@ -180,7 +181,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (sc.error) return { status: 400, error: sc.error };
     const c = await checkApp(appId, k.pem, fetchImpl);
     if (c.error) return { status: 400, error: c.error };
-    const s = await sealToken(env.RUNNER_KEY, k.pem);
+    const s = await sealToken(signingRoot(env), k.pem);
     d.tokens.push({ use: u, scope: sc.scope, name, kind: "app", app_id: appId, ...s, hint: `App ${c.slug || appId}`, prefer: p, account: c.slug ? `${c.slug}[bot]` : null,
       app_owner: c.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {} });
     await saveExtra(env, d);
@@ -209,7 +210,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!k) return { status: 400, error: "GitHub's private key could not be read; generate a key on the App's page and use Add a GitHub App" };
     const c = await checkApp(cv.id, k.pem, fetchImpl);
     if (c.error) return { status: 400, error: c.error };
-    const s = await sealToken(env.RUNNER_KEY, k.pem);
+    const s = await sealToken(signingRoot(env), k.pem);
     const slug = c.slug || cv.slug;
     d.tokens.push({ name: tname, kind: "app", app_id: cv.id, ...s, hint: `App ${slug || cv.id}`, prefer: st.prefer || "default", account: slug ? `${slug}[bot]` : null,
       app_owner: c.owner || cv.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {}, made_here: true,
@@ -297,7 +298,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const sec = String((b && b.client_secret) || "").trim();
     if (!sec) { delete t.client_secret; await saveExtra(env, d); return { ok: true, ...publicView(d) }; }
     if (!/^[0-9a-f]{40}$/i.test(sec)) return { status: 400, error: "client secret: the 40-character value from the App's settings -> Client secrets -> Generate" };
-    t.client_secret = await sealToken(env.RUNNER_KEY, sec);
+    t.client_secret = await sealToken(signingRoot(env), sec);
     await saveExtra(env, d);
     return { ok: true, ...publicView(d) };
   }
@@ -395,12 +396,12 @@ export async function runnerTokens(env) {
       if (t.kind === "app") {
         const signin = t.user_signin === true && t.user_tokens;
         if (signin && (await refreshUserTokens(env, t).catch(() => false))) refreshed = true;
-        tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default",
+        tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(signingRoot(env), t), prefer: t.prefer || "default",
           approved: approvedList(t).map(({ id, account }) => ({ id, account })), ...cls, ...(signin ? { users: await userTokensForRunner(env, t) } : {}) });
       }
-      else tokens.push({ name: t.name, token: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default", ...cls });
+      else tokens.push({ name: t.name, token: await openToken(signingRoot(env), t), prefer: t.prefer || "default", ...cls });
     }
-    catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
+    catch { errors.push(`${t.name}: cannot be decrypted (signing key changed?); remove and add it again`); }
   }
   if (refreshed) await saveExtra(env, d).catch(() => {});
   return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token, groups: d.groups || {},

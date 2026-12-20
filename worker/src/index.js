@@ -1,3 +1,4 @@
+import {signingStatus} from './signing-key.js';
 // custom GitHub MCP - front door Worker (fixed address for any MCP client).
 // - Checks the client key (Authorization: Bearer <MCP_KEY>), constant-time.
 // - Dual-era (protocol.js): legacy clients use initialize as before; 2026-07-28 clients send per-request _meta
@@ -1600,6 +1601,11 @@ export default {
     const path = u.pathname.replace(/\/+$/, "") || "/";
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
+      // A broken separate configuration must never skip confirmation or use transport credentials.
+      if (path === '/mcp' || path.startsWith('/mcp/files/') || path.startsWith('/oauth/')) {
+        const {error} = signingStatus(env);
+        if (error) return json({error:'Worker signing unavailable. Check admin signing status.'},503);
+      }
       if (path === "/mcp") return await handleMcp(request, env, ctx);
       if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') ||
           ((path === '/admin/api/wake' || path === '/admin/api/handover') && await blocked(env)))) {
@@ -1645,6 +1651,7 @@ export default {
       }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+        if (signingStatus(env).error) return json({error:'Worker signing unavailable'},503);
         return json(await runnerTokens(env));
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {

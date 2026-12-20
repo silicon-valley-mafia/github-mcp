@@ -1,3 +1,4 @@
+import {signingRoot} from './signing-key.js';
 // full_app user sign-in (second pass, gaAA01 / gaOA01 #3): about 100 account commands (emails, SSH / GPG keys,
 // followers, starring, codespaces of the user ...) are refused by GitHub with an installation token; they need a
 // USER access token of the App. GitHub's device flow gives one without a web callback:
@@ -20,7 +21,7 @@ const post = (fetchImpl, url, body) => fetchImpl(url, { method: "POST", headers:
 // the App's client ID: stored, else read once from GET /app with the App's key
 export async function clientIdOf(env, t, fetchImpl = fetch) {
   if (t.client_id) return t.client_id;
-  const pem = await openToken(env.RUNNER_KEY, t);
+  const pem = await openToken(signingRoot(env), t);
   const jwt = await appJwtWeb(t.app_id, pem);
   const r = await fetchImpl("https://api.github.com/app", { headers: { authorization: "Bearer " + jwt, accept: "application/vnd.github+json", "user-agent": UA, "x-github-api-version": "2022-11-28" } });
   if (r.status !== 200) throw new Error(`GET /app answered HTTP ${r.status}`);
@@ -39,7 +40,7 @@ export async function deviceStart(env, d, t, { fetchImpl = fetch, now = () => Da
     const why = j.error === "device_flow_disabled" ? "Device Flow is off for this App: GitHub -> the App's settings -> General -> tick \"Enable Device Flow\" -> Save, then try again" : (j.error_description || j.error || `HTTP ${r.status}`);
     return { status: 400, error: `GitHub refused to start the sign-in: ${why}` };
   }
-  const st = { name: t.name, client_id: cid, ...(await sealToken(env.RUNNER_KEY, j.device_code)), interval: Number(j.interval) || 5,
+  const st = { name: t.name, client_id: cid, ...(await sealToken(signingRoot(env), j.device_code)), interval: Number(j.interval) || 5,
     expires_at: now() + (Number(j.expires_in) || 900) * 1000, user_code: j.user_code };
   await env.STATE.put(DEVICE_KV(t.name), JSON.stringify(st), { expirationTtl: Math.max(60, Number(j.expires_in) || 900) });
   return { ok: true, user_code: j.user_code, verification_uri: j.verification_uri || `${GH}/login/device`, expires_in: Number(j.expires_in) || 900, interval: st.interval };
@@ -50,7 +51,7 @@ export async function devicePoll(env, d, t, { fetchImpl = fetch, now = () => Dat
   const st = await env.STATE.get(DEVICE_KV(t.name), "json");
   if (!st) return { status: 404, error: "no sign-in is running for this App (start one)" };
   if (st.expires_at < now()) { await env.STATE.delete(DEVICE_KV(t.name)); return { status: 410, error: "the code expired; start the sign-in again" }; }
-  const dc = await openToken(env.RUNNER_KEY, st);
+  const dc = await openToken(signingRoot(env), st);
   const r = await post(fetchImpl, `${GH}/login/oauth/access_token`, { client_id: st.client_id, device_code: dc, grant_type: "urn:ietf:params:oauth:grant-type:device_code" });
   const j = await r.json().catch(() => ({}));
   if (j.error === "authorization_pending") return { pending: true, interval: st.interval };
@@ -68,8 +69,8 @@ export async function storeUserToken(env, t, login, j, now = () => Date.now()) {
   t.user_tokens = t.user_tokens && typeof t.user_tokens === "object" ? t.user_tokens : {};
   if (!t.user_tokens[login] && Object.keys(t.user_tokens).length >= USER_TOKENS_MAX) throw new Error(`at most ${USER_TOKENS_MAX} signed-in users per App`);
   t.user_tokens[login] = {
-    access: await sealToken(env.RUNNER_KEY, j.access_token),
-    ...(j.refresh_token ? { refresh: await sealToken(env.RUNNER_KEY, j.refresh_token), refresh_expires: j.refresh_token_expires_in ? new Date(now() + j.refresh_token_expires_in * 1000).toISOString() : null } : {}),
+    access: await sealToken(signingRoot(env), j.access_token),
+    ...(j.refresh_token ? { refresh: await sealToken(signingRoot(env), j.refresh_token), refresh_expires: j.refresh_token_expires_in ? new Date(now() + j.refresh_token_expires_in * 1000).toISOString() : null } : {}),
     expires: j.expires_in ? new Date(now() + j.expires_in * 1000).toISOString() : null,
     at: new Date(now()).toISOString(),
   };
@@ -83,8 +84,8 @@ export async function refreshUserTokens(env, t, { fetchImpl = fetch, now = () =>
   for (const [login, u] of Object.entries(t.user_tokens)) {
     if (!u.expires || Date.parse(u.expires) - now() > 30 * 60000 || !u.refresh) continue;
     try {
-      const r = await post(fetchImpl, `${GH}/login/oauth/access_token`, { client_id: t.client_id, client_secret: await openToken(env.RUNNER_KEY, t.client_secret),
-        grant_type: "refresh_token", refresh_token: await openToken(env.RUNNER_KEY, u.refresh) });
+      const r = await post(fetchImpl, `${GH}/login/oauth/access_token`, { client_id: t.client_id, client_secret: await openToken(signingRoot(env), t.client_secret),
+        grant_type: "refresh_token", refresh_token: await openToken(signingRoot(env), u.refresh) });
       const j = await r.json().catch(() => ({}));
       if (j.access_token) { await storeUserToken(env, t, login, j, now); changed = true; }
     } catch {}
@@ -100,7 +101,7 @@ export function userTokensView(t) {
 export async function userTokensForRunner(env, t) {
   const out = {};
   for (const [login, u] of Object.entries((t && t.user_tokens) || {})) {
-    try { out[login] = { token: await openToken(env.RUNNER_KEY, u.access), expires: u.expires || null }; } catch {}
+    try { out[login] = { token: await openToken(signingRoot(env), u.access), expires: u.expires || null }; } catch {}
   }
   return out;
 }

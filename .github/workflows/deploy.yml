@@ -185,6 +185,7 @@ jobs:
           AUDIT: ${{ vars.AUDIT }}
           ADMIN_DISABLE_WORKFLOW: ${{ vars.ADMIN_DISABLE_WORKFLOW }}
           ALLOWED_OWNERS: ${{ vars.ALLOWED_OWNERS }}
+          SIGNING_KEY_MODE: ${{ vars.SIGNING_KEY_MODE || 'runner_key' }}
           BRANCH_LOCK_WAIT_MS: ${{ vars.BRANCH_LOCK_WAIT_MS }}
           CODE_GUARD: ${{ vars.CODE_GUARD }}
           CONFIRM_DESTRUCTIVE: ${{ vars.CONFIRM_DESTRUCTIVE }}
@@ -232,7 +233,7 @@ jobs:
             POLICY_COPY POLICY_FOLLOW PC_PROVIDER PC_CALL_TIMEOUT_S PC_AUDIT_INBOX PC_INBOX_ARCHIVE \
             PC_INBOX_ARCHIVE_TARGETS PC_INBOX_ARCHIVE_DAYS PC_INBOX_REPO LOG_KEEP_REPO \
             STORAGE_VIEW_MIN STORAGE_WATCH STORAGE_ROLLOVER STORAGE_EVERY_MIN STORAGE_WARN_MB STORAGE_FULL_MB \
-            AUDIT ADMIN_DISABLE_WORKFLOW ALLOWED_OWNERS BRANCH_LOCK_WAIT_MS CODE_GUARD CONFIRM_DESTRUCTIVE \
+            AUDIT ADMIN_DISABLE_WORKFLOW ALLOWED_OWNERS SIGNING_KEY_MODE BRANCH_LOCK_WAIT_MS CODE_GUARD CONFIRM_DESTRUCTIVE \
             FILES FORWARD_TIMEOUT_MS HOUSEKEEPING_BACKSTOP HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK HOUSEKEEPING_WORKFLOW ICONS LISTED_TOOLS \
             MCP_MAX_BODY_MB OAUTH PROFILE_SNAPSHOTS RERUN_DROPPED RERUN_DROPPED_HOURS RERUN_DROPPED_MAX \
             RERUN_DROPPED_MINUTES RERUN_DROPPED_REPOS RULES_PREVIEW RUNNER_LAYOUT RUNNER_REF RUNNER_STUCK_MIN \
@@ -258,6 +259,7 @@ jobs:
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          MCP_SIGNING_KEY: ${{ secrets.MCP_SIGNING_KEY }}
           MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
           ADMIN_MASTER_PASSWORD: ${{ secrets.ADMIN_MASTER_PASSWORD }}
           PC_CONNECTIONS: ${{ secrets.PC_CONNECTIONS }}
@@ -273,6 +275,8 @@ jobs:
           node ../scripts/worker-inbox-secrets.mjs sync
           printf '%s' "$MCP_KEY" | npx --yes wrangler@4.169.1 secret put MCP_KEY
           printf '%s' "$RUNNER_KEY" | npx --yes wrangler@4.169.1 secret put RUNNER_KEY
+          # Optional, Worker only. Do not remove a separately provisioned Worker binding.
+          if [ -n "$MCP_SIGNING_KEY" ]; then printf '%s' "$MCP_SIGNING_KEY" | npx --yes wrangler@4.169.1 secret put MCP_SIGNING_KEY; fi
           printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4.169.1 secret put MCP_GH_PAT
           # Optional: master password for the admin page (TODO #76 Part B). Removed from the Worker when the secret is removed.
           if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4.169.1 secret put ADMIN_MASTER_PASSWORD
