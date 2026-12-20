@@ -273,3 +273,32 @@ test("B4: the viewer's cursor is a position made by the server; nothing from the
     if (bad.length > 5) assert.equal(r.text.includes(bad), false, "what was sent is not repeated");
   }
 });
+
+test('lost add response: count each accepted receipt once and report missing info as unknown',async()=>{
+  const {env,cookie}=await setup();
+  await eventsIdle();
+  const original=env.AUTH_GUARD.get;
+  let dropped=0,asked=[],offline=false;
+  env.AUTH_GUARD.get=()=>{
+    const stub=original();
+    return {fetch:async(url,init)=>{
+      const b=JSON.parse(init.body);
+      if(b.op==='ev'&&b.args?.op==='info'&&b.args.ids){
+        asked=b.args.ids;if(offline)throw Error('offline');
+      }
+      const response=await stub.fetch(url,init);
+      if(b.op==='ev'&&b.args?.op==='add'){dropped++;throw Error('lost after commit');}
+      return response;
+    }};
+  };
+  try {
+    assert.equal((await raw(env,'/admin/api/timer',{body:{minutes:5},cookie})).s,200);
+    await eventsIdle();
+    const get=async()=> (await raw(env,'/admin/api/events',{method:'GET',cookie})).d;
+    const d=await get();
+    assert.ok(dropped>0);assert.ok(asked.includes(adminDoc(env).pending[0].id));
+    assert.equal(d.outbox.count,stQ(env).items.length);assert.equal(d.outbox.unqueued,0);
+    offline=true;const uncertain=await get();assert.equal(uncertain.outbox,null);
+    assert.match(uncertain.outbox_error,/not known/);
+  } finally {env.AUTH_GUARD.get=original;}
+});
