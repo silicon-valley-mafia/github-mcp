@@ -52,7 +52,6 @@ import { observe as tapObserve } from "./timed-tap.js"; // 3f-2: sampled tap of 
 import { hasWriter } from './policy-writer.js';
 import { registerDeferred } from './oauth.js';
 import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns, OAUTH_LABEL } from "./oauth.js";
-import { normalizeProfile } from "./profiles.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
@@ -133,12 +132,18 @@ export async function clientKeyMatch(request, env) {
   return hit;
 }
 
-// Permission profile of the calling connection (TODO #76 Part B). PROFILES=off disables enforcement (rollback switch).
+// Permission profile of the calling connection (TODO #76 Part B). Rollback is only for owner keys.
+const profilesUnavailable = (env) => !env.STATE || String(env.PROFILES || "on").toLowerCase() === "off";
+const oauthProfileError = "OAuth access requires enabled profiles (PROFILES=on) and a STATE binding.";
+function oauthBlocked(request, env, key) {
+  // Without STATE, oauthBearer cannot resolve a token to a connection key.
+  return profilesUnavailable(env) && (isOAuthKey(key) ||
+    (!env.STATE && key === null && /^Bearer\s+gma\./i.test((request.headers.get("authorization") || "").trim())));
+}
 async function connectionProfile(env, key) {
-  // OAuth sign-ins (#76 A1) never get more than read-only when profiles are switched off (the rollback switch is for
-  // the owner's own keys, not for apps that signed in).
-  if (String(env.PROFILES || "on").toLowerCase() === "off" || !env.STATE) {
-    return isOAuthKey(key) ? { id: await keyId(key), profile: normalizeProfile({ tier: "read-only" }), codeGuard: codeGuardOf(null, env) } : null;
+  if (profilesUnavailable(env)) {
+    if (isOAuthKey(key)) throw new Error(oauthProfileError);
+    return null;
   }
   let data = await loadProfilesForCall(env); // G17: parsed once per stored value, not on every call
   if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
@@ -661,6 +666,7 @@ async function handleMcp(request, env, ctx) {
   if (request.method !== "POST") return new Response("Method Not Allowed", { status: 405, headers: { allow: "POST" } });
   let clientKey = await clientKeyMatch(request, env);
   if (clientKey === null) clientKey = await oauthBearer(request, env); // OAuth sign-in (#76 A1): "oauth:<grant id>"
+  if (oauthBlocked(request, env, clientKey)) return json({ error: oauthProfileError }, 403);
   if (clientKey === null && inboxOn(env)) await unauthenticated(env,request,ctx);
   if (clientKey === null && oauthOn(env)) {
     // The challenge names the resource metadata: that is how Claude / ChatGPT / Gemini / Grok start signing in.
@@ -1043,6 +1049,7 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/call") {
     const dp = denyPathsHeader(conn ? conn.profile : null);
     if (dp) auditExtra = { ...auditExtra, "x-mcp-deny-paths": dp };
+    if (conn?.profile?.write_branches?.length) auditExtra = { ...auditExtra, 'x-mcp-branch-limited': '1' };
     // 2026-12-15 copy_needs_workflows: forks / template copies / fork syncs refused on the runner too (second check)
     const cpg = copyGuardHeader(conn ? conn.profile : null, !!((conn && conn.codeGuard) || codeGuardOf(null, env)).lock);
     if (cpg) auditExtra = { ...auditExtra, "x-mcp-copy-guard": cpg };
@@ -1205,6 +1212,7 @@ async function handleFilesRoute(request, env, path, ctx) {
   if (!originAllowed(request, env)) return json({ error: "Forbidden: this Origin is not allowed" }, 403);
   let clientKey = await clientKeyMatch(request, env);
   if (clientKey === null) clientKey = await oauthBearer(request, env);
+  if (oauthBlocked(request, env, clientKey)) return json({ error: oauthProfileError }, 403);
   if (clientKey === null) return json({ error: "unauthorized: send the same Authorization as for the MCP address" }, 401, { "www-authenticate": "Bearer" });
   const m = /^\/mcp\/files\/(u|d)\/([A-Za-z0-9_.-]{1,3000})$/.exec(path);
   if (!m) return json({ error: "not found" }, 404);

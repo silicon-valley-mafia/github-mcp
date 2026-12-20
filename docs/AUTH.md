@@ -59,10 +59,19 @@ connection.
 
 **What a signed-in app may do:** every sign-in is its own **connection** with the **default permissions** (read-only
 unless `DEFAULT_TIER` says otherwise). On the admin page it appears as `OAuth: <app name>`, where you can widen it,
-narrow it or switch it off. Even with `PROFILES=off` a sign-in never gets more than read-only.
+narrow it or switch it off. OAuth access to MCP and file endpoints requires profiles and `STATE`.
+With `PROFILES=off` or no `STATE` binding the Worker refuses OAuth access (HTTP 403), rather than
+substituting an unrestricted read-only profile. The rollback switch still works for owner API keys.
 
-**Ending a sign-in:** switch the connection off on the admin page (at once), or the app's own "disconnect" (it calls
-`/oauth/revoke`; the Worker stops accepting that sign-in's tokens). Changing `RUNNER_KEY` signs out every app.
+**Ending a sign-in:** disable the connection in Admin or disconnect it in the app (`/oauth/revoke`).
+The revoking Worker invalidates its local grant entry. Other instances may reuse a positive grant check
+for up to **5 seconds**. KV propagation can add delay; 5 seconds is not a global revocation guarantee.
+When a grant read fails the Worker refuses access and does not renew a stale positive cache entry.
+Changing `RUNNER_KEY` signs out every app.
+
+**Authorization code exchange:** if `redirect_uri` was supplied at authorization, repeat that exact
+registered URI at `/oauth/token`. Omitting it or changing it returns `invalid_grant`. Only a client
+that used its sole registered URI implicitly may omit it at exchange too.
 
 ### Sessions, reconnects and permissions
 

@@ -6,7 +6,8 @@
 // Every request must carry X-Runner-Key (only the Worker knows it). GET /status (same key) reports idle time for
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
-import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
+import { COPILOT_AGENT_WRITERS } from '../worker/src/profiles.js';
+import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal, branchLimited } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
 import crypto from "node:crypto";
@@ -384,7 +385,7 @@ export const GUARDED_OFFICIAL_WRITES = new Set(["push_files", "create_or_update_
 export const officialGuardStats = { checked: 0, refused: 0, last: null };
 // TODO 376b: official tools checked against the connection's protected paths on the runner too.
 export const OFFICIAL_PATH_WRITERS = new Set(["push_files", "create_or_update_file", "delete_file"]);
-export const OFFICIAL_UNCHECKABLE = new Set(["merge_pull_request", "enable_pull_request_auto_merge", "update_pull_request_branch",
+export const OFFICIAL_UNCHECKABLE = new Set([...COPILOT_AGENT_WRITERS, "merge_pull_request", "enable_pull_request_auto_merge", "update_pull_request_branch",
   "fork_repository", "create_repository_from_template"]); // review baOC02: whole trees of files
 
 // 2026-12-15 copy_needs_workflows: official tools that copy another repository's files in.
@@ -401,8 +402,9 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
         if (why) { stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() }; return `${why}; nothing written`; }
       }
     }
-    if (args && typeof args === "object" && OFFICIAL_UNCHECKABLE.has(name)) {
-      const why = uncheckableWriteRefusal(name) || (OFFICIAL_COPY_TOOLS.has(name) ? copyWriteRefusal(name) : null);
+    if (OFFICIAL_UNCHECKABLE.has(name)) {
+      const why = uncheckableWriteRefusal(name) || (COPILOT_AGENT_WRITERS.has(name) && branchLimited() ?
+        'This connection may write only to listed branches. The Copilot agent chooses its own branch. Nothing was changed.' : null) || (OFFICIAL_COPY_TOOLS.has(name) ? copyWriteRefusal(name) : null);
       if (why) { stats.checked++; stats.refused++; stats.last = { tool: name, at: new Date().toISOString() }; return why; }
     }
     if (!GUARDED_OFFICIAL_WRITES.has(name) || !args || typeof args !== "object") return null;

@@ -10,7 +10,7 @@
 //     PKCE S256 is required. 5 wrong passwords lock approval for 15 minutes.
 //   * /oauth/token: authorization_code (+ PKCE) and refresh_token (rotated, old one valid 2 more minutes for retries).
 //     Access tokens are signed and live 1 hour; refresh tokens are random and kept only as a hash (KV, 30 days, renewed
-//     on use). /oauth/revoke ends a sign-in at once.
+//     on use). /oauth/revoke invalidates the local grant; other instances depend on cache expiry and KV propagation.
 //   * every sign-in is its own CONNECTION (#76 Part B profiles) and starts with the default tier (read-only unless the
 //     owner changed DEFAULT_TIER). The admin page shows it as "OAuth: <app name>" and can widen, narrow or switch it off.
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
@@ -224,12 +224,13 @@ export function challenge(request, env, hadToken) {
 }
 
 // ---------- /mcp: access tokens ----------
-const grantSeen = new Map(); // gid -> { ok, at }  (instant revoke within this instance, KV re-read every 60 s)
+const GRANT_CACHE_MS = 5000;
+const grantSeen = new Map(); // gid -> { ok, at }
 async function grantAlive(env, gid) {
   const c = grantSeen.get(gid);
-  if (c && Date.now() - c.at < (c.ok ? 60000 : 5000)) return c.ok;
+  if (c && Date.now() - c.at < GRANT_CACHE_MS) return c.ok;
   let ok = false;
-  try { ok = !!(await env.STATE.get(`oauth_grant:${gid}`, "json")); } catch { ok = !!(c && c.ok); }
+  try { ok = !!(await env.STATE.get(`oauth_grant:${gid}`, "json")); } catch { return false; }
   grantSeen.set(gid, { ok, at: Date.now() });
   if (grantSeen.size > 5000) grantSeen.delete(grantSeen.keys().next().value);
   return ok;
@@ -304,7 +305,7 @@ async function authorizeGet(request, env) {
   const client = await resolveClient(env, p.client_id);
   if (client.error) return htmlPage("Cannot connect", `<p class="err">${esc(client.error)}</p>`, 400);
   let ru = p.redirect_uri;
-  if (!ru && client.uris.length === 1) ru = client.uris[0];
+  if (ru === undefined && client.uris.length === 1) ru = client.uris[0];
   if (!ru || !client.uris.some((r) => redirectMatches(r, ru))) {
     return htmlPage("Cannot connect", `<p class="err">redirect_uri is missing or not registered for this app.</p>`, 400);
   }
@@ -314,7 +315,7 @@ async function authorizeGet(request, env) {
     return back("invalid_request", "PKCE with code_challenge_method=S256 is required");
   }
   if (p.resource && !sameResource(p.resource, o)) return back("invalid_target", `resource must be ${resourceOf(o)}`);
-  const q = { c: client.id, n: client.name, ru, ch: p.code_challenge, st: p.state || "", exp: Date.now() + CONSENT_TTL_MS };
+  const q = { c: client.id, n: client.name, ru, implicitRedirect: p.redirect_uri === undefined, ch: p.code_challenge, st: p.state || "", exp: Date.now() + CONSENT_TTL_MS };
   return consentPage(q, await sign(env, "gmq", q), o);
 }
 
@@ -341,7 +342,7 @@ async function authorizePost(request, env) {
     return consentPage(q, f.req, o, `Wrong password (${r.left} tries left before a 15-minute lock).`);
   }
   if (lock.left < FAIL_MAX) await guard.clear(env, "oauth", ip); // a right password clears earlier misses
-  const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
+  const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, implicitRedirect: q.implicitRedirect, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
   return redirectWith(q.ru, { code, state: q.st, iss: o });
 }
 
@@ -426,7 +427,9 @@ async function token(request, env) {
   if (f.grant_type === "authorization_code") {
     const k = await verify(env, "gmk", f.code);
     if (!k || k.c !== client.id) return oauthError("invalid_grant", "code is invalid, expired or for another app");
-    if (f.redirect_uri && f.redirect_uri !== k.ru) return oauthError("invalid_grant", "redirect_uri differs from the authorization request");
+    if (f.redirect_uri !== k.ru && !(k.implicitRedirect && f.redirect_uri === undefined)) {
+      return oauthError("invalid_grant", "redirect_uri must match the authorization request exactly");
+    }
     const v = String(f.code_verifier || "");
     if (!/^[A-Za-z0-9._~-]{43,128}$/.test(v) || b64u(new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(v)))) !== k.ch) {
       return oauthError("invalid_grant", "code_verifier does not match the code_challenge (PKCE)");

@@ -55,6 +55,7 @@ export function decide(doc,conn,msg,env={},now=Date.now()) {
   if(v.workflows)headers['x-mcp-workflows']='1';
   if(readOnlyHeader(p))headers['x-mcp-read-only']='1';
   const deny=denyPathsHeader(p),copy=copyGuardHeader(p,cg.lock);
+  if(p.write_branches.length)headers['x-mcp-branch-limited']='1';
   if(deny)headers['x-mcp-deny-paths']=deny;
   if(copy)headers['x-mcp-copy-guard']=copy;
   return {headers};

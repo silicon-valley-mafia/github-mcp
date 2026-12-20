@@ -145,6 +145,19 @@ test("full sign-in: DCR -> consent with password -> code -> tokens -> /mcp; new 
   assert.equal(profiles.connections[conn].tier, "read-only");
 });
 
+test("code: the sole registered redirect may be omitted at both endpoints", async () => {
+  const { env, ctx } = setup();
+  const { j: { client_id } } = await register(env, ctx);
+  const query = new URLSearchParams({ response_type: "code", client_id, code_challenge: await challengeOf(VERIFIER), code_challenge_method: "S256" });
+  const page = await call(env, ctx, `/oauth/authorize?${query}`);
+  const r = await approve(env, ctx, reqOf(await page.text()));
+  const code = new URL(r.headers.get("location")).searchParams.get("code");
+  const base = { grant_type: "authorization_code", code, client_id, code_verifier: VERIFIER };
+  const wrong = await call(env, ctx, "/oauth/token", form({ ...base, redirect_uri: CB + "/" }));
+  assert.equal((await wrong.json()).error, "invalid_grant");
+  assert.equal((await call(env, ctx, "/oauth/token", form(base))).status, 200);
+});
+
 test("code: single use; wrong PKCE verifier, other client, other redirect_uri refused", async () => {
   const { env, ctx } = setup();
   const { j } = await register(env, ctx);
@@ -155,6 +168,9 @@ test("code: single use; wrong PKCE verifier, other client, other redirect_uri re
   const tokenWith = async (o) => (await call(env, ctx, "/oauth/token", form({ grant_type: "authorization_code", code, redirect_uri: CB, client_id: j.client_id, code_verifier: VERIFIER, ...o }))).json();
   assert.equal((await tokenWith({ code_verifier: "wrong-" + "y".repeat(50) })).error, "invalid_grant");
   assert.equal((await tokenWith({ client_id: other.client_id })).error, "invalid_grant");
+  const omitted = await call(env, ctx, "/oauth/token", form({ grant_type: "authorization_code", code, client_id: j.client_id, code_verifier: VERIFIER }));
+  assert.equal((await omitted.json()).error, "invalid_grant");
+  assert.equal((await tokenWith({ redirect_uri: "" })).error, "invalid_grant");
   assert.equal((await tokenWith({ redirect_uri: "https://evil.example/cb" })).error, "invalid_grant");
   assert.equal((await tokenWith({ resource: "https://elsewhere.example/mcp" })).error, "invalid_target");
   assert.ok((await tokenWith({})).access_token, "the right request still works after refused tries");
@@ -354,14 +370,39 @@ test("Client ID Metadata Document (URL client_id): fetched, checked, cached", as
   } finally { globalThis.fetch = real; }
 });
 
-test("PROFILES=off: an OAuth sign-in still gets read-only (the rollback switch never opens it up)", async () => {
+test("grant cache expires after five seconds and KV errors never renew access", async (t) => {
+  const { env, ctx } = setup();
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const { tok } = await signIn(env, ctx);
+  const ping = async () => (await mcp(env, ctx, tok.access_token, "ping")).status;
+  const get = env.STATE.get;
+  env.STATE.get = async (key, type) => {
+    if (key.startsWith("oauth_grant:")) throw new Error("KV unavailable");
+    return get(key, type);
+  };
+  now += 4999;
+  assert.equal(await ping(), 200);
+  now++;
+  assert.equal(await ping(), 401);
+  assert.equal(await ping(), 401);
+  env.STATE.get = get;
+  assert.equal(await ping(), 200);
+  await env.STATE.delete(`oauth_grant:${tok.refresh_token.split(".")[1]}`);
+  now += 5000;
+  assert.equal(await ping(), 401);
+});
+
+test("OAuth access requires profiles and STATE; rollback still works for owner keys", async () => {
   const { env, ctx } = setup();
   const { tok } = await signIn(env, ctx);
   const off = Object.assign(Object.create(env), { PROFILES: "off" });
-  const list = await (await mcp(off, ctx, tok.access_token)).json();
-  const names = list.result.tools.map((x) => x.name);
-  assert.ok(names.includes("get_file_contents"));
-  assert.ok(!names.includes("create_or_update_file"));
+  for (const blocked of [off, { ...env, STATE: undefined }]) {
+    const response = await mcp(blocked, ctx, tok.access_token);
+    assert.equal(response.status, 403);
+    assert.match((await response.json()).error, /OAuth.*PROFILES.*STATE/);
+    assert.equal((await mcp(blocked, ctx, tok.access_token, "ping")).status, 403);
+  }
   const keyList = await (await mcp(off, ctx, MCP_KEY)).json();
   assert.ok(keyList.result.tools.some((x) => x.name === "create_or_update_file"), "owner keys unchanged (no filtering)");
 });
