@@ -4,12 +4,11 @@
 // Safety: argv only (never a shell); the command table, option rules and effect come from parseGhCall in
 // worker/src/profiles.js (the Worker judges permissions with the same function). The repository is fixed by GH_REPO;
 // -R / --repo / --hostname / --web, org- and user-level secrets / variables, URLs and other repositories are refused.
-// Each call runs in a new empty temp folder (no gh config, no aliases, no extensions; git sees only an origin remote); "files" are
+// Each call has a private hosts.yml outside the empty work folder (no inherited config, aliases or extensions); "files" are
 // written there first (relative names only) and the folder is deleted afterwards. Secret values only travel in
 // stdin_text, never in args; the token and stdin_text are scrubbed from the output. Owner must be in ALLOWED_OWNERS.
 // Limits: 100 s per command, files <= 100 MB in total, output capped.
 import { spawn } from "node:child_process";
-import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { scratchRoot, childEnvBase } from "./paths.mjs";
@@ -154,7 +153,7 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       const cenv = {
         // No inherited authentication, pager, editor, proxy or debug settings.
         ...childEnvBase(env), HOME: home, LANG: "C.UTF-8", TMPDIR: home, TEMP: home, TMP: home,
-        GH_TOKEN: tok || "", GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,
+        GH_HOST: "github.com", GH_REPO: `${call.owner}/${call.repo}`,
         GH_CONFIG_DIR: path.join(home, "gh"), GH_PROMPT_DISABLED: "1", GH_NO_UPDATE_NOTIFIER: "1",
         GH_NO_EXTENSION_UPDATE_NOTIFIER: "1", GH_SPINNER_DISABLED: "1", GH_PAGER: "", NO_COLOR: "1",
         CLICOLOR: "0", BROWSER: "false", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
@@ -164,8 +163,21 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       const checked = parseGhCall({owner:call.owner,repo:call.repo,args:a.args,stdin_text:a.stdin_text,
         files:bufs.map(([name])=>({name}))});
       if (checked.error) refuse(checked.error);
+      // Authentication never travels in argv, the environment or caller stdin.
+      // JSON quoting gives a single YAML scalar even for punctuation in a token.
+      fs.mkdirSync(cenv.GH_CONFIG_DIR, { mode: 0o700 });
+      if (tok) {
+        const hosts = `github.com:\n    git_protocol: https\n    oauth_token: ${JSON.stringify(tok)}\n`;
+        fs.writeFileSync(path.join(cenv.GH_CONFIG_DIR, 'hosts.yml'), hosts, { flag: 'wx', mode: 0o600 });
+      }
       stats.calls++;
-      const r = await exec(a.args, { cwd: work, env: cenv, timeoutMs, input: a.stdin_text || "" });
+      let r;
+      try {
+        r = await exec(a.args, { cwd: work, env: cenv, timeoutMs, input: a.stdin_text || "" });
+      } catch {
+        stats.failed++;
+        throw new Error('gh_run: CLI execution failed');
+      }
       if (r.code !== 0) stats.failed++;
       const toks = [tok, ...(extraSecrets ? extraSecrets() : [])].filter(Boolean);
       const secrets = [...toks, ...toks.map((x) => Buffer.from(`x-access-token:${x}`).toString("base64")), a.stdin_text]
@@ -178,7 +190,8 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       return { exit_code: r.code, ...(failed ? { failed: true } : {}), command: `gh ${call.group} ${call.sub}`, effect: call.effect, repo: `${call.owner}/${call.repo}`,
         stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
     } finally {
-      fs.rmSync(dir, { recursive: true, force: true });
+      // Also remove credentials on nonzero exit, timeout, setup or spawn failure.
+      fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
     }
   }
   return { tools: { gh_run }, stats: () => ({ ...stats }) };

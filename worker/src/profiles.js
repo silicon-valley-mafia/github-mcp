@@ -1013,13 +1013,20 @@ function ghInputError(input, group, sub, full) {
   const sync=group==='repo' && sub==='sync';
   for(let i=2;i<args.length;i++) {
     const a=args[i];
-    if(/(^|=)@/.test(a)) return 'file references are not allowed in gh arguments';
     if(a==='-' && !fed) return 'standard input requires stdin_text';
     if(!a.startsWith('-') || a==='-' || a==='--') continue;
     const n=ghOptName(a), eq=a.indexOf('=');
     if(GH_ALWAYS_REFUSED.has(n)) return `option ${n} is not allowed (the repository is always owner/repo; no browser), also not as the text of another option`;
     if(!a.startsWith('--') && a.length>2) return 'write short options separately or use the long name';
     const value=eq<0 ? args[i+1] : a.slice(eq+1);
+    // -t means title on these writers, not an output template.
+    const title=n==='-t' && ['issue','pr','release'].includes(group) && ['create','edit'].includes(sub);
+    if(!title && ['--jq','-q','--template','-t'].includes(n) && /\benv\b/i.test(value || ''))
+      return 'environment access is not allowed in jq or template expressions';
+    // Only fields have reference syntax. File flags below already require
+    // supplied stdin. Body, title, notes and positional text are literal.
+    if((n==='--raw-field' || (workflow && n==='-f')) && /(^|=)@/.test(value || ''))
+      return 'file references are not allowed in workflow fields';
     if(n==='--field' || (workflow && n==='-F')) return 'typed fields are not allowed; use -f or --raw-field for literal workflow inputs';
     if(group==='secret' && sub==='set' && ['--body','-b','--env-file','-f'].includes(n)) return 'secret values go in stdin_text, never in args';
     if(n==='--recover' || n==='--editor' || (n==='-e' && (group==='issue' || group==='pr')) || (group==='issue' && sub==='create' && (n==='--template' || n==='-T')))
@@ -1076,7 +1083,7 @@ function ghReleaseError(input) {
     }
     if(!tag) { tag=true; continue; }
     const name=a.split('#')[0];
-    if(!supplied.has(name) || /[\\:*?\[\]{}]/.test(name) || GH_BAD_PATH.test(name))
+    if(!supplied.has(name) || /(^|=)@/.test(name) || /[\\:*?\[\]{}]/.test(name) || GH_BAD_PATH.test(name))
       return 'release assets require an exact relative path supplied in files';
   }
   return null;
