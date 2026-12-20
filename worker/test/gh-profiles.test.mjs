@@ -50,3 +50,13 @@ test("parseGhCall basics", () => {
   assert.equal(parseGhCall(call(["workflow", "run", "ci.yml", "-f", "name=x"])).effect, "write");
   assert.equal(parseGhCall(call(["run", "view", "123", "--log"])).effect, "read");
 });
+
+test('gh_run rejects file references even as text and restricts explicit sync sources',()=>{
+  const profile=P({tier:'full',repos:['me/sandbox']});
+  for(const args of [['workflow','run','ci.yml','--field','k=value'],['workflow','run','ci.yml','-F','k=@fixture'],
+    ['issue','comment','1','--body','@fixture'],['pr','review','1','--body-file=fixture'],['release','edit','v1','-F','fixture'],
+    ['repo','sync','--source=other/repo'],['repo','sync','-s','other/repo'],['repo','view','other'],['repo','sync','-R=other/repo']])
+    assert.equal(checkCall(profile,'gh_run',call(args)).code,'bad_arguments',args.join(' '));
+  assert.equal(parseGhCall(call(['repo','sync','--branch','feature/demo','--source=me/sandbox'])).effect,'write');
+  assert.equal(parseGhCall(call(['repo','sync','--branch=feature/demo','--force'])).effect,'destructive');
+});

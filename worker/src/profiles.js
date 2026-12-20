@@ -1023,7 +1023,7 @@ function ghInputError(input, group, sub, full) {
     if(n==='--field' || (workflow && n==='-F')) return 'typed fields are not allowed; use -f or --raw-field for literal workflow inputs';
     if(group==='secret' && sub==='set' && ['--body','-b','--env-file','-f'].includes(n)) return 'secret values go in stdin_text, never in args';
     if(n==='--recover' || n==='--editor' || (n==='-e' && (group==='issue' || group==='pr')) || (group==='issue' && sub==='create' && (n==='--template' || n==='-T')))
-      return 'local templates and recovery files are not allowed';
+      return 'editors, local templates and recovery files are not allowed';
     if(n==='-F' || n==='-i' || n==='--input' || n==='--file' || n.endsWith('-file') ||
        (n==='-f' && (group==='variable' || group==='secret'))) {
       if(value!=='-' || !fed) return 'file input requires - with stdin_text; absolute paths and files outside the work folder are not allowed';
@@ -1035,6 +1035,24 @@ function ghInputError(input, group, sub, full) {
         n==='--repo-owner' || n==='--repo-name' || n.endsWith('-repository') || n.endsWith('-repo'))
       return 'repository overrides are not allowed';
     if(n==='--repos' || ((group==='secret' || group==='variable') && GH_SCOPE_OPTS.has(n))) return 'only repository-level options are allowed';
+  }
+  return group==='repo' ? ghRepoError(args,sub,full) : null;
+}
+
+// Only repo view/sync accept a repository operand. Distinguish branch and
+// formatting values from repository names instead of guessing from a slash.
+function ghRepoError(args, sub, full) {
+  const values=sub==='sync' ? ['--branch','-b','--source','-s'] : ['--branch','-b','--json','--jq','-q','--template','-t'];
+  let positional=false;
+  for(let i=2;i<args.length;i++) {
+    const a=args[i];
+    if(!positional && a==='--') { positional=true; continue; }
+    if(!positional && a.startsWith('-')) {
+      const n=ghOptName(a);
+      if(n==='--force' && sub==='sync') continue;
+      if(!values.includes(n)) return 'unsupported repository option';
+      if(!a.includes('=') && (++i>=args.length || args[i].startsWith('-'))) return 'missing repository option value';
+    } else if(a.toLowerCase()!==full) return `gh repo ${sub} may only name ${full}`;
   }
   return null;
 }
@@ -1099,16 +1117,14 @@ export function parseGhCall(input = {}) {
       if (group === "secret" && sub === "set" && ["--body", "-b", "--env-file", "-f"].includes(n)) return { error: "secret values go in stdin_text, never in args" };
       if (group === "repo" && sub === "sync" && n === "--force") effect = "destructive";
       const v = a.includes("=") ? a.slice(a.indexOf("=") + 1) : "";
-      if (group==='repo' && v.includes('/') && v.toLowerCase()!==full) return {error:`gh repo ${sub} may only name ${full}`};
       if (v && !GH_TEXT_OPTS.has(n) && (GH_BAD_PATH.test(v) || v.includes("://"))) return { error: `"${a.slice(0, 80)}" points outside the work folder or to a URL` };
       continue;
     }
-    if (prevText && group !== 'repo') continue;
+    if (prevText) continue;
     if (GH_BAD_PATH.test(a)) return { error: `"${a.slice(0, 80)}" is an absolute or ../ path; files must come from "files"` };
     if (a.includes("://") || /(^|[^\w.-])github\.com\b/i.test(a) || /^[\w.-]+\/[\w.-]+#\d+$/.test(a)) {
       return { error: `"${a.slice(0, 80)}" points at a URL or another repository; give the number / name only` };
     }
-    if (group === 'repo' && a.includes('/') && a.toLowerCase() !== full) return { error: `"gh repo ${sub}" may only name ${owner}/${repo}` };
   }
   if(group==='release' && (sub==='create' || sub==='upload')) {
     const error=ghReleaseError(input);
