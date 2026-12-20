@@ -6,6 +6,14 @@
 export function usageView(d, names) {
   names = names || {};
   const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  if (d.range?.incomplete) {
+    const issues=(d.range.issues||[]).map(x=>esc(x.day)+' — '+esc(x.reason));
+    const partial=d.partial_totals?.calls>0?' Verified fragments contain '+Number(d.partial_totals.calls).toLocaleString('en-US')+' tool calls.':'';
+    return '<p role="alert" class="err"><b>Incomplete usage range.</b> '+
+      (d.range.listing_failed?'The start or coverage of this range could not be verified. ':'Some days could not be verified. ')+
+      'Totals and comparisons are unavailable.'+partial+'</p><p>Retry the read and check audit branch access. For invalid or flagged days run usage-rebuild against the original audit log.</p>'+
+      (issues.length?'<ul><li>'+issues.join('</li><li>')+'</li></ul>':'');
+  }
   const num = (n) => (n === null || n === undefined || n === "" ? "-" : Number(n).toLocaleString("en-US"));
   const pct = (a, b) => (b ? Math.round((1000 * a) / b) / 10 : 0);
   const ms = (v) => (v === null || v === undefined ? "-" : v < 1000 ? Math.round(v) + " ms" : v < 60000 ? (v / 1000).toFixed(1) + " s" : (v / 60000).toFixed(1) + " min");

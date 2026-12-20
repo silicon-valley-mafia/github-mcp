@@ -22,6 +22,7 @@
 // A replay (the request id already has a receipt) is answered READ-ONLY. Every other command also compacts at most
 // COMPACT_BATCH expired receipts (oldest first, via the index) into tombstones, keeping receipts of active grants.
 import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS, permissionKey, fingerprint } from "./timed-access.js";
+import { reconcileOutcome } from "./timed-reconcile.js";
 import { translateRow, inheritsTier, retierProfile, CLASSIC_TIERS as TIERS_OK } from "./timed-classic.js";
 const SEED_RID = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const CONN_ID = /^[a-f0-9]{16}$/;
@@ -53,10 +54,10 @@ export const VERIFIED_REASONS = Object.freeze(["active", "no_grant", "feature_of
 export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
 export const DEFAULT_MARK = "default";
-export const RECON_MARK = "recon_last"; // 3e: {at, summary} = the last reconcile run's counts / outcome codes (admin status only; never read for a decision)
+export const RECON_MARK = "recon_last"; // 3e: {at, last_success_at, summary} = the last reconcile run's counts / outcome codes (admin status only; never read for a decision)
 const RECON_COUNT_KEYS = ["deleted", "seeded", "skipped", "seed_refused", "stale_grant"];
 const reconSummaryOk = (s) => isObj(s) && Object.keys(s).length >= 1 && Object.keys(s).every((k) => (RECON_COUNT_KEYS.includes(k) ? Number.isSafeInteger(s[k]) && s[k] >= 0 && s[k] <= 1e9
-  : k === "gate" ? RECON_GATE_OUTCOMES.includes(s[k]) : k === "failed" ? s[k] === true : false));
+  : k === "gate" ? RECON_GATE_OUTCOMES.includes(s[k]) : (k === "failed" || k === "partial") ? s[k] === true : false));
 // review of 3e, item 3: a CLOSED list - what a gate snapshot can answer (#mirror outcomes) plus the reconcile's own "refused"
 export const RECON_GATE_OUTCOMES = Object.freeze(["applied", "adopted", "noted", "in_sync", "stale", "gap", "duplicate", "replay", "refused"]);
 export const SNAP_MARK = "gate_snap"; // third review 5a: {snap, at} = the newest permissions-document version whose gate state AGREED with the shadow (orders gate snapshots only, never Stop / Resume hooks)
@@ -215,6 +216,16 @@ export class TimedShadowCore {
   async fetch() { return new Response("not found", { status: 404 }); }
 
   #rows(q, ...args) { return this.sql.exec(q, ...args).toArray(); }
+  #lastReconcile() {
+    const rows = this.#rows(SQL.byId("sync"), RECON_MARK);
+    if (!rows.length) return null;
+    const m = this.#parse(rows[0].body);
+    if (!isObj(m) || !ISO(m.at) || !reconSummaryOk(m.summary)) throw new Corrupt("bad_sync");
+    const keys = Object.keys(m).sort().join(",");
+    if (keys === "at,summary") m.last_success_at = reconcileOutcome(m.summary) === "success" ? m.at : null;
+    else if (keys !== "at,last_success_at,summary" || (m.last_success_at !== null && !ISO(m.last_success_at))) throw new Corrupt("bad_sync");
+    return m;
+  }
   #parse(body) {
     if (typeof body !== "string") throw new Corrupt("bad_record");
     try { return JSON.parse(body); } catch { throw new Corrupt("bad_json"); }
@@ -496,9 +507,7 @@ export class TimedShadowCore {
         const seenMs = Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs());
         const gate = { stop_active: L.raw.stop_active === true, stop_epoch: L.raw.stop_epoch, feature_enabled: L.raw.feature_enabled === true,
           state: gm ? (gm.pend === true ? "gap" : gm.state) : null, stop_at: gm ? gm.stop_at : null, seen: Number.isFinite(seenMs) ? new Date(seenMs).toISOString() : null };
-        const rl = this.#rows(SQL.byId("sync"), RECON_MARK);
-        let last = null;
-        if (rl.length) { const m = this.#parse(rl[0].body); if (!isObj(m) || Object.keys(m).sort().join(",") !== "at,summary" || !ISO(m.at) || !reconSummaryOk(m.summary)) throw new Corrupt("bad_sync"); last = m; }
+        const last = this.#lastReconcile();
         const n = this.#rows(SQL.countRows);
         return { ok: true, shadow_only: true, seeded: this.#seeded(), rows: Number(n.length ? n[0].n : 0), live_grants: L.raw.active_ids.length,
           connections_with_grant: new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id)).size, bulk_rows, gate, last_reconcile: last, observe: this.#observeView() };
@@ -548,7 +557,10 @@ export class TimedShadowCore {
         this.storage.transactionSync(() => {
           const L = this.#load({ rowIds: [], grants: "none" });
           if (L.fresh || !this.#seeded()) { out = no("not_seeded"); return; } // an unseeded object is left as it is
-          this.sql.exec(SQL.upsertKV("sync"), RECON_MARK, JSON.stringify({ at: new Date(now).toISOString(), summary: Object.fromEntries(Object.keys(a.summary).sort().map((k) => [k, a.summary[k]])) }));
+          const at = new Date(now).toISOString();
+          const summary = Object.fromEntries(Object.keys(a.summary).sort().map((k) => [k, a.summary[k]]));
+          const last_success_at = reconcileOutcome(summary) === "success" ? at : (this.#lastReconcile()?.last_success_at ?? null);
+          this.sql.exec(SQL.upsertKV("sync"), RECON_MARK, JSON.stringify({ at, last_success_at, summary }));
           out = { ok: true, shadow_only: true, noted: true };
         });
         return out;

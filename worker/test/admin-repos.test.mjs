@@ -140,6 +140,10 @@ test("pure: canonical values, lists, off, rollover", () => {
   assert.match(canonicalRepoSetting("FETCH_URL_REPO", "off").error, /not owner\/repo/);
   assert.deepEqual(canonicalRepoSetting("FETCH_URL_REPO", ""), { value: "" });
   assert.deepEqual(canonicalRepoSetting("AUDIT_LOG_REPOS_OLD", "o/a, o/b o/a"), { value: "o/a,o/b" });
+  assert.deepEqual(canonicalRepoSetting('AUDIT_LOG_REPOS_OLD', 'o/A@Old/x@v2 O/a,o/b'), {value:'o/A@Old/x@v2,o/b'});
+  assert.ok(canonicalRepoSetting('AUDIT_LOG_REPOS_OLD', 'o/a@').error);
+  assert.ok(canonicalRepoSetting('SCHEDULE_WATCH_REPOS', 'o/a@main').error);
+  assert.deepEqual(rolledOver('o/New@main,o/a@stable', 'o/cur', 'o/new', 'Logs/v2'), {value:'o/cur@Logs/v2,o/a@stable'});
   assert.match(canonicalRepoSetting("NOPE", "o/r").error, /not a repo setting/);
   assert.match(parseRepoList("a/1 a/2 a/3 a/4 a/5 a/6").error, /at most 5/);
   assert.deepEqual(rolledOver("o/a,o/new", "o/cur", "o/new"), { value: "o/cur,o/a" });
@@ -194,14 +198,19 @@ test("POST AUDIT_LOG_REPO: the old repo (variable, or the one the runner uses fr
   }
   assert.deepEqual(repoVars, { AUDIT_LOG_REPO: "o/audit-1", AUDIT_LOG_REPOS_OLD: "o/audit-0" }, "unchanged");
   let r = await call(env, "/admin/api/repos", { cookie, body: { name: "AUDIT_LOG_REPO", value: "o/audit-2" } });
+  assert.equal(r.r.status, 502, 'unknown source branch blocks the switch');
+  assert.equal(repoVars.AUDIT_LOG_REPO, 'o/audit-1');
+  repos['o/audit-1'] = {default_branch:'Old/logs@v2'};
+  r = await call(env, '/admin/api/repos', { cookie, body: { name: 'AUDIT_LOG_REPO', value: 'o/audit-2' } });
   assert.equal(r.r.status, 200, JSON.stringify(r.d));
-  assert.deepEqual(repoVars, { AUDIT_LOG_REPO: "o/audit-2", AUDIT_LOG_REPOS_OLD: "o/audit-1,o/audit-0" });
+  assert.deepEqual(repoVars, { AUDIT_LOG_REPO: 'o/audit-2', AUDIT_LOG_REPOS_OLD: 'o/audit-1@Old/logs@v2,o/audit-0' });
+  repoVars.AUDIT_LOG_BRANCH = 'Audit/current';
   secrets = { [SEC_ENV]: 1 };
   r = await call(env, "/admin/api/repos", { cookie, body: { name: "AUDIT_LOG_REPO", value: "o/audit-3", drop_secret: true } });
   assert.equal(r.r.status, 200, JSON.stringify(r.d));
   assert.deepEqual(r.d.secret, ["environment custom-github-mcp: deleted"]);
   assert.deepEqual(secrets, {});
-  assert.equal(repoVars.AUDIT_LOG_REPOS_OLD, "o/audit-2,o/audit-1,o/audit-0");
+  assert.equal(repoVars.AUDIT_LOG_REPOS_OLD, 'o/audit-2@Audit/current,o/audit-1@Old/logs@v2,o/audit-0');
   const st = (await call(env, "/admin/api/state", { method: "GET", cookie })).d;
   assert.match(st.log[0].what, /repos: .*AUDIT_LOG_REPO=o\/audit-3/);
 });

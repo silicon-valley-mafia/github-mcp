@@ -272,12 +272,22 @@ export function makeAuditAppend(gh, commitChanges) {
         const files = [{ path, bytes: Buffer.concat([old, Buffer.from(sep + String(text), "utf8")]) }];
         for (const x of also) {
           try {
-            let prev = "";
+            let prev = null;
             try {
-              prev = (await gh("GET", `/repos/${owner}/${repo}/contents/${x.path.split("/").map(encodeURIComponent).join("/")}?ref=${head}`, undefined, { accept: "application/vnd.github.raw", raw: true })).toString("utf8");
+              const bytes = await gh("GET", `/repos/${owner}/${repo}/contents/${x.path.split("/").map(encodeURIComponent).join("/")}?ref=${head}`, undefined, { accept: "application/vnd.github.raw", raw: true });
+              prev = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
             } catch (e) { if (e.status !== 404) throw e; }
+            // An existing raw history cannot be reconstructed from this flush alone.
+            if (prev === null && old.length) throw Object.assign(new Error("missing rollup"), { rollupStatus: "missing" });
             files.push({ path: x.path, bytes: Buffer.from(String(x.update(prev)), "utf8") });
-          } catch { /* the audit lines matter more than the rollup: write them without it */ }
+          } catch (e) {
+            // Durable even across runner restarts. Only an explicit full rebuild removes it.
+            const day = /(?:^|\/)(\d{4}-\d{2}-\d{2})\.json$/.exec(x.path)?.[1];
+            if (day) {
+              const status = e?.rollupStatus || (e?.code === "ERR_ENCODING_INVALID_ENCODED_DATA" ? "invalid" : "unavailable");
+              files.push({ path: x.path.replace(/\.json$/, ".rebuild.json"), bytes: Buffer.from(JSON.stringify({ day, status }) + "\n") });
+            }
+          }
         }
         return files;
       },

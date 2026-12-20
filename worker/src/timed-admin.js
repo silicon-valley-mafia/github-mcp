@@ -12,6 +12,7 @@
 //   - classic is only READ (the permissions document); no classic write, no KV write, no shadow write
 import { mirrorOn, shadowStub, RECON_DELETES_KEY, RECON_OAUTH_KEY, RECON_PENDING_KEY, OBSERVE_KINDS, OBSERVE_REASONS } from "./timed-mirror.js";
 import { loadProfiles, profileFor, TIERS } from "./profiles.js";
+import { reconcileOutcome } from "./timed-reconcile.js";
 import { translateRow, COPIED_FIELDS } from "./timed-classic.js"; // 3e-2: the ONE Worker-side importer besides the shadow object (pinned)
 import { parseRunnerSetting, TIMED_MIRROR_SETTINGS } from "./runner-settings.js";
 
@@ -69,7 +70,10 @@ function reconView(v) {
   for (const k of RECON_COUNTS) if (count(v.summary[k]) !== null) s[k] = v.summary[k];
   if (typeof v.summary.gate === "string") s.gate = RECON_GATE.includes(v.summary.gate) ? v.summary.gate : "other";
   if (v.summary.failed === true) s.failed = true;
-  return { at: v.at, summary: s };
+  if (v.summary.partial === true) s.partial = true;
+  const outcome = reconcileOutcome(s);
+  const last_success_at = outcome === "success" ? v.at : iso(v.last_success_at);
+  return { at: v.at, last_success_at, outcome, summary: s };
 }
 function gateView(g) {
   if (!isObj(g)) return null;
@@ -104,7 +108,7 @@ export async function timedStatus(env, now = Date.now()) {
     // feature = the shadow's own switch (3e-3): "on" | "off", "unknown" while the shadow cannot be read. Default off.
     mode: { mirror: "on", enforcement: "off", feature: "unknown", reconcile_batch: count(Number(batch)) },
     shadow: { available: false, reason: "unavailable", detail: "rpc_failed" },
-    sync: { state: "unknown", last_reconcile_at: null, lag_s: null, late: null },
+    sync: { state: "unknown", last_reconcile_at: null, last_success_at: null, last_attempt_outcome: null, lag_s: null, late: null },
     last_reconcile: null,
     // the reconcile's own KV lists: sizes only
     // 3f-1: sampled observations of classic decisions (null until the shadow answers; all zero while the tap is off)
@@ -120,10 +124,15 @@ export async function timedStatus(env, now = Date.now()) {
   out.mode.feature = gate ? (gate.feature_enabled ? "on" : "off") : "off"; // an unseeded shadow has no gate yet: off
   out.last_reconcile = reconView(r.last_reconcile);
   out.observations = observeView(r.observe);
-  const last = out.last_reconcile ? Date.parse(out.last_reconcile.at) : NaN;
+  const success = out.last_reconcile?.last_success_at ?? null;
+  const outcome = out.last_reconcile?.outcome ?? null;
+  const last = success ? Date.parse(success) : NaN;
   const lag = Number.isFinite(last) ? Math.max(0, Math.floor((now - last) / 1000)) : null;
   out.sync = {
-    state: !out.shadow.seeded ? "not_seeded" : gate && gate.state === "gap" ? "gap" : lag === null ? "no_reconcile_seen" : lag > TIMED_LAG_LATE_S ? "late" : "ok",
+    state: !out.shadow.seeded ? "not_seeded" : gate && gate.state === "gap" ? "gap"
+      : outcome === "failed" || outcome === "partial" ? outcome
+      : lag === null ? "no_reconcile_seen" : lag > TIMED_LAG_LATE_S ? "late" : "ok",
+    last_success_at: success, last_attempt_outcome: outcome,
     last_reconcile_at: out.last_reconcile ? out.last_reconcile.at : null, lag_s: lag, late: lag === null ? null : lag > TIMED_LAG_LATE_S,
   };
   return J(out);

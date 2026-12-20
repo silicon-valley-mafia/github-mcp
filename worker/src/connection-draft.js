@@ -4,7 +4,7 @@ export function pageBuild(env) {
   return typeof id === 'string' && /^[a-zA-Z0-9._-]+$/.test(id) ? id : 'local-editor-2';
 }
 // Self-contained: the admin HTML embeds this same implementation.
-export function connectionDraft(formatApp) {
+export function connectionDraft(formatApp, storage = () => globalThis.sessionStorage) {
   const latest = new Map(), outcomes = new Map();
   let generation = 0, current = null, base;
   function freeze(value) {
@@ -19,8 +19,60 @@ export function connectionDraft(formatApp) {
     current = id;
     base = profile && freeze(JSON.parse(JSON.stringify(profile)));
   }
+  const drafts = new Map();
+  const key = id => 'admin:connection-draft:v1:' + id;
+  function remember(fields, exactExpiry, historyAt) {
+    if (!current || !base) return false;
+    const raw = JSON.stringify({id:current, base, fields, exactExpiry, historyAt});
+    drafts.set(current, raw);
+    try { storage().setItem(key(current), raw); return true; }
+    catch { return false; }
+  }
+  function restore(id, profile, controls) {
+    try {
+      const raw = drafts.get(id) ?? storage().getItem(key(id));
+      if (!raw) return null;
+      const item = JSON.parse(raw);
+      const matches = (obj, model) => obj && typeof obj === 'object' && !Array.isArray(obj) &&
+        Object.keys(model).length === Object.keys(obj).length && Object.keys(model).every(k => Object.hasOwn(obj,k));
+      if (item?.id !== id || !matches(item.base,profile) || !matches(item.fields,controls) ||
+          Object.keys(controls).some(k => typeof controls[k] !== typeof item.fields[k]) ||
+          (item.exactExpiry != null && (typeof item.exactExpiry !== 'string' || !Number.isFinite(Date.parse(item.exactExpiry)))) ||
+          (item.historyAt != null && typeof item.historyAt !== 'string')) return null;
+      item.stale=!equal(item.base,profile);
+      if(!item.stale)open(id,profile);
+      drafts.set(id,raw);
+      return item;
+    } catch { return null; }
+  }
+  function saved(ticket) {
+    // Remove the submitted snapshot, even after switching panels. Only a
+    // genuinely newer edit of the same row may survive a successful reply.
+    if(latest.get(ticket.id)!==ticket)return;
+    const newer=drafts.get(ticket.id);
+    discard(ticket.id);
+    if(newer && newer!==ticket.snapshot && !owns(ticket)) {
+      drafts.set(ticket.id,newer);
+      try{storage().setItem(key(ticket.id),newer);}catch{}
+    }
+  }
+  function discard(id){
+    if(!id)return;
+    drafts.delete(id);
+    try{storage().removeItem(key(id));}catch{}
+  }
+  function clearAll(){
+    generation++;latest.clear();outcomes.clear();drafts.clear();current=null;base=null;
+    try{
+      const store=storage();
+      for(let i=store.length-1;i>=0;i--){
+        const name=store.key(i);
+        if(name?.startsWith('admin:connection-draft:'))store.removeItem(name);
+      }
+    }catch{}
+  }
   function submit(id) {
-    const ticket = {id, generation, base};
+    const ticket = {id, generation, base, snapshot:drafts.get(id)};
     latest.set(id, ticket);
     return ticket;
   }
@@ -60,6 +112,6 @@ export function connectionDraft(formatApp) {
     else fill({[key]:value});
     return true;
   }
-  return {open, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
+  return {open, remember, restore, saved, discard, clearAll, equal, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
     latest:ticket=>latest.get(ticket.id)===ticket, get base(){return base;}};
 }

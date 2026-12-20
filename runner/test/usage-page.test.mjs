@@ -62,11 +62,12 @@ test("reader: newest-first days, caches past days 10 min and today 60 s, bad / m
   assert.equal(out[0].rollup, null, "unreadable file -> no data, not a crash");
   assert.equal(out[1].rollup.events, 4);
   await r.days(2);
-  assert.equal(asked.length, 2, "second load comes from the cache");
+  assert.equal(out[0].issue,'invalid');
+  assert.equal(asked.length, 3, 'only verified successful reads are cached here');
   t += 61000; await r.days(2);
-  assert.deepEqual(asked.slice(2), ["2026-12-08"], "only today is re-read after 60 s");
+  assert.deepEqual(asked.slice(3), ["2026-12-08"], "only today is re-read after 60 s");
   t += 600000; await r.days(2);
-  assert.equal(asked.length, 5);
+  assert.equal(asked.length, 6);
   assert.equal((await r.days(500)).length, 400); // owner request 2026-12-09: no 31-day cap
   assert.equal((await r.days("x")).length, 1);
   const boom = makeUsageReader({ readDay: async () => { throw new Error("403"); } });
@@ -143,7 +144,7 @@ test("#162 step 2: oldLogRepos parses, drops invalid / duplicate / current, keep
   assert.equal(oldLogRepos({ AUDIT_LOG_REPOS_OLD: "o/a o/b o/c o/d o/e o/f o/g" }).length, 5);
 });
 
-test("#162 step 2: a day missing in the current log repo is read from the old repos in order; unreadable old repo = no data", async () => {
+test("#162 step 2: a day missing in the current log repo is read from the old repos in order; unreadable old repo marks coverage incomplete", async () => {
   const calls = [];
   const gh = async (m, p) => {
     calls.push(p);
@@ -159,6 +160,7 @@ test("#162 step 2: a day missing in the current log repo is read from the old re
   const real = Date.now; Date.now = () => now;
   try {
     const got = await r.days(1);
+    assert.equal(got[0].issue,'unavailable');
     assert.ok(got.some((d) => d.rollup), "the day came from o/old2 (its own default branch)");
   } finally { Date.now = real; }
   const i = (p) => calls.findIndex((c) => c.startsWith(p));
@@ -170,7 +172,7 @@ test("#162 step 2: a day missing in the current log repo is read from the old re
 test("#160 2b: rate samples keep the lowest per hour + source, merge across flushes, summarise -> rate_low", () => {
   const day = "2026-12-09";
   const evs = [ev("2026-12-09T06:10:00Z", "get_me", { gh: 1, src: "primary=1" })];
-  let text = rollupUpdater(day, evs, { at: "2026-12-09T06:10:00Z", samples: [{ source: "primary", remaining: 4224, limit: 5000 }, { source: "app", remaining: 6892, limit: 7600 }] })("");
+  let text = rollupUpdater(day, evs, { at: "2026-12-09T06:10:00Z", samples: [{ source: "primary", remaining: 4224, limit: 5000 }, { source: "app", remaining: 6892, limit: 7600 }] })(null);
   text = rollupUpdater(day, evs, { at: "2026-12-09T06:40:00Z", samples: [{ source: "primary", remaining: 3900, limit: 5000 }, { source: "app", remaining: 7000, limit: 7600 }] })(text);
   text = rollupUpdater(day, evs, { at: "2026-12-09T07:05:00Z", samples: [{ source: "primary", remaining: 4990, limit: 5000 }] })(text);
   const r = JSON.parse(text);
@@ -186,9 +188,9 @@ test("#160 2b: rate samples keep the lowest per hour + source, merge across flus
 test("#160 2b: no samples = no rate key (old files byte-identical); bad samples / other day ignored", () => {
   const day = "2026-12-09";
   const evs = [ev("2026-12-09T06:10:00Z", "get_me", { gh: 1 })];
-  assert.equal(rollupUpdater(day, evs)(""), rollupUpdater(day, evs, null)(""));
-  assert.ok(!("rate" in JSON.parse(rollupUpdater(day, evs)(""))));
-  assert.ok(!("rate" in JSON.parse(rollupUpdater(day, evs, { at: "2026-12-08T23:59:00Z", samples: [{ source: "app", remaining: 1, limit: 2 }] })(""))), "sample from another day");
+  assert.equal(rollupUpdater(day, evs)(null), rollupUpdater(day, evs, null)(null));
+  assert.ok(!("rate" in JSON.parse(rollupUpdater(day, evs)(null))));
+  assert.ok(!("rate" in JSON.parse(rollupUpdater(day, evs, { at: "2026-12-08T23:59:00Z", samples: [{ source: "app", remaining: 1, limit: 2 }] })(null))), "sample from another day");
   const r = addRateSamples(emptyRollup(day), "2026-12-09T06:00:00Z", [null, { source: "" , remaining: 1 }, { source: "app", remaining: "x" }, { source: "app", remaining: 5 }]);
   assert.deepEqual(r.rate, { "06": { app: { min: 5, limit: null, n: 1 } } });
   assert.equal(addRateSamples(emptyRollup(day), "bad", [{ source: "app", remaining: 5 }]).rate, undefined);
@@ -203,10 +205,10 @@ test("#160 2b: the audit flush folds the sampler into the rollup; a throwing sam
     rateSample: () => [{ source: "primary", remaining: 4100, limit: 5000 }] });
   log.add([{ at: at.toISOString(), tool: "get_me", decision: "allow", outcome: "ok" }]);
   await log.flush();
-  const r = JSON.parse(writes[0].also[0].update(""));
+  const r = JSON.parse(writes[0].also[0].update(null));
   assert.deepEqual(r.rate["06"].primary, { min: 4100, limit: 5000, n: 1 });
   const bad = makeAuditLog({ repoSpec: "o/logs", appendText, branch: "main", usage: { on: true, dir: "u" }, now: () => at, rateSample: () => { throw new Error("x"); } });
   bad.add([{ at: at.toISOString(), tool: "get_me", decision: "allow", outcome: "ok" }]);
   await bad.flush();
-  assert.ok(!("rate" in JSON.parse(writes[1].also[0].update(""))), "sampler error = no samples, flush still written");
+  assert.ok(!("rate" in JSON.parse(writes[1].also[0].update(null))), "sampler error = no samples, flush still written");
 });

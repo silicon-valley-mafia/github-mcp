@@ -400,3 +400,35 @@ To retry immediately, choose **Resolve pending change** and confirm. If recovery
 The backstop starts at most **2** runs per scheduled Sunday (hourly retries Sunday 03:30 through Saturday 23:59 UTC, one budget keyed by Sunday’s UTC date through the following Saturday, including across New Year). Set the repository variable `HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK` to an integer from **1 to 5** and redeploy to change the limit. An accepted dispatch counts even if GitHub returns no run ID. At the limit, check **Status** for the failure and start count; no further backstop runs start that week. A preflight error warns and continues archive-first cleanup without spending a backstop start. A delayed scheduled run that finds verified backstop completion since the last schedule edit in this window exits successfully before deletion and reports `already completed this week`. A green run marked **partial** still needs attention: Status lists persistent errors by reason and count. Check the workflow summary for affected targets.
 
 Blocked storage recovery continues checking live values, but sends an event and refresh only on a changed outcome or reason, with at most one reminder per hour while the same problem persists. Late failure reports still trigger an alert and refresh without replacing a newer rotation result.
+
+## Incomplete usage after rotation
+
+Usage reads the current audit destination and up to 5 previous repositories. For older destinations it reads only the branch indexes. Days present there are labelled `history_limit`; other days remain usable. A failed or truncated index cannot establish coverage and is reported as incomplete. `AUDIT_LOG_REPOS_OLD` can record `owner/repo@branch` (commas separate entries). A bare entry uses `AUDIT_LOG_BRANCH` when configured, otherwise its own default branch. Check read permission and the exact branch on each repository. On split UTC days the runner reads the raw audit files to distinguish copied calls from new calls. If those files are unavailable or counts disagree it cannot establish a full total. Legacy records without IDs are compared by exact normalized content and occurrence number; truly identical legacy calls on different shards cannot be distinguished from copies.
+
+**Incomplete usage range** means the page cannot verify all requested data. Retry the read; do not interpret a partial count as a period total. A `YYYY-MM-DD.rebuild.json` marker beside a daily rollup means raw audit lines were kept but the summary needs repair. Check access first, then use `usage-rebuild` for the affected day from its original JSONL. Do not remove the marker to hide an error. Verify the destination and branch before rebuilding historical data.
+
+## Connection draft after reload
+
+Reload in the same browser tab while still signed in. Logout or an HTTP 401 clears all connection drafts in that tab. Closing the editor, confirming discard, or completing a save or reset removes the submitted draft. Newer edits made during a save are protected. If the stored baseline changed, the page opens conflict review immediately instead of sending a stale write. The **restored draft** banner identifies unsaved edits; the original comparison baseline is retained. Resolve concurrent changes and Save explicitly. If browser session storage is blocked, copy edits before reloading. Closing the tab ends the session.
+
+## Policy store: BLOCKED versus pending
+
+Choose **Admin → Policy store → Compare copies**. Pending means a saved revision has not been published to live KV. **BLOCKED** means the live copy also differs unexpectedly. Calls still use live permissions. Retry, re-seed and writer switches cannot resolve this conflict. Do not import again to force a result.
+
+1. Review the differing connection IDs against the intended settings and private configuration history. Compare the live and pending digests and revision in **Review and publish pending version**. Cancel if the live changes are intentional or you cannot verify the pending permissions. No automatic merge is attempted.
+2. Confirm only if the pending revision should replace live permissions. This can expand access. The private Policy Book archives both exact documents in `policy_reviews` before KV publication. No policy text is returned by the review action. A stale revision, changed digest, active Stop or failed archive prevents this write. A failed publication leaves the pending revision available for review.
+3. Compare again after a lost reply. Verify the copies agree and publication is no longer pending before relying on the permissions. Resolve an emergency Stop through its existing controls, not this review.
+
+### Download archived policy versions
+
+In the authenticated Policy store panel, choose **List archived versions**, select the revision and side (live or pending), then **Download selected JSON**. The download checks the archived digest and does not restore or publish anything. Treat these files as private permission records.
+
+## Shadow reconciliation health
+
+The timed admin status reports `last_reconcile_at` (attempt), `last_attempt_outcome` and `last_success_at` separately. `lag_s` and `late` use the last full success. A failed or partial attempt does not reset age. More than 900 seconds since success is late. With no confirmed success, lag is unknown, not zero. Check the last reconciliation summary and gate state before treating the shadow as current.
+
+## Deployment: absent settings and pending profile imports
+
+When `ADMIN_MASTER_PASSWORD` is removed, deployment checks Worker secret binding names, not values. It lists up to 4 times with waits of 1, 2 and 3 seconds. A still-present binding or an unverifiable listing fails deployment. Check the selected Worker and account permissions before retrying.
+
+`accepted: true` means the import was accepted, not necessarily published. Deployment checks `published` and `publish_pending`, polling the same publication ID up to 4 times, 3 seconds apart, with an 8-second timeout per status request. A pending or unconfirmed result produces a warning in the Actions log and step summary. Check **Compare copies** before relying on the change. The workflow does not replay the import while polling.

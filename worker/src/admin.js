@@ -6,8 +6,8 @@
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
-import { PolicyError, hasWriter, replayPolicy, publishing } from './policy-writer.js';
-import { policyOn, followOn, policyPath, policyResponse, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
+import { PolicyError, hasWriter, replayPolicy, publishing, bookBase } from './policy-writer.js';
+import { policyOn, followOn, policyPath, policyResponse, policyArchive, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, loadForWrite, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
@@ -21,7 +21,7 @@ import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, res
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES, settingsTable } from "./runner-settings.js";
 import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
 import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
-import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, rolledOver, repoOptions } from "./repo-settings.js";
+import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, configuredAuditBranch, rolledOver, repoOptions } from "./repo-settings.js";
 import {connectionDraft,pageBuild} from './connection-draft.js';
 import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
 import {storageCommand,reconcile,withOwner} from './storage-recovery.js';
@@ -538,6 +538,23 @@ async function connectionsView(env, clientKeys) {
     presets: data.presets && typeof data.presets === "object" ? data.presets : {}, builtin_presets: BUILTIN_PRESETS, preset_notes: PRESET_NOTES };
 }
 
+// An unchanged import may match a Book head that never reached KV. Never
+// credit a later, different publication to this deployment.
+async function importPublication(data, expected, commit) {
+  const base = bookBase(data);
+  if (!base && !expected) return { published: true, publish_pending: false };
+  const publication_id = expected || base.digest;
+  let published = false;
+  if (base && publication_id && base.digest === publication_id) {
+    try {
+      const state = commit || await base.book.status();
+      published = state.digest === publication_id && state.publish_pending === false &&
+        (commit ? state.published === true : state.mode === 'book' && state.fenced === false && state.behind === false);
+    } catch { /* Publication is still unconfirmed. */ }
+  }
+  return { publication_id, published, publish_pending: !published };
+}
+
 // Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
 async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
@@ -566,6 +583,11 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     await env.STATE.delete("admin_fail");
     return j({ ok: true, enabled: true, mode: loginMode(s, env), master_password_set: !!env.ADMIN_MASTER_PASSWORD });
   }
+  if (b.action === 'import_profiles_status') {
+    if (typeof b.publication_id !== 'string' || !/^[a-f0-9]{64}$/.test(b.publication_id)) return j({ error: 'publication_id required' }, 400);
+    // Normal writer reads recover the pending outbox, never reapply config.
+    return j({ ok: true, ...await importPublication(await loadForWrite(env), b.publication_id) });
+  }
   if (b.action === "import_profiles") {
     // Config-file route (owner ruling: config file AND admin page, same store). The deploy workflow sends the JSON in
     // the optional secret PROFILES_CONFIG: { "default_tier"?: tier, "connections": { "<16-hex id>": profile, ... } }.
@@ -581,17 +603,18 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
       const t = row.tier;
       if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
     }
-    const result = { ok: true, imported: ids.length };
+    const result = { ok: true, accepted: true, imported: ids.length, published: true, publish_pending: false };
     if (!ids.length) return j({ ...result, changed: 0, snapshot: null });
     const data = clientKeys ? (await seedExistingKeys(env, clientKeys(env))).data : await loadForWrite(env);
     if (data.paused && !Array.isArray(data.paused.ids)) return j({ error: "invalid emergency stop state" }, 409);
     const { widened, heldOff, changed } = applyProfileRows(data, cfg.connections, ids, env, "before PROFILES_CONFIG import", true);
     if (heldOff.length) result.held_off_by_emergency_stop = heldOff;
-    if (!changed) return j({ ...result, changed: 0, snapshot: null });
+    if (!changed) return j({ ...result, ...await importPublication(data), changed: 0, snapshot: null });
     const wider = Object.entries(widened);
     if (wider.length) result.widened = widened;
     data.imported_at = new Date().toISOString();
-    await policyTxn(env, "import", data);
+    const commit = await policyTxn(env, "import", data);
+    Object.assign(result, await importPublication(data, null, commit));
     const s = await env.STATE.get("admin", "json") || (wider.length ? { enabled: false, sessions: [], log: [] } : null);
     if (s) {
       // Do not copy user-supplied rule values into the event archive.
@@ -628,7 +651,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     return j({ ...r, snapshot });
   }
   if (b.action === "backups_catalog") return j(await storeCatalog(env, b));
-  return j({ error: "action must be enable, disable, import_profiles, settings, export_profiles, restore_state or backups_catalog" }, 400);
+  return j({ error: "action must be enable, disable, import_profiles, import_profiles_status, settings, export_profiles, restore_state or backups_catalog" }, 400);
 }
 
 // Phase 0b (gaOA01 review R2, 2026-12-16; owner: admin changes must never interrupt live work): routes that mostly
@@ -670,7 +693,9 @@ export async function handleAdmin(request, env, path, deps) {
       return adminAttempt(request.clone(),scope,path,deps);
     });
     if (publishing(env) && response.ok && response.headers.get('content-type')?.includes('application/json')) {
-      return j({...await response.json(),publish_pending:true,warning:'saved, not yet in force (publishing)'});
+      const body = await response.json();
+      if (body.accepted === true) body.published = false;
+      return j({...body,publish_pending:true,warning:'saved, not yet in force (publishing)'});
     }
     return response;
   } catch (e) {
@@ -775,7 +800,11 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path.startsWith(policyPath)) {
     const action = path.slice(policyPath.length);
-    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear'].includes(action)) {
+    if (request.method==='POST' && followOn(env) && ['reviews','download'].includes(action)) {
+      try { return await policyArchive(env,action,await readBody(request)); }
+      catch { return j({error:'Archived policy unavailable or could not be verified.'},503); }
+    }
+    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear','reconcile'].includes(action)) {
       try {
         const result=await policyControl(env,action,await readBody(request),clientKeys);
         return j(result,result.ok?200:409);
@@ -939,7 +968,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const lease=lock && (await command({op:'manual'})).lease;
     if(lock && !lease)return j({error:'A storage change is pending. Refresh first.'},409);
     try {
-    const vars = await getRepoVariables(env, storageNames);
+    const vars = await getRepoVariables(env, [...storageNames,'AUDIT_LOG_BRANCH']);
     if (vars.error) return j({ error: `could not read the repo variables: ${vars.error}` }, 502);
     const results = {};
     const role=Object.keys(roles).find(k=>roles[k]===name);
@@ -958,8 +987,19 @@ async function handleAdminLocked(request, env, path, deps) {
       const live = deps.runnerLive ? await deps.runnerLive(env).catch(() => null) : null;
       const inUse = live?.storage?.roles?.audit?.repo || live?.storage?.repos?.find(r=>r.roles?.some(x=>x==='audit'||x==='audit log'))?.repo || '';
       const prev = vars.values.AUDIT_LOG_REPO || inUse;
-      if (prev && prev !== c.value) {
-        const o = rolledOver(vars.values.AUDIT_LOG_REPOS_OLD || "", prev, c.value);
+      if (prev && !eq(prev,c.value)) {
+        if (!validRepo(prev)) return j({error:'Invalid previous audit repository.'},400);
+        let branch = configuredAuditBranch(vars.values.AUDIT_LOG_BRANCH ?? env.AUDIT_LOG_BRANCH);
+        if (!branch) {
+          try {
+            const res = await fetch(`https://api.github.com/repos/${prev}`, { headers: {
+              authorization: ['Bearer', env.MCP_GH_PAT].join(' '), accept: 'application/vnd.github+json', 'user-agent': 'custom-github-mcp'
+            }, signal: AbortSignal.timeout(10000) });
+            if (res.ok) branch = (await res.json()).default_branch;
+          } catch {}
+          if (!branch) return j({error:'Cannot determine the previous audit branch; repository unchanged.'},502);
+        }
+        const o = rolledOver(vars.values.AUDIT_LOG_REPOS_OLD || "", prev, c.value, branch);
         if (o.error) return j({ error: o.error }, 400);
         results.AUDIT_LOG_REPOS_OLD = await setRepoVariable(env, "AUDIT_LOG_REPOS_OLD", o.value);
         if(results.AUDIT_LOG_REPOS_OLD.startsWith('error'))return j({error:'History was not saved; repository unchanged.'},502);
@@ -1588,7 +1628,7 @@ const VIEW=${JSON.stringify(view)};
 const onPage=(...v)=>VIEW==="all"||v.indexOf(VIEW)>=0;
 function fapT(v){return !v||v==="off"?"off":typeof v==="string"?v:[String(v.max_risk)].concat((v.allow||[]).map((x)=>"+"+x),(v.deny||[]).map((x)=>"-"+x),v.tokens?["tokens"]:[]).join(" ")}var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
 const $=(i)=>document.getElementById(i);${preview ? rulesScript : ''}${copy ? policyScript : ''}
-const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}let d={};try{d=await r.json()}catch(e){if(ac.signal.aborted||p==='/admin/api/connection')throw e}finally{clearTimeout(tm)}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Unsaved changes stay in the form.";$("login").scrollIntoView()}return{s:r.status,d}};
+const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}if(r.status===401)clearEditorSession();let d={};try{d=await r.json()}catch(e){if(ac.signal.aborted||p==='/admin/api/connection')throw e}finally{clearTimeout(tm)}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Connection drafts were cleared for privacy.";$("login").scrollIntoView()}return{s:r.status,d}};
 const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (check the current state before retrying)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}const g=document.getElementById("gmsg");if(g){g.innerHTML=h;g.hidden=false}};
 window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener("unhandledrejection",(e)=>pageErr((e.reason&&e.reason.message)||e.reason));
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1619,11 +1659,13 @@ let uBusy=false,uAgain=false,uTimer=null;async function uLoad(){if(uBusy){uAgain
 $("uauto").onchange=()=>{clearInterval(uTimer);uTimer=$("uauto").checked?setInterval(()=>{if(!document.hidden)uLoad().catch(()=>{})},60000):null};
 async function uLoad0(){udata=null;$("ucsv").disabled=true;$("ujson").disabled=true;const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":"")+($("uconn").value?"&conn="+encodeURIComponent($("uconn").value):"")+($("ucmp").checked?"&compare=1":""),undefined,60000);
 if(s!==200||d.error||!d.enabled){udata=null;$("ucsv").disabled=true;$("ujson").disabled=true}
-if(s!==200||d.error){$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';$("uwake").hidden=!(d&&d.asleep);return}$("uwake").hidden=true;
+if(s!==200||d.error){$('uout').innerHTML='';$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';$("uwake").hidden=!(d&&d.asleep);return}$("uwake").hidden=true;
 if(!d.enabled){$("umsg").textContent="usage rollups are off: "+(d.reason||"");$("uout").innerHTML="";return}
 {const cv=$("uconn").value,ids=(d.conn_ids||[]).slice();if(cv&&!ids.includes(cv))ids.push(cv);const nm=Object.fromEntries(Object.entries(profs).map(([k,v])=>[k,(v&&v.label)||""]));$("uconn").innerHTML='<option value="">all agents</option>'+ids.map((c)=>'<option value="'+esc(c)+'"'+(c===cv?" selected":"")+'>'+esc(nm[c]?nm[c]+" ("+c+")":c==="admin"?"admin page (you)":c)+'</option>').join("")}
 udata=d;$("ucsv").disabled=false;$("ujson").disabled=false;$("uat").textContent="loaded at "+new Date().toLocaleTimeString();
 $("umsg").textContent=(d.range?d.range.from+" \\u2192 "+d.range.to+" \\u00b7 ":"")+(d.range&&d.range.clamped?"limited to the last "+d.range.max_days+" days of that period \\u00b7 ":"")+(!d.range&&$("udays").value!=="1"&&$("udays").value!=="7"&&$("udays").value!=="14"?"this runner is older: longer periods and dates work after the next hand-over \\u00b7 ":"")+d.days.length+" day(s) with data"+(d.missing.length?" \\u00b7 no file for "+d.missing.length+" day(s)":"")+(d.test_calls&&d.test_calls.calls?" \\u00b7 "+d.test_calls.calls+" test calls ("+d.test_calls.errors+" deliberate errors) "+(d.test_calls.included?"included":"left out"):"");
+if(d.range?.incomplete){$('umsg').textContent='Incomplete usage range — only verified fragments are available.';$('ucsv').disabled=true;$('ujson').disabled=true;udata=null}
+else if(d.range?.comparison_incomplete)$('umsg').textContent+=' · Previous period incomplete; comparison unavailable.';
 $("uout").innerHTML=usageView(d,Object.fromEntries(Object.entries(profs).map(([k,v])=>[k,(v&&v.label)||""])))}
 $("uload").onclick=()=>uLoad().catch((e)=>pageErr(e&&e.message));
 $("uout").addEventListener("click",(ev)=>{const x=ev.target.closest&&ev.target.closest("[data-tip]");const o=$("uvtip");if(!x||!o)return;o.textContent=x.getAttribute("data-tip")});
@@ -1651,7 +1693,52 @@ $('cp').addEventListener('change',expiryInput);
 const editorBuild=${JSON.stringify(buildId)};
 const editor=(${connectionDraft.toString()})(fapT);
 let listGeneration=0;
-function edited(){dirty=true;editor.edit();const notice=$('cpb').querySelector('.m');if(notice)notice.textContent='Unsaved changes.';$('cpb').querySelector('[data-conflicts]')?.remove()}
+// Keep only the selected ID on this navigation entry, never the form contents.
+function selectDraft(id){
+  try{
+    const state={...history.state};
+    if(id)state.connectionDraft=id;else delete state.connectionDraft;
+    history.replaceState(state,'');
+  }catch{}
+}
+let recoveryId=null;
+try{if(performance.getEntriesByType('navigation')[0]?.type==='reload')recoveryId=cur=history.state?.connectionDraft??null}catch{}
+function clearEditorSession(){
+  editor.clearAll();recoveryId=null;selectDraft(null);cur=null;dirty=false;exactExpiry=null;pend=null;
+  $('cpb').replaceChildren();$('cp').style.display='none';$('rwarn').style.display='none';
+}
+function draftFields(box){
+  return Object.fromEntries([...box.querySelectorAll('[data-k]')].map(el=>[el.dataset.k,el.type==='checkbox'?el.checked:el.value]));
+}
+function keepDraft(box){
+  const stored=editor.remember(draftFields(box),exactExpiry,box.dataset.fh);
+  box.querySelector('[data-storage-warning]').hidden=stored;
+  selectDraft(stored?cur:null);
+}
+function restoreDraft(box,id,profile){
+  const current=draftFields(box);
+  const draft=editor.restore(id,profile,current);
+  if(!draft){editor.discard(id);return}
+  const expiry=draft.exactExpiry===undefined?localToIso(draft.fields.expires_at):draft.exactExpiry;
+  if(editor.equal(current,draft.fields)&&expiry===profile.expires_at){editor.discard(id);return}
+  if(draft.stale)editor.open(id,draft.base);
+  for(const el of box.querySelectorAll('[data-k]')){
+    const value=draft.fields[el.dataset.k];
+    if(el.type==='checkbox')el.checked=value;else el.value=value;
+  }
+  exactExpiry=draft.exactExpiry;
+  if(draft.historyAt)box.dataset.fh=draft.historyAt;
+  dirty=true;
+  const banner=box.querySelector('[data-restored-draft]');banner.hidden=false;
+  if(draft.stale){
+    banner.textContent='Restored draft: your draft was made against an older version. Review the differences before saving.';
+    const mine={...draft.fields,expires_at:expiry};
+    for(const k of ['repos','write_branches','deny_paths','allow_tools','deny_tools','api_rules'])mine[k]=csv(mine[k]||'');
+    mine.copy_needs_workflows=mine.copy_needs_workflows==='on';
+    conflictView(box,id,mine,profile,banner.textContent);
+  }
+}
+function edited(){dirty=true;editor.edit();keepDraft($('cpb'));const notice=$('cpb').querySelector('.m');if(notice)notice.textContent='Unsaved changes.';$('cpb').querySelector('[data-conflicts]')?.remove()}
 function showOutcomes(){
   for(const row of $('rows').querySelectorAll('tr[data-id]')){
     const text=editor.outcomes.get(row.dataset.id);if(!text)continue;
@@ -1667,7 +1754,7 @@ function conflictView(box,id,mine,theirs,reason){
   box.querySelector('[data-conflicts]')?.remove();box.querySelector('.bar').before(section);
   const pending=new Set(fields);
   function resolved(){
-    editor.open(id,theirs);dirty=true;delete box.dataset.ok;section.remove();
+    editor.open(id,theirs);dirty=true;delete box.dataset.ok;section.remove();keepDraft(box);
     box.querySelector('.m').textContent='Review your draft, then press Save.';
   }
   if(!fields.length){resolved();return}
@@ -1691,7 +1778,7 @@ function conflictView(box,id,mine,theirs,reason){
           }
           if(key==='expires_at')exactExpiry=value??null;
         }
-        editor.edit();dirty=true;pending.delete(key);card.remove();if(!pending.size)resolved();
+        editor.edit();dirty=true;pending.delete(key);card.remove();if(!pending.size)resolved();else keepDraft(box);
       };
       card.append(button);
     }
@@ -1722,9 +1809,11 @@ const popts=()=>{const b=Object.keys(presets.builtin);const og=(l,i)=>{const a=b
 const pget=(v)=>!v?null:v.startsWith("b:")?presets.builtin[v.slice(2)]:(presets.custom[v.slice(2)]||{}).fields;
 const fill=(box,p)=>{const J=(v)=>Array.isArray(v)?v.join(", "):v===true?"on":v===false?"off":(v??"");for(const k of ["tier","repos","write_branches","deny_paths","workflow_writes","copy_needs_workflows","api_rules","extra_tokens","token_choice","token_access","listing","allow_tools","deny_tools","calls_per_minute","full_app"]){const e=box.querySelector('[data-k="'+k+'"]');if(e&&k in p)e.value=k==="full_app"?fapT(p[k]):J(p[k])}if(typeof pkSync==="function")pkSync(box)};
 const selRow=()=>{for(const tr of document.querySelectorAll("#rows tr"))tr.classList.toggle("sel",tr.dataset.id===cur)};
-function closeP(){editor.open(null,null);cur=null;dirty=false;$("cp").style.display="none";selRow()}
+function closeP(){editor.discard(cur);recoveryId=null;selectDraft(null);editor.open(null,null);cur=null;dirty=false;$("cp").style.display="none";selRow()}
 function panel(id){const r=rowsById[id];if(!r){closeP();return}cur=id;dirty=false;const p=r.profile;editor.open(id,p);exactExpiry=p.expires_at??null;const t=(k,v,ph)=>'<input class="w" data-k="'+k+'" value="'+esc(v)+'"'+(ph?' placeholder="'+ph+'"':'')+'>';const box=$("cpb");box.dataset.id=id;delete box.dataset.ok;delete box.dataset.fh;
 box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection</b> <code>'+id+'</code>'+(r.present?"":r.oauth?' <span class="muted">(OAuth sign-in'+(r.via?" via "+esc(r.via):"")+')</span>':' <span class="err">(key removed)</span>')+(r.stored?"":' <span class="muted">(default: nothing stored yet)</span>')+'</p>'
++'<div role="status" data-restored-draft hidden>Restored draft from this tab. Review your changes before saving.</div>'
++'<div role="alert" class="err" data-storage-warning hidden>Tab storage unavailable. Copy your changes before reloading.</div>'
 +F("label","Your name for this connection.",t("label",p.label))+rbox(r)
 +'<fieldset><legend>Preset</legend><select data-p>'+popts()+'</select> <button data-a="preset">Apply</button><div class="h" data-pnote></div><div class="h">Fills the permission fields below. Nothing is saved until you press Save, so the warnings still apply. Label, on/off and expiry stay as they are.</div><input class="w" data-pn placeholder="name for a new preset, e.g. TDrive project"><div class="mt"><button data-a="psave">Save these settings as a preset</button> <button data-a="pdel">Delete the chosen preset</button></div><div class="h">A preset keeps tier, repos, write branches, deny paths, workflows, extra tokens, API rules, tools and calls/min: one per project works well.</div></fieldset>'
 +'<fieldset><legend>Access</legend>'
@@ -1754,8 +1843,13 @@ box.innerHTML='<p><button data-a="close" class="fr">Close</button><b>Connection<
 +'<fieldset><legend>Earlier versions</legend><div class="h">Every earlier version of this connection, newest first (the newest 5 shown; up to 500 kept, older ones stay in the config repo history). Load one to fill the form with it; nothing changes until you press Save, and the warnings still apply.</div>'
 +((r.history||[]).length?'<ol class="hv">'+r.history.map((e,i)=>'<li'+(i>=5?' hidden data-hx':'')+'><span class="muted">'+esc(String(e.at).replace("T"," ").slice(0,16))+' UTC · '+esc(e.reason||"")+(e.stored?'':' · was the default')+'</span><br>'+esc(psum(e.profile))+' <button data-a="hload" data-i="'+i+'">Load</button></li>').join("")+'</ol>'+(r.history.length>5?'<button data-a="hall">Show all '+r.history.length+' earlier versions</button>':''):'<div class="muted">none yet: the first save will keep the version it replaces</div>')+'</fieldset>'
 +'<div class="bar"><button data-a="save">Save</button> <button data-a="reset">Reset to default</button> <span class="m"></span></div>';
+// Only the navigation entry that owned the draft may recover it. A new
+// visit or explicit row selection starts from the live profile.
+if(recoveryId===id)restoreDraft(box,id,p);else editor.discard(id);
+recoveryId=null;
+selectDraft(dirty?id:null);
 $("cp").style.display="block";$("cp").scrollTop=0;pkSync(box);selRow()}
-$("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr||dirty&&cur===tr.dataset.id)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard the unsaved changes to "+cur+"?"))return;panel(tr.dataset.id)});
+$("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id]");if(!tr||dirty&&cur===tr.dataset.id)return;if(dirty&&cur!==tr.dataset.id&&!confirm("Discard unsaved changes to "+cur+"?"))return;if(cur!==tr.dataset.id){editor.discard(cur);selectDraft(null)}panel(tr.dataset.id)});
 $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)edited()});
 $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)edited()});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
@@ -1832,7 +1926,7 @@ $("cp").addEventListener("click",async(ev)=>{const btn=ev.target.closest("[data-
 const rf=()=>({full_app:g("full_app")?(g("full_app").value.trim()||"off"):"off",label:g("label").value,tier:g("tier").value,enabled:g("enabled").checked,calls_per_minute:g("calls_per_minute").value||null,repos:csv(g("repos").value),write_branches:csv(g("write_branches").value),deny_paths:csv(g("deny_paths").value),workflow_writes:g("workflow_writes").value.trim()||"off",copy_needs_workflows:g("copy_needs_workflows")?g("copy_needs_workflows").value==="on":false,api_rules:csv(g("api_rules").value),extra_tokens:g("extra_tokens").value.trim()||"default",token_choice:g("token_choice")?g("token_choice").value:"auto",token_access:g("token_access")?(g("token_access").value.trim()||"default"):"default",listing:g("listing").value,allow_tools:csv(g("allow_tools").value),deny_tools:csv(g("deny_tools").value),expires_at:readExpiry(exactExpiry,g("expires_at")),oauth_idle_days:g("oauth_idle_days")?g("oauth_idle_days").value.trim()||null:null});
 const msg=(h)=>{tr.querySelector(".m").innerHTML=h};
 if(a==="close"){if(dirty&&!confirm("Discard the unsaved changes?"))return;closeP();return}
-if(a==='reload'){if(dirty&&!confirm('Discard the unsaved changes?'))return;editor.edit();dirty=false;load();return}
+if(a==='reload'){if(dirty&&!confirm('Discard the unsaved changes?'))return;editor.discard(id);selectDraft(null);editor.edit();dirty=false;load();return}
 if(['save','reset','restore','dismiss'].includes(a)&&tr.querySelector('[data-conflicts]')){msg('Choose a value for each conflict first.');return}
 if(a==="test"){const v=(s)=>tr.querySelector(s).value.trim();const rp=v("[data-tr]").split("/");const args={};if(rp.length===2&&rp[0]&&rp[1]){args.owner=rp[0];args.repo=rp[1]}if(v("[data-tb]"))args.branch=v("[data-tb]");if(v("[data-tp]"))args.path=v("[data-tp]");
 const out=tr.querySelector("[data-tres]");const r=await api("/admin/api/test",{id,profile:rf(),tool:v("[data-tt]"),args});out.innerHTML=r.s!==200?'<span class="err">'+esc(r.d.error||("error "+r.s))+'</span>':r.d.allowed?'<span class="ok"><b>ALLOWED</b> ('+esc(r.d.effect)+' action)</span>':'<span class="err"><b>REFUSED</b> ('+esc(r.d.code)+'): '+esc(r.d.reason)+'</span>';return}
@@ -1865,6 +1959,14 @@ if(!res||res.s>=500||res.s===408||!res.d||res.s===200&&res.d.ok!==true){
   report('Outcome unknown. Checking saved values…');
   let check;try{check=await api('/admin/api/state')}catch{}
   const result=editor.verify(ticket,body.profile,check);
+  if(result==='saved'){
+    editor.saved(ticket);
+    if(editor.owns(ticket)){
+      selectDraft(null);dirty=false;tr.querySelector('[data-restored-draft]').hidden=true;
+      editor.open(id,check.d.rows.find(row=>row.id===id).profile);msg('saved (read-back).');
+    }
+    report('saved (read-back).');return;
+  }
   report(result+' (read-back). Draft kept.');return;
 }
 const {s,d}=res;
@@ -1873,6 +1975,13 @@ if(s===200){
   const text=d.publish_pending?'saved, not yet in force (publishing)':'saved at '+new Date().toISOString().slice(11,19)+' UTC';
   const detail=esc(text)+(wf===undefined?'':' (workflow-file writes: '+esc(Array.isArray(wf)?wf.join(', '):String(wf))+')')+(acInfo?'<br><span class="muted">'+esc(acInfo)+'</span>':'');
   report(text,detail);
+  editor.saved(ticket);
+  if(editor.owns(ticket)){
+    dirty=false;
+    selectDraft(null);
+    tr.querySelector('[data-restored-draft]').hidden=true;
+    tr.querySelector('[data-storage-warning]').hidden=true;
+  }
   if(!editor.owns(ticket)||d.publish_pending)return;
   dirty=false;
   try{await load(ticket,detail)}catch{report(text+'. Refresh unavailable.');return}
@@ -1885,7 +1994,7 @@ report('Not saved: '+(d.error||('HTTP '+s)));
 if(s===409&&d.code==='stale'&&d.current&&editor.owns(ticket))conflictView(tr,id,body.profile||rf(),d.current,d.error);
 });
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
-$("out").onclick=async()=>{await api("/admin/logout",{});load()};
+$("out").onclick=async()=>{clearEditorSession();await api("/admin/logout",{});load()};
 $("tset").onclick=async()=>{const mv=String($("mins").value).trim();if(mv===""){$("tmsg").textContent="type the minutes first (0 = no timer)";return}if(Number(mv)===0&&!confirm("Remove the auto-off timer? The admin page then stays on until the workflow admin-disable runs."))return;const {s,d}=await api("/admin/api/timer",{minutes:Number(mv)});$("tmsg").textContent=s===200?"":d.error;load()};
 $("tclr").onclick=async()=>{await api("/admin/api/timer",{minutes:null});load()};
 const xmsg=(s,d,ok)=>{$("xmsg").innerHTML=s===200?'<span class="ok">'+esc(ok)+' — '+esc(d.note||"")+'</span>':'<span class="err">'+esc(d.error||("error "+s))+'</span>'};

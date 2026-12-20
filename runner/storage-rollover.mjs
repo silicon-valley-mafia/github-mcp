@@ -2,7 +2,7 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {auditSettings} from './audit.mjs';
 import {parseInternalToken} from '../worker/src/token-rules.js';
 import {parseRunnerSetting} from '../worker/src/runner-settings.js';
-import {roles as productionRoles,drillRole,registry,historyKey as productionHistory,eq,unique,validRepo} from '../worker/src/storage-roles.js';
+import {roles as productionRoles,drillRole,registry,parseHistory,formatHistory,historyBranch,historyKey as productionHistory,eq,unique,validRepo} from '../worker/src/storage-roles.js';
 
 const check=(ok,message)=>{if(!ok) throw Error(message);};
 export const sizeFailure=e=>[403,413,422,507].includes(e?.status) &&
@@ -280,16 +280,17 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},writeMa
   const load=async version=>{
     const next=await control({op:'read'});
     check(Array.isArray(next.moves) && Number.isSafeInteger(next.revision),'storage coordinator unavailable');
-    const history={};
+    const history={},rawHistory={};
     for(const role of keys) {
       if(!next.moves.some(m=>m.after[role] && eq(base[role].repo,m.source)))continue;
       const raw=await read(historyKey(role));
-      history[role]=unique(String(raw||'').split(/[\s,]+/));
+      rawHistory[role]=raw;
+      history[role]=parseHistory(role,raw).old;
     }
     if(version===epoch && next.revision>=(state.revision||0)) {
       const resolved=resolveRoles(base,next,history);
-      for(const [role,old] of Object.entries(history)) {
-        if(!next.before?.[role]) resolved[role]={...resolved[role],old:old.filter(r=>!eq(r,resolved[role].repo))};
+      for(const [role,raw] of Object.entries(rawHistory)) {
+        if(!next.before?.[role]) resolved[role]={...resolved[role],...parseHistory(role,raw,resolved[role].repo)};
       }
       for(const [role,names] of Object.entries(next.orphans||{})) {
         if(!resolved[role])continue;
@@ -373,7 +374,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},writeMa
         const retryable=new Set(),used=[];
         for(const [role,d] of Object.entries(snapshot)) {
           used.push(d.repo);
-          const configured=String(vars[historyKey(role)]||'').split(/[\s,]+/);
+          const configured=parseHistory(role,vars[historyKey(role)]).old;
+          if(role==='audit')used.push(...configured);
           for(const name of d.old) {
             if(group.includes(role) && state.orphans?.[role]?.some(r=>eq(r,name)) &&
               ![...configured,...base[role].old].some(r=>eq(r,name)) &&
@@ -383,6 +385,8 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},writeMa
         }
         const info=(await admin('GET','/repos/'+source)).data;
         check(eq(info.full_name,source) && info.private===true,'source not private');
+        const sourceBranch=auditBranch||info.default_branch;
+        check(!group.includes('audit')||historyBranch(sourceBranch),'cannot record audit source branch');
         let next,lastSkipped;
         const retry=drill?null:claim.writerRetry;
         const patOnly=!drill && !(env.GH_APP_ID && env.GH_APP_PRIVATE_KEY &&
@@ -463,10 +467,11 @@ export function makeRollover({env,control,admin,credential,notify=()=>{},writeMa
         const changes={};
         for(const role of group) {
           const old=historyKey(role);
-          const history=unique([source,...String(vars[old]||'').split(/[\s,]+/),...snapshot[role].old]).filter(r=>!eq(r,next));
-          check(role!=='audit'||history.length<=5,'audit history full');
-          after[role]={repo:next,old:history};
-          changes[old]=history.join(',');
+          const prior=role==='audit'?source+'@'+sourceBranch:source;
+          const history=parseHistory(role,[prior,vars[old],formatHistory(snapshot[role])].join(','),next);
+          check(role!=='audit'||history.old.length<=5,'audit history full');
+          after[role]={repo:next,...history};
+          changes[old]=formatHistory(history);
         }
         for(const role of group) {
           const key=roles[role];

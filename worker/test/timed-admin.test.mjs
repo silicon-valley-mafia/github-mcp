@@ -194,7 +194,7 @@ test("3e-1 on: status = mode, sync / lag, counts, gate, the last reconcile (coun
   assert.deepEqual(b0.mode, { mirror: "on", enforcement: "off", feature: "on", reconcile_batch: 50 });
   assert.deepEqual(b0.shadow, { available: true, seeded: true, rows: 3, live_grants: 2, connections_with_grant: 1, bulk_rows: 50,
     gate: { stop_active: false, stop_epoch: 4, feature_enabled: true, state: "resumed", stop_at: "2026-12-17T10:00:00.000Z", seen: "2026-12-17T10:05:00.000Z" } });
-  assert.deepEqual(b0.sync, { state: "no_reconcile_seen", last_reconcile_at: null, lag_s: null, late: null });
+  assert.deepEqual(b0.sync, { state: "no_reconcile_seen", last_reconcile_at: null, last_success_at: null, last_attempt_outcome: null, lag_s: null, late: null });
   assert.equal(b0.last_reconcile, null);
   assert.deepEqual(b0.lists, { oauth_recorded: 2, oauth_pending: 1, deletes_outstanding: 1 }, "sizes only");
   assert.doesNotMatch(t0, /1111111111111111|3333333333333333|4444444444444444/, "no id from the reconcile lists");
@@ -213,11 +213,24 @@ test("3e-1 on: status = mode, sync / lag, counts, gate, the last reconcile (coun
   assert.equal(b1.sync.late, false);
   assert.ok(b1.sync.lag_s >= 0 && b1.sync.lag_s < 60);
   assert.equal(b1.sync.last_reconcile_at, b1.last_reconcile.at);
-  // an old note = late
+  const old = new Date(now - 20 * 60000).toISOString();
+  for (const [summary, outcome] of [[{ failed: true }, "failed"], [{ ...rec, seed_refused: 1 }, "partial"], [{ ...rec, partial: true }, "partial"]]) {
+    s.st.note = { at: new Date(now).toISOString(), last_success_at: old, summary };
+    const { sync } = await (await get(env, ctx, TIMED_STATUS_PATH, { cookie })).json();
+    assert.deepEqual([sync.state, sync.last_attempt_outcome, sync.last_success_at, sync.late], [outcome, outcome, old, true]);
+    assert.ok(sync.lag_s >= 1200);
+  }
+  s.st.note = { at: new Date(now).toISOString(), summary: { failed: true } };
+  const failed = await (await get(env, ctx, TIMED_STATUS_PATH, { cookie })).json();
+  assert.deepEqual([failed.sync.state, failed.sync.lag_s, failed.sync.late], ["failed", null, null]);
+  s.st.note = { at: old, summary: rec };
+  const late = await (await get(env, ctx, TIMED_STATUS_PATH, { cookie })).json();
+  assert.deepEqual([late.sync.state, late.sync.late], ["late", true]);
+  // Unknown gate outcomes cannot establish success.
   s.st.note = { at: new Date(Date.now() - 20 * 60000).toISOString(), summary: { deleted: 0, seeded: 1, skipped: 0, seed_refused: 0, gate: "Not A Code SECRET-LABEL", extra: "SECRET-LABEL" } };
   const t2 = await (await get(env, ctx, TIMED_STATUS_PATH, { cookie })).text(), b2 = JSON.parse(t2);
   clean(t2);
-  assert.deepEqual([b2.sync.state, b2.sync.late], ["late", true]);
+  assert.deepEqual([b2.sync.state, b2.sync.late], ["partial", null]);
   assert.deepEqual(b2.last_reconcile.summary, { deleted: 0, seeded: 1, skipped: 0, seed_refused: 0, gate: "other" }, "anything that is not a count or a KNOWN outcome is dropped / replaced");
 });
 

@@ -27,6 +27,7 @@ export const COPIED_FIELDS = Object.freeze(CLASSIC_FIELDS.filter((k) => !NOT_COP
 const ID_RE = /^[a-f0-9]{16}$/;
 // step 3c: classic's tier list, for the shadow seed's default_tier check (the shadow object imports only this file)
 export const CLASSIC_TIERS = Object.freeze([...TIERS]);
+
 const own = (o, k) => !!o && Object.prototype.hasOwnProperty.call(o, k);
 const isObj = (v) => !!v && typeof v === "object" && !Array.isArray(v);
 const MAX_MS = 8.64e15;

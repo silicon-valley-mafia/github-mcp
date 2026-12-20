@@ -454,7 +454,7 @@ test("pin: expires_at == now is EXPIRED (checkCall, filterTools, connectionOff);
 });
 
 import { readdirSync, readFileSync } from 'node:fs';
-test('pin: classic put and private Book publisher only, 12 writer groups including revoke and sweep', () => {
+test('pin: classic put and private Book publisher only, 13 writer groups including revoke and sweep; 3 live puts including reconcile', () => {
   const root = new URL('../src/', import.meta.url);
   const puts = [], writers = [];
   for (const file of readdirSync(root).filter(name => name.endsWith('.js'))) {
@@ -463,7 +463,10 @@ test('pin: classic put and private Book publisher only, 12 writer groups includi
     for (const m of source.matchAll(/await policyTxn\(env, "([a-z-]+)", data\)/g)) writers.push(m[1]);
     assert.doesNotMatch(source,/await saveProfiles\(/);
   }
-  assert.deepEqual(puts.sort(),['policy-publisher.js','profiles.js']);
+  // Reviewed second Book put: reconcile requires confirmation, Book mode, no markers,
+  // and a matching pending revision and reviewed digests. It rejects stopped, paused or
+  // previously published live versions, archives both documents and rechecks live bytes.
+  assert.deepEqual(puts.sort(),['policy-publisher.js','policy-publisher.js','profiles.js']);
   assert.deepEqual(writers.sort(),['seed','import','reconnect','connection','app','presets','guard','stop','resume','backup','sign-in','revoke','sweep'].sort());
 });
 

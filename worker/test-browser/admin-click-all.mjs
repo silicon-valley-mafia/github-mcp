@@ -851,9 +851,24 @@ try {
       cur = { events: [], http: [], dialogs: [], sent: [] };
       await row(id).click();
     };
+    const reopen = async (key, savedAlready = false) => {
+      await settle();
+      await page.reload();
+      if (savedAlready) await row(key).click();
+      else await page.locator(`#cpb[data-id="${key}"] [data-restored-draft]`).waitFor({timeout:5000});
+    };
+    const banner = page.locator('#cpb [data-restored-draft]');
     const finish = async (name, expected) => {
       await settle();
       await takeCsp();
+      if(await page.locator('#cp').isVisible()){
+        const mode=dialogMode;dialogMode='accept';
+        try {await page.locator('#cpb [data-a="close"]').click();} finally {dialogMode=mode;}
+        step(name+': editor closes and clears the draft',!await page.locator('#cp').isVisible() && await page.evaluate(()=>{
+          try {return !history.state?.connectionDraft && !Object.keys(sessionStorage).some(k=>k.startsWith('admin:connection-draft:'));}
+          catch {return !history.state?.connectionDraft;}
+        }));
+      }
       const unexpected = cur.events.filter(e => !expected(e));
       step(name + ': no unexpected browser errors', !unexpected.length && cur.http.every(h => h.status === 409 && h.url === '/admin/api/connection'), unexpected.map(e => e.text).join('; '));
       cur = null;
@@ -871,6 +886,8 @@ try {
         admin.m.set('profiles', JSON.stringify(data));
         // Refresh as on re-login: the list sees the new row but the draft must keep its opening base.
         await page.evaluate(() => window.load());
+        // Both explicit saves still exercise the real 409 response. A reload
+        // after that must show the conflict again without a second POST.
         const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
         const stale = await response.json(), sent = response.request().postDataJSON();
         const conflict = page.locator('[data-conflict-field="calls_per_minute"]');
@@ -880,6 +897,14 @@ try {
           response.status() === 409 && stale.code === 'stale' && !!stale.error && stale.current.calls_per_minute === 45 &&
           stale.current.label === 'other tab' && await page.locator('[data-conflict-field]').count() === 2 &&
           (await conflict.innerText()).includes('12') && (await conflict.innerText()).includes('45'));
+        if(choice==='theirs'){
+          await reopen(id);
+          await conflict.waitFor({timeout:5000});
+          step('reload immediately opens older-version review without posting',await banner.isVisible() &&
+            /restored draft.*your draft was made against an older version/i.test(await banner.innerText()) &&
+            await label.inputValue()===draft && await limit.inputValue()==='12' &&
+            cur.sent.filter(s=>s==='POST /admin/api/connection').length===1);
+        }
         await page.locator('[data-conflict-field="label"] [data-choice="mine"]').click();
         await conflict.locator(`[data-choice="${choice}"]`).click();
         const selected = choice === 'mine' ? 12 : 45;
@@ -889,6 +914,8 @@ try {
         step('W2-01 ' + choice + ': explicit Save rebases and persists both choices', retry.ok() &&
           retry.request().postDataJSON().base.calls_per_minute === 45 && await outcome(saved) &&
           (await profile()).label === draft && (await profile()).calls_per_minute === selected);
+        await reopen(id, true);
+        step('successful Save clears the matching draft', !await banner.isVisible() && await label.inputValue() === draft);
         await finish('W2-01', e => e.kind === 'console' && /status of 409/.test(e.text));
         if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
       }
@@ -935,6 +962,8 @@ try {
             await label.inputValue() === 'newer draft' && (target === id || !/\bsaved\b/i.test((await page.locator('#cpb .m').allTextContents()).join(' '))) &&
             !/\bsaved\b/i.test((await row(other).locator('[data-save-outcome]').allTextContents()).join(' ')));
         } finally { release(); await page.unroute(write); }
+        await reopen(target);
+        step('delayed Save cannot erase newer tab edits', await banner.isVisible() && await label.inputValue() === 'newer draft');
         await finish('W2-08', () => false);
       }
 
@@ -969,6 +998,8 @@ try {
       admin.m.set('profiles', JSON.stringify(data));
       await start();
       await label.fill('label only');
+      await reopen(id);
+      step('label draft restored with expiry', await banner.isVisible() && await label.inputValue() === 'label only');
       const [response] = await Promise.all([page.waitForResponse(write, { timeout: 5000 }), save.click()]);
       const sent = response.request().postDataJSON();
       const stored = await profile();
@@ -976,6 +1007,16 @@ try {
         sent.base.expires_at === expiry && sent.profile.expires_at === expiry &&
         stored.label === 'label only' && stored.expires_at === expiry && await outcome(saved));
       await finish('W2-15', () => false);
+
+      await start();
+      await page.evaluate(() => Object.defineProperty(window, 'sessionStorage', {
+        configurable:true, get(){throw new DOMException('Unavailable','SecurityError');}
+      }) && true);
+      await label.fill('storage blocked');
+      step('storage refusal warns without blocking edits', await page.locator('#cpb [data-storage-warning]').isVisible());
+      await save.click();
+      step('storage refusal still permits Save', await outcome(saved) && (await profile()).label === 'storage blocked');
+      await finish('blocked draft storage', () => false);
     } finally {
       cur = null;
       if (original === undefined) admin.m.delete('profiles'); else admin.m.set('profiles', original);
@@ -1245,9 +1286,29 @@ try {
     await page.waitForSelector('#policyRetry:enabled');
     step('Policy store: pending blocks rollback',await page.isDisabled('#policyBack') && (await result()).includes('saved, not yet in force'));
     await page.click('#policyRetry');await page.waitForSelector('#policyBack:enabled');
+    admin.blockPolicy();await page.click('#policyCheck');
+    await page.waitForSelector('#policyReconcile:enabled');
+    step('Policy store: blocked beats pending', (await result()).includes('BLOCKED') && await page.isDisabled('#policyRetry') && await page.isDisabled('#policySeed'));
+    dialogMode='dismiss';await page.click('#policyReconcile');await page.waitForSelector('#policyCheck:enabled');
+    step('Policy store: cancelled review preserves both copies', admin.m.get('profiles')===original+' ' && cur.dialogs.at(-1).message.includes('RISKY CHANGE'));
+    dialogMode='accept';await page.click('#policyCheck');await page.waitForSelector('#policyReconcile:enabled');
+    await page.click('#policyReconcile');await page.waitForSelector('#policyBack:enabled');
+    step('Policy store: confirmed review publishes the pending version', (await result()).includes('Both versions archived') && admin.m.get('profiles')===original);
+    await page.click('#policyReviews');
+    await page.waitForSelector('#policyDownload:enabled');
+    step('Policy store: archive lists only metadata',await page.locator('#policyVersion option').count()===2 && !(await page.content()).includes(original));
+    for (const [index,side] of ['live','pending'].entries()) {
+      await page.selectOption('#policyVersion',{index});
+      const [file]=await Promise.all([page.waitForEvent('download',{timeout:10000}),page.click('#policyDownload')]);
+      const chunks=[];
+      for await (const chunk of await file.createReadStream()) chunks.push(chunk);
+      step('Policy store: exact archived '+side+' bytes',file.suggestedFilename().includes('-'+side+'-') &&
+        Buffer.concat(chunks).equals(Buffer.from(side==='live'?original+' ':original)) && admin.m.get('profiles')===original);
+      await file.delete();
+    }
     await page.click('#policyBack');
     step('Policy store: retry and flip back',await until(async()=>admin.policyMode()==='kv' && (await result()).includes('Mode: kv')));
-    step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===5 && cur.dialogs.some(x=>x.message.includes('stuck write markers')) && !cur.http.length && admin.m.get('profiles')===original);
+    step('Policy store: confirmations and unchanged profile bytes',cur.dialogs.length===7 && cur.dialogs.some(x=>x.message.includes('stuck write markers')) && !cur.http.length && admin.m.get('profiles')===original);
     cur=null;delete admin.env.POLICY_FOLLOW;
   }
 

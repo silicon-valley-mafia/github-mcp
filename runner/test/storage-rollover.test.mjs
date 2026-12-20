@@ -774,6 +774,18 @@ test('audit role creates the configured branch from the default head and verifie
   assert.ok(f.ops.lastIndexOf('verified')>f.ops.indexOf('plan'));
   assert.equal(f.vars.get('AUDIT_LOG_REPO'),next);
 });
+for(const configured of ['', 'records/weekly'])test(`audit history pins ${configured||'source default'} across handover`,async()=>{
+  const f=auditSuccessor(configured),live=f.make();
+  f.repos.get(source).default_branch='Previous/Default';
+  f.vars.set('AUDIT_LOG_REPOS_OLD','Me/Older@Logs/x@v2,me/legacy');
+  assert.equal(await live.rotate(source),true);
+  const branch=configured||'Previous/Default';
+  assert.equal(f.vars.get('AUDIT_LOG_REPOS_OLD'),`${source}@${branch},Me/Older@Logs/x@v2,me/legacy`);
+  const expected={repo:next,old:[source,'Me/Older','me/legacy'],oldBranches:{[source]:branch,'me/older':'Logs/x@v2'}};
+  assert.deepEqual(await live.resolve('audit'),expected);
+  assert.deepEqual(await f.make().resolve('audit'),expected);
+  assert.deepEqual(registry(Object.fromEntries(f.vars)).audit,expected);
+});
 test('audit creation denial reports no access before plan and retries the same successor',async()=>{
   const f=auditSuccessor();f.deny=true;
   const first=f.make();assert.equal(await first.rotate(source),false);

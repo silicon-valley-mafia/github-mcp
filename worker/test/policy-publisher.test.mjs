@@ -165,3 +165,70 @@ test('4.5a overlap replays the loser from a fresh document, one effect per winne
   assert.equal(reads,3);assert.equal(effects,2);assert.equal(writes.length,2);
   assert.deepEqual(Object.keys(JSON.parse(kv.value).connections).sort(),['a'.repeat(16),'b'.repeat(16)]);
 });
+
+import {policyResponse,policyControl,policyArchive} from '../src/policy-copy.js';
+async function blockedFixture(t,live=doc(9)){
+  const f=await fixture(t);await f.activate();
+  const put=f.kv.put;f.kv.put=async()=>{throw Error('offline');};
+  const pending=doc(1);
+  const saved=await f.book.commit(f.seed.digest,pending,'connection');assert.ok(saved.publish_pending);
+  f.kv.value=live;
+  const env={POLICY_COPY:'on',POLICY_FOLLOW:'on',STATE:f.kv,POLICY_BOOK:{idFromName:n=>n,get:()=>f.book}};
+  const proof=await policyResponse(env,'digests',()=>[]);
+  assert.ok(proof.blocked&&proof.fenced&&proof.publish_pending);assert.match(proof.warning,/^BLOCKED/);
+  assert.doesNotMatch(JSON.stringify(proof),/seeded.*yes/);
+  const body={confirm:'reconcile',reviewed:true,from:'book',revision:proof.revision,digest:proof.kv_digest,prior:proof.digest};
+  const review=overrides=>policyControl(env,'reconcile',{...body,...overrides},()=>[]);
+  return {f,env,put,pending,live,proof,review};
+}
+test('blocked pending write needs current reviewed proof, not Retry or reseed',bookOptions,async t=>{
+  const {f,env,review,put,live,pending}=await blockedFixture(t);f.kv.put=put;
+  for(const action of ['retry','reseed'])assert.equal((await policyControl(env,action,{confirm:action},()=>[])).ok,false);
+  for(const change of [{reviewed:false},{revision:0},{from:'kv'},{confirm:'retry'},{prior:'0'.repeat(64)},{digest:'1'.repeat(64)}])assert.equal((await review(change)).ok,false);
+  assert.deepEqual(f.writes,[]);assert.equal(f.kv.value,live);
+  assert.equal((await review()).ok,true);assert.deepEqual(f.writes,[pending]);
+  assert.equal((await review()).ok,false);
+  const rows=f.db.prepare('SELECT side,body FROM policy_reviews ORDER BY side,seq').all();
+  assert.deepEqual(rows.map(r=>[r.side,Buffer.from(r.body).toString()]),[['live',live],['pending',pending]]);
+  const status=await f.reopen().status();assert.ok(!status.fenced&&!status.publish_pending);
+});
+test('archive reads exact multipart bytes after restart without publishing or changing SQLite',bookOptions,async t=>{
+  const {f,env,review,live,pending,proof}=await blockedFixture(t,doc('雪'.repeat(100000))+'\r\n');
+  assert.equal((await review()).ok,false);
+  f.book=f.reopen();
+  const changes=()=>f.db.prepare('SELECT total_changes() n').get().n, before=changes();
+  const key={revision:proof.revision,live_digest:proof.kv_digest,pending_digest:proof.digest};
+  const list=await policyArchive(env,'reviews',{offset:0});
+  assert.deepEqual(await list.json(),{reviews:[key],more:false});
+  const get=(side,extra={})=>policyArchive(env,'download',{...key,side,...extra});
+  for (const [side,value] of [['live',live],['pending',pending]]) {
+    const r=await get(side);
+    assert.ok(Buffer.from(await r.arrayBuffer()).equals(Buffer.from(value)));
+  }
+  assert.equal((await get('pending',{live_digest:'0'.repeat(64)})).status,404);
+  await assert.rejects(get('head'));
+  assert.equal(changes(),before);assert.deepEqual(f.writes,[]);assert.ok(f.kv.value===live);
+  f.db.exec("DELETE FROM policy_reviews WHERE side='live' AND seq=0");
+  await assert.rejects(get('live'));
+});
+test('failed reviewed publication retains both copies, pending revision and fence across restart',bookOptions,async t=>{
+  const {f,review,put,live,pending}=await blockedFixture(t);
+  assert.equal((await review()).ok,false);assert.equal(f.kv.value,live);
+  f.book=f.reopen();f.kv.put=put;
+  const status=await f.book.retry();assert.ok(status.fenced&&status.publish_pending);assert.deepEqual(f.writes,[]);
+  assert.equal((await f.book.read()).text,pending);assert.ok((await review()).ok);
+  assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM policy_reviews').get().n,2);
+});
+test('archive failure prevents KV publication and a changed snapshot cannot reuse approval',bookOptions,async t=>{
+  const {f,review,put,proof}=await blockedFixture(t);f.kv.put=put;
+  f.db.exec("CREATE TRIGGER reject_review BEFORE INSERT ON policy_reviews BEGIN SELECT RAISE(ABORT,'no space'); END");
+  await assert.rejects(review(),/no space/);assert.deepEqual(f.writes,[]);
+  f.kv.value=doc(8);assert.equal((await f.book.reconcile(proof.kv_digest,proof.digest,proof.revision)).ok,false);
+  assert.ok((await f.book.status()).publish_pending);
+});
+test('review never overwrites emergency Stop',bookOptions,async t=>{
+  const {f,env,review,put}=await blockedFixture(t);f.kv.put=put;
+  const at=new Date().toISOString();f.kv.value=JSON.stringify({connections:{},paused:{at,ids:[]},policy_stop:at});
+  const fresh=await policyResponse(env,'digests',()=>[]);
+  assert.equal((await review({digest:fresh.kv_digest})).ok,false);assert.deepEqual(f.writes,[]);
+});

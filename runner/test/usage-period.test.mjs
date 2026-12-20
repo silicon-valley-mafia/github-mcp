@@ -27,7 +27,7 @@ test("usagePeriod: last N days, all, custom range, future 'to', limits and plain
 
 function dayRollup(day, calls) {
   const evs = Array.from({ length: calls }, () => ({ at: day + "T10:00:00Z", conn: "c1", tool: "list_files", decision: "allow", outcome: "ok", ms: 5 }));
-  return parseRollup(rollupUpdater(day, evs)(""), day);
+  return parseRollup(rollupUpdater(day, evs)(null), day);
 }
 
 test("reader 'all' starts at the first recorded day and reads only days that have a file (8 at a time)", async () => {

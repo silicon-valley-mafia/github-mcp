@@ -1,4 +1,4 @@
-import { PolicyBookCore } from './policy-book.js';
+import { PolicyBookCore, PART_BYTES } from './policy-book.js';
 
 // A single private RPC queue covers the asynchronous KV boundary as well as
 // SQLite. A failed operation does not poison the next request. The outbox is
@@ -46,16 +46,19 @@ function overlayStop(text,live,pending) {
 }
 export class PolicyPublisher {
   #core;
+  #storage;
   #sql;
   #kv;
   #tail = Promise.resolve();
   constructor(ctx, kv) {
     this.#core = new PolicyBookCore(ctx);
+    this.#storage=ctx.storage;
     this.#kv = kv;
     this.#sql = ctx.storage.sql;
     // Keep the original 32 inline slots bounded. Overflow markers live in
     // separate rows so a missing finish never disables ordinary KV saves.
     this.#sql.exec('CREATE TABLE IF NOT EXISTS classic_overflow (token TEXT PRIMARY KEY)');
+    this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_reviews (revision INTEGER, live_digest TEXT, pending_digest TEXT, side TEXT, seq INTEGER, body BLOB NOT NULL, PRIMARY KEY(revision,live_digest,pending_digest,side,seq))');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_writer (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)');
   }
   #run(fn) {
@@ -124,6 +127,59 @@ export class PolicyPublisher {
   }
   status() { return this.#run(()=>this.#inspect([],false)); }
   digests(ids) { return this.#run(()=>this.#inspect(ids,true)); }
+  reviews(offset) {
+    return this.#run(()=>this.#sql.exec(`SELECT DISTINCT revision,live_digest,pending_digest FROM policy_reviews
+      ORDER BY revision DESC,live_digest DESC,pending_digest DESC LIMIT 26 OFFSET ?`,offset).toArray());
+  }
+  reviewBytes({revision,live_digest,pending_digest},side) {
+    return this.#run(()=>{
+      // A retry can archive another live version for the same pending revision.
+      const rows=this.#sql.exec(`SELECT seq,body FROM policy_reviews WHERE revision=? AND live_digest=?
+        AND pending_digest=? AND side=? ORDER BY seq`,revision,live_digest,pending_digest,side).toArray();
+      if (!rows.length) return null;
+      const bytes=new Uint8Array((rows.length-1)*PART_BYTES+rows.at(-1).body.byteLength);
+      for (const [i,{seq,body}] of rows.entries()) {
+        if (seq!==i || !body.byteLength || body.byteLength>PART_BYTES ||
+            (i<rows.length-1 && body.byteLength!==PART_BYTES)) throw new Error('Invalid archive');
+        bytes.set(new Uint8Array(body),i*PART_BYTES);
+      }
+      return bytes.buffer;
+    });
+  }
+  // Never discard the outbox or adopt an unfamiliar live document. The owner
+  // authorizes publication of exactly the compared pending revision. Preserve
+  // both byte strings privately before any KV mutation, including on failure.
+  reconcile(expected,prior,revision) {
+    return this.#run(async()=>{
+      const state=this.#state(), refused={ok:false};
+      if(state.mode!=='book'||state.pending===null||state.pending!==revision||this.#markers(state))return refused;
+      const head=await this.#core.read();
+      if(head.version!==revision||head.digest!==prior||!documentOf(head.text))return refused;
+      const live=await this.#kv.get('profiles','text'), parsed=documentOf(live);
+      if(!parsed||parsed.policy_stop||parsed.paused||!expected||expected===prior||
+         expected!==await hash(live)||state.published.includes(expected))return refused;
+      // A fresh unknown digest may have been observed only by status().
+      state.fenced=true;this.#save(state);
+      this.#storage.transactionSync(()=>{
+        for(const [side,text] of [['live',live],['pending',head.text]]) {
+          const bytes=new TextEncoder().encode(text);
+          for(let offset=0;offset<bytes.length;offset+=PART_BYTES) {
+            this.#sql.exec('INSERT OR IGNORE INTO policy_reviews VALUES (?,?,?,?,?,?)',
+              revision,expected,prior,side,offset/PART_BYTES,bytes.slice(offset,offset+PART_BYTES).buffer);
+          }
+        }
+      });
+      // Recheck after archiving: a concurrent emergency Stop always wins.
+      if(await this.#kv.get('profiles','text')!==live)return refused;
+      try {await this.#kv.put('profiles',head.text);}
+      catch {return {ok:false,publish_pending:true,fenced:true};}
+      state.fenced=false;
+      // The archived external version was never published by this writer.
+      // If it reappears, require another comparison rather than auto-repair.
+      this.#record(state,head.digest);
+      return {ok:true,revision,publish_pending:false};
+    });
+  }
   // Explicit recovery only. Refuse a stale comparison or a pending narrowing.
   reseed(expected,prior) {
     return this.#run(async()=>{
@@ -190,7 +246,7 @@ export class PolicyPublisher {
     const live = await this.#kv.get('profiles','text');
     const digest = await hash(live);
     if (digest === head.digest) {
-      if (state.pending !== null) this.#record(state,digest);
+      if (state.pending !== null) {state.fenced=false;this.#record(state,digest);}
       return head;
     }
     if (!state.published.includes(digest)) {
