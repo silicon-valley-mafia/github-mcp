@@ -3,8 +3,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import { makeTokenPool, appJwt, isRateLimited, secondaryRetrySeconds } from "../token-pool.mjs";
 import { makeGh } from "../aggregator.mjs";
-import { makeCallOfficial } from "../server.mjs";
-import { storageProofSources } from "../server.mjs";
+import { makeCallOfficial, storageProofSources } from "../server.mjs";
 import { runInternal } from "../call-context.mjs";
 
 // TODO-6 #103: a reserve token with its OWN rate-limit bucket (GitHub App, or a PAT of another account).
