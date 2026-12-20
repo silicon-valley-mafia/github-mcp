@@ -1,3 +1,17 @@
+import { runRecord } from './housekeeping-backup.mjs';
+
+export const reasonCode = e => Number.isInteger(e?.status) && e.status>=400 && e.status<=599 ? `http_${e.status}` :
+  e?.name==='TimeoutError' || e?.name==='AbortError' ? 'timeout' : 'transport';
+const emptyZip=Buffer.from('504b0506'+'00'.repeat(18),'hex');
+// GitHub can return a canonical empty ZIP when jobs never started. A rerun
+// can also list jobs inherited from earlier attempts; check the attempt itself.
+async function emptyAttempt(gh,full,id,attempt,signal) {
+  const {data}=await gh('GET',`/repos/${full}/actions/runs/${id}/attempts/${attempt}/jobs?per_page=100`,undefined,{signal});
+  return Array.isArray(data?.jobs) && data.total_count===data.jobs.length && data.jobs.every(job=>
+    Number.isSafeInteger(job.run_attempt) && job.run_attempt>0 && (job.run_attempt<attempt ||
+      (job.run_attempt===attempt && job.status==='completed' && Array.isArray(job.steps) && !job.steps.length &&
+        !job.runner_id && ['cancelled','skipped','failure'].includes(job.conclusion))));
+}
 import { checkRepo, commitChanges, gitBlobSha, sha256 } from './aggregator.mjs';
 import { buildZip } from './folder-tools.mjs';
 import { registry } from '../worker/src/storage-roles.js';
@@ -6,7 +20,7 @@ import { registry } from '../worker/src/storage-roles.js';
 export async function archiveTarget(gh, args, live) {
   const role = live ? await live.resolve('housekeeping') : registry(process.env).housekeeping;
   const target = role.repo;
-  if (args.backup_repo && args.backup_repo !== target) throw new Error('Backup configuration mismatch; restart the runner');
+  if (args.backup_repo && args.backup_repo !== target) throw Object.assign(new Error('Backup configuration mismatch; restart the runner'),{code:'destination_changed'});
   if (!target && (process.env.HOUSEKEEPING_BACKUP_REPO || process.env.LOG_KEEP_REPO) && args.archive_logs!==false)
     throw new Error('Expected backup owner/repo');
   if (!target || args.archive_logs === false) {
@@ -74,7 +88,7 @@ async function archived(gh, sink, dir, deadline) {
     }
     for (const row of rows) {
       const key = `${row.run_id}-${row.run_attempt}`;
-      if (row.part_blob_sha === part && (row.logs === 'expired' ||
+      if (row.record?.id===row.run_id && row.record.run_attempt===row.run_attempt && row.record.status==='completed' && row.part_blob_sha === part && (row.logs === 'expired' ||
           (row.logs === `${key}.zip` && row.bytes > 0 && /^[a-f0-9]{64}$/.test(row.sha256)))) known.add(key);
     }
   }
@@ -109,7 +123,7 @@ async function persist(gh, sink, dir, entries, rows, commit) {
 // Pending contains only complete runs. An attempt can force a part boundary mid-run; that run is
 // queued only after all earlier parts verified and the final attempt was staged. Never start a new
 // download past deadline, but yield the entire verified group even when read-back ran long.
-export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limit = 95000000, commit = commitChanges, live } = {}) {
+export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limit = 95000000, commit = commitChanges, live, backup_repo } = {}) {
   let entries = [], rows = [], pending = [], dir, known, size = 22;
   const months = new Map(), branches = new Map();
   const flush = async function* () {
@@ -138,7 +152,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         yield* flush();
         if (Date.now() >= deadline) return;
         dir = next;
-        if (live && known) sink=await archiveTarget(gh,{archive_logs:true},live);
+        if (live && known) sink=await archiveTarget(gh,{archive_logs:true,backup_repo},live);
         const key=JSON.stringify([sink.owner,sink.repo,sink.branch,sink.old,dir]);
         known=months.get(key);
         if (!known) {
@@ -168,7 +182,10 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         try {
           data = await gh('GET', `/repos/${full}/actions/runs/${run.id}/attempts/${attempt}/logs`, undefined,
             { raw: true, maxRawBytes: limit - 1, signal: AbortSignal.timeout(Math.max(1, deadline - Date.now())) });
-          if (!completeZip(data)) throw new Error('Invalid ZIP');
+          if (Buffer.isBuffer(data) && data.equals(emptyZip)) {
+            if (!await emptyAttempt(gh,full,run.id,attempt,AbortSignal.timeout(Math.max(1,deadline-Date.now()))))
+              throw Object.assign(Error('Unconfirmed empty ZIP'),{code:'empty_unconfirmed'});
+          } else if (!completeZip(data)) throw Object.assign(Error('Invalid ZIP'),{code:'invalid_zip'});
         } catch (e) {
           if (rateLimited(e)) { out.stopped = 'Log rate limit'; return; }
           if (e.status !== 410) {
@@ -183,7 +200,10 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
                 else if (rateLimited(check)) { out.stopped = 'Run rate limit'; return; }
                 else error=`Run ${run.id}: cannot confirm run after log download 404`;
               }
-            } else error=`Run ${run.id} attempt ${attempt}: log download failed or invalid`;
+            } else {
+              const code=['invalid_zip','empty_unconfirmed'].includes(e.code)?e.code:reasonCode(e);
+              error=`log_download:${code}`;
+            }
             skip = true; break;
           }
         }
@@ -191,7 +211,7 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
         if (cost + 22 >= limit) { error=`Run ${run.id}: oversized logs`; skip = true; break; }
         if (size + cost >= limit || rows.length >= 100) yield* flush();
         if (data) entries.push({ name, data, unixMode: 0o100644 });
-        rows.push({ run_id: run.id, run_attempt: attempt, ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
+        rows.push({ run_id: run.id, run_attempt: attempt, record:runRecord(run), ...(data ? { logs: name, bytes: data.length, sha256: sha256(data) } : { logs: 'expired' }) });
         size += cost;
       }
       pending.push({ run, skip, vanished, error });
@@ -199,7 +219,8 @@ export async function* archiveGroups(gh, sink, full, runs, deadline, out, { limi
     }
     yield* flush();
   } catch (e) {
-    if (rateLimited(e)) out.stopped = 'Archive rate limit';
+    if(e.code==='destination_changed')out.destination_changed=true;
+    else if (rateLimited(e)) out.stopped = 'Archive rate limit';
     else out.errors.push('Archive lookup, commit or verification failed; remaining runs retained');
   }
 }
