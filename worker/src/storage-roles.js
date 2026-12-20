@@ -121,6 +121,7 @@ export async function coordinate(storage,b,now=Date.now()) {
       s.last={source:s.plan?.source||b.source,at:now,ok:false};
       // A failed writer check can precede plan storage.
       remember(s,{...b,source:s.last.source});
+      if(s.plan&&!b.rolledBack)s.problem='Runner could not verify rollback';
       if (b.rolledBack && s.plan) {
         // A runner starting during compensation may have used the successor.
         // Keep it for reads only, never as evidence authorizing a redirect.

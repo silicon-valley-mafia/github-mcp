@@ -1361,6 +1361,9 @@ async function handleHealth(request, env) {
 // The admin page status panel (#135) shows the detailed health record; the page itself is behind its login.
 export const healthDetail = (env) => healthBody(env, true);
 // Live /status of the registered runner A (version, calls served, idle time); null when none is registered. Never wakes.
+export function storageMessage(op,late) {
+  return op==='commit'?'Storage rollover completed; refresh sent':late?'Storage rollover failed after lease expiry; refresh sent':'Storage rollover failed; check storage status';
+}
 async function storageCall(env,action,role,repo,layer='a') {
   const runner=await getRunner(env,true,layer);
   if(!runner || env.PC_PROVIDER==='on')return false;
@@ -1588,7 +1591,7 @@ export default {
         if(drill)return json({...result,drill:true});
         if (!result.stale && (op==='commit'||op==='fail')) {
           ctx.waitUntil(Promise.allSettled(['a','b'].map(layer=>storageCall(env,'refresh',null,null,layer))));
-          ctx.waitUntil(storageEvent(env,op==='commit'?'Storage rollover completed; refresh sent':result.late?'Storage rollover failed after lease expiry; refresh sent':'Storage rollover failed; check storage status').catch(()=>{}));
+          ctx.waitUntil(storageEvent(env,storageMessage(op,result.late)).catch(()=>{}));
         }
         return json(result);
       }

@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import {coordinate,registry,validPlan} from '../../worker/src/storage-roles.js';
 import {reconcile,lateFailure,withOwner} from '../../worker/src/storage-recovery.js';
 import {backstopAlerts} from '../../worker/src/admin.js';
-import worker from '../../worker/src/index.js';
+import worker,{storageMessage} from '../../worker/src/index.js';
+test('completion reports a refresh, not a local marker write',()=>{
+  assert.equal(storageMessage('commit'),'Storage rollover completed; refresh sent');
+  assert.match(storageMessage('fail',true),/lease expiry; refresh sent/);
+});
 const source='o/logs-1',next='o/logs-2';
 const plan={source,next,before:{logs:{repo:source,old:[]}},after:{logs:{repo:next,old:[source]}},
   vars:{LOG_KEEP_REPO:source,LOG_KEEP_REPO_OLD:null},changes:{LOG_KEEP_REPO_OLD:source,LOG_KEEP_REPO:next}};
