@@ -1575,7 +1575,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <span>Written with</span><span id="evwith">the main token</span></div>
 <p id="evnote" class="muted"></p>
 <p><button type="button" id="evsave" disabled>Save</button> <button type="button" id="evflush" disabled>Write now</button> <button type="button" id="evretry" hidden>Try again</button> <button type="button" id="evack" hidden>I have checked the week list</button> <span id="evmsg" role="status"></span></p>
-<h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul>
+<h3>Older weeks</h3><p id="evwmsg" class="muted"></p><ul id="evweeks" class="evw"></ul><button type="button" id="evyears" hidden>Older years</button>
 <div id="evview" hidden><h3 id="evvt"></h3><ul id="evvl" class="evl"></ul><p><button type="button" id="evmore">Show older</button> <button type="button" id="evclose">Close</button> <span id="evvmsg" class="muted" role="status"></span></p></div></div></section></div>
 <div id="rwarn" role="alertdialog" aria-labelledby="rwh"><div><h3 id="rwh">&#9888; RISKY CHANGE &mdash; connection <code id="rwid"></code></h3><p>This save gives the connection powerful access:</p><ul id="rwlist"></ul><p id="rwother" class="muted"></p><p>Only continue if you trust the agent that uses this connection.</p><p><button id="rwyes">Yes, save anyway</button> <button id="rwno">Cancel</button></p></div></div>
 <script nonce="${nonce}">
@@ -2005,6 +2005,37 @@ const evDirty=()=>{if(!evD)return false;const f=evForm(),c=evD.cfg;return f.on!=
 function evGate(){const ok=evOk&&!evBusy&&!evUnk&&!evD.cfg_unconfirmed,dirty=evDirty();$("evsave").disabled=!ok;$("evflush").disabled=!ok||dirty||!evD.cfg.repo;
 const pre=evD&&evD.cfg_unconfirmed?"Saved state unconfirmed - reload (Try again). Last known: ":"Saved: ";$("evnote").textContent=!evOk?"":(evD.cfg.repo?pre+(evD.cfg.on?"on":"off")+", "+evD.cfg.repo+", branch "+evD.cfg.branch:pre+(evD.cfg.on?"on":"off")+", no repository yet")+(dirty?" · You changed the fields above. Save first: Write now uses what is saved.":"")}
 /* -> true: shown; false: could not be loaded; null: the answer was overtaken (a newer action or a newer read) and was dropped untouched */
+let evYearCursor=null,evYearSeq=0,evSource=null,evWeekSeq=0;
+const evDestination=c=>JSON.stringify([c.repo,c.branch,c.identity,c.rev]);
+function evDestinationChanged(c){
+  const key=evDestination(c);if(evSource===key)return;
+  evSource=key;evYearSeq++;evWeekSeq++;evYearCursor=null;evW=null;
+  $('evview').hidden=true;$('evvl').innerHTML='';$('evweeks').innerHTML='';$('evyears').hidden=true;
+}
+function evRenderYears(data,append){
+  const weeks=new Map();
+  for(const w of [...(append?evD.weeks:[]),...data.weeks])if(w&&w.path)weeks.set(w.path,w);
+  evD.weeks=Array.from(weeks.values());
+  $('evweeks').innerHTML=evD.weeks.map(w=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+'</button></li>').join('');
+  evYearCursor=/^[0-9]{4}$/.test(data.weeks_more||'')?String(data.weeks_more):null;
+  $('evyears').hidden=!evYearCursor;$('evyears').disabled=false;
+}
+$('evyears').onclick=async()=>{
+  if(!evYearCursor||$('evyears').disabled||evBusy)return;
+  const cursor=evYearCursor,source=evSource,seq=++evYearSeq;
+  $('evyears').disabled=true;$('evwmsg').textContent='Loading older years…';
+  const {s,d}=await evApi('/admin/api/events?years_before='+encodeURIComponent(cursor));
+  if(seq!==evYearSeq||cursor!==evYearCursor||source!==evSource)return;
+  $('evyears').disabled=false;
+  if(s!==200||!d?.cfg||d.weeks_error||!Array.isArray(d.weeks)||d.cfg_unconfirmed){
+    $('evwmsg').textContent=d?.weeks_error||d?.error||'Older years unavailable. Try again.';return;
+  }
+  if(evDestination(d.cfg)!==source){await evLoad();return}
+  if(d.weeks_more&&(!/^[0-9]{4}$/.test(d.weeks_more)||String(d.weeks_more)>=cursor)){
+    $('evwmsg').textContent='Older years could not be confirmed. Try again.';return;
+  }
+  evRenderYears(d,true);$('evwmsg').textContent=evD.weeks.length?'Choose a week to read it.':'No week files found in these years.';
+};
 async function evLoad(fill){if(!onPage("overview"))return false;const g=evGen,q=++evSeq,r=await evApi("/admin/api/events"),s=r.s,d=r.d;
 if(g!==evGen||q!==evSeq)return null;
 if(s!==200||!d||!d.cfg){if(s!==401){if(r.lost)evSay("The server could not be reached. Nothing was loaded; what you typed is still here.");else $("evmsg").innerHTML=evErr(d,s);if(!evOk)$("evstat").textContent="The settings could not be loaded. Nothing can be saved or written until they are.";$("evretry").hidden=false}evGate();return false}
@@ -2014,7 +2045,7 @@ const keep=evOk&&!fill&&evDirty();evD=d;evOk=true;evUnk=!!evPend;$("evretry").hi
 if(!keep){$("evon").checked=!!c.on;$("evrepo").value=c.repo;$("evbranch").value=c.branch}
 const n=o?o.count+(o.unqueued||0):0,nf=o&&o.full?o.full.length:0;$("evstat").textContent=[c.on?"On":"Off",d.cfg_unconfirmed?"the saved settings could not be confirmed just now, so nothing can be saved or written until they can":"",!o?"how many events are waiting is not known"+(d.outbox_error?" ("+d.outbox_error+")":""):n?n+(n===1?" event is":" events are")+" waiting to be written":"nothing is waiting",o&&o.busy?"a write is running":"",nf?nf+(nf===1?" week file is":" week files are")+" full; "+(nf===1?"its":"their")+" events wait":"",o&&o.dropped?o.dropped+" old events were dropped (at most 500 can wait)":"",rc&&rc.dropped?rc.dropped+" events were lost before they could be queued":"",l?"last write "+evTime(l.at)+": "+(l.ok?"worked":"failed"+(l.error?" ("+l.error+")":"")):""].filter(Boolean).join(" · ");
 evGate();
-$("evweeks").innerHTML=d.weeks.map((w)=>'<li><button type="button" data-evw="'+esc(w.path)+'">'+esc(w.key)+"</button></li>").join("");
+evDestinationChanged(c);evYearSeq++;evRenderYears(d,false);
 if(d.weeks_error)$("evwmsg").innerHTML=evErr({error:d.weeks_error});else $("evwmsg").textContent=!c.repo?"Choose a repository and save first.":d.weeks.length?"Choose a week to read it.":"No week files yet.";
 sugLoad().then((g)=>{$("evrepos").innerHTML=((g&&g.repos)||[]).filter((r)=>r.indexOf("*")<0).map((r)=>'<option value="'+esc(r)+'">').join("")}).catch(()=>{});return true}
 for(const i of ["evon","evrepo","evbranch"]){$(i).addEventListener("input",evGate);$(i).addEventListener("change",evGate)}
@@ -2043,7 +2074,7 @@ const n=evD.cfg;if(n.rev===c.rev){evUnk=true;$("evretry").hidden=false;evGate();
 else if(n.on===on&&n.repo===repo&&n.branch===(branch||"main")){evSay("saved (the answer was lost on the way; this was read back from the server)",true);load()}
 else evSay("The answer did not arrive, and the saved settings are now different from what you sent. Look at the line under the fields before you save again.");return}
 const {s,d}=r;if(s!==200){$("evmsg").innerHTML=evErr(d,s);await evLoad();if(g!==evGen)return;$("evmsg").innerHTML=evErr(d,s);if(d&&d.changed)alert("Someone saved other settings in the meantime. Nothing was changed.\\n\\nWhat you typed is still in the fields; the line under them shows what is saved now. Check and save again.");return}
-if(d.cfg&&Number.isFinite(d.cfg.rev))evD.cfg=d.cfg;evGate();evSay("saved",true);if(d.note)alert(d.note);
+if(d.cfg&&Number.isFinite(d.cfg.rev)){evDestinationChanged(d.cfg);evD.cfg=d.cfg;}evGate();evSay("saved",true);if(d.note)alert(d.note);
 const l=await evLoad(true);if(g!==evGen)return;if(l===false)evSay("saved - but the card could not be refreshed. Press Try again.",true);load()};
 $("evflush").onclick=async()=>{if(!evOk||evBusy||evUnk||evD.cfg_unconfirmed||evDirty()||!evD.cfg.repo)return;const c=evD.cfg,o=evD.outbox,n=o?o.count+(o.unqueued||0):null,op=evId();
 if(!confirm("Write the waiting events now?\\n\\nRepository: "+c.repo+"\\nBranch: "+c.branch+"\\nWaiting: "+(n===null?"not known":n+(n===1?" event":" events"))+"\\n\\n"+(c.on?"":"Writing is switched off. This is one write by hand; it stays off afterwards.\\n\\n")+"What is written is kept forever: lines are only added to the files, never changed or removed."))return;
@@ -2052,9 +2083,19 @@ if(r.lost||(r.s===200&&!(r.d&&Array.isArray(r.d.wrote)))){evPend={op};await evCh
 const {s,d}=r,out=()=>{$("evmsg").innerHTML=s===200?'<span class="ok">'+(d.running?"a write is already running and has not finished yet; look again in a moment":(d.joined?"a write was already running; its result: ":"")+(d.wrote.length?"written to "+esc(d.wrote.join(", ")):"nothing new to write"))+(d.blocked&&d.blocked.length?" · too big to add to: "+esc(d.blocked.join(", "))+" (those events stay waiting)":"")+(d.left?" · "+d.left+" still waiting":"")+"</span>":evErr(d,s)};
 out();await evLoad();if(g===evGen)out()};
 evGate();
-async function evOpen(path,before){if(!before){evW={path,next:null,n:0};$("evvt").textContent="Week "+path.slice(7,11)+"-"+path.slice(12,15);$("evvl").innerHTML="";$("evview").hidden=false}$("evvmsg").textContent="loading…";$("evmore").hidden=true;
-const {s,d}=await api("/admin/api/events?path="+encodeURIComponent(path)+"&limit=50"+(before?"&before="+encodeURIComponent(before):""));if(!evW||evW.path!==path)return;
-if(s!==200){$("evvmsg").innerHTML=evErr(d,s);$("evmore").hidden=!evW.next;return}
+async function evOpen(path,before){
+  if(!evD?.cfg)return;
+  const cursor=before||null;
+  if(cursor&&(!evW||evW.path!==path||evW.next!==cursor||evW.loading))return;
+  if(!cursor){evW={path,next:null,n:0,source:evSource};$('evvt').textContent='Week '+path.slice(7,11)+'-'+path.slice(12,15);$('evvl').innerHTML='';$('evview').hidden=false}
+  const view=evW,seq=++evWeekSeq,rev=evD.cfg.rev;view.loading=true;
+  $('evvmsg').textContent='loading…';$('evmore').hidden=true;
+  const {s,d}=await evApi('/admin/api/events?path='+encodeURIComponent(path)+'&limit=50'+(cursor?'&before='+encodeURIComponent(cursor):''));
+  if(view!==evW||seq!==evWeekSeq||view.source!==evSource||view.next!==cursor||rev!==evD.cfg.rev)return;
+  view.loading=false;
+  if(s!==200){$('evvmsg').innerHTML=evErr(d,s);$('evmore').hidden=!view.next;return}
+  if(!d||d.rev!==rev||d.path!==path||!Array.isArray(d.events)||!Number.isSafeInteger(d.total)||view.n+d.events.length>d.total||
+     (d.more&&(!d.next||d.next===cursor))){$('evvmsg').textContent='Week or settings changed. Refresh and open the week again.';$('evretry').hidden=false;return}
 $("evvl").insertAdjacentHTML("beforeend",d.events.map((e)=>"<li><time>"+esc(evTime(e.at))+"</time>"+esc(e.text)+"</li>").join(""));evW.n+=d.events.length;evW.next=d.more?d.next:null;$("evmore").hidden=!d.more;
 $("evvmsg").textContent=evW.n+" of "+d.total+" events, newest first"+(d.bad?" · "+d.bad+" lines could not be read":"");if(!before)$("evview").scrollIntoView({block:"nearest"})}
 $("evweeks").addEventListener("click",(e)=>{const b=e.target.closest("button[data-evw]");if(b)evOpen(b.dataset.evw)});
