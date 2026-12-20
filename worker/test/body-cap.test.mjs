@@ -147,6 +147,33 @@ test("KV budget (free plan: 1,000 writes/day): initialize, tools/list and tool c
   assert.deepEqual(env.STATE.ops, before, "no KV put / delete on the per-call path");
 });
 
+test('S3c-03: malformed registration cannot publish a runner or tool cache', async () => {
+  const {env,ctx} = setup();
+  const post = (body,headers={}) => worker.fetch(new Request('https://w.example.workers.dev/runner/register', {
+    method:'POST', headers:{'content-type':'application/json','x-runner-key':RUNNER_KEY,...headers},body
+  }),env,ctx);
+  const before = {...env.STATE.ops};
+  for (const raw of ['{','null','false','7','[]','"str"']) assert.equal((await post(raw)).status,400);
+  const tools = Array.from({length:512},(_,i)=>({name:`tool_${i}`}));
+  tools[0].name='a'.repeat(128);
+  for (const transport of [{url:TUNNEL},{transport:'vpc'}]) {
+    for (const run_id of [undefined,null,'','5a','1'.repeat(21),-1,1.5,[1],{},true,Number.MAX_SAFE_INTEGER+1]) {
+      assert.equal((await post(JSON.stringify({...transport,run_id}))).status,400);
+    }
+    for (const invalid of [null,{},'x',[null],[[]],[{}],[{name:7}],[{name:''}],[{name:'bad name'}],
+      [{name:'a/b'}],[{name:'a'.repeat(129)}],[{name:'a'},{name:'a'}],[...tools,{name:'extra'}]]) {
+      assert.equal((await post(JSON.stringify({...transport,run_id:'7',tools:invalid}))).status,400);
+    }
+  }
+  const exact=JSON.stringify({url:TUNNEL,run_id:'9'.repeat(20),tools}).padEnd(MB,' ');
+  assert.equal((await post(exact+' ')).status,413);
+  assert.equal((await post(exact+' ',{'content-length':'8'})).status,413);
+  assert.equal((await post('é'.repeat(MB/2+1))).status,413);
+  assert.deepEqual(env.STATE.ops,before);
+  assert.equal((await post(exact)).status,200);
+  assert.equal(JSON.parse(env.STATE.m.get('tools')).tools.length,512);
+});
+
 test("register stores only well-formed caps", async () => {
   const { env, ctx } = setup();
   const r = await worker.fetch(new Request("https://w.example.workers.dev/runner/register", {

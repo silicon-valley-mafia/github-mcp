@@ -1,5 +1,9 @@
 # Hosting it yourself (HTTP mode)
 
+### Runner registration limits
+
+`POST /runner/register` authenticates the runner key first. Quick Tunnel and VPC registrations require a JSON object of at most 1,048,576 bytes, measured on the incoming stream. `run_id` is required: send 1–20 decimal digits as a string; nonnegative safe JSON integers are also accepted. If supplied, `tools` must be an array of at most 512 objects with unique names matching `[A-Za-z0-9_.-]{1,128}`. Oversize bodies return HTTP 413; malformed registrations return HTTP 400 before route testing or state changes. These are fixed protocol limits, independent of `MCP_MAX_BODY_MB`.
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 What this file is for: running the server on your own machine or container over HTTP, without Cloudflare or GitHub
