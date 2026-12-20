@@ -547,15 +547,15 @@ export function maxBodyBytes(env) {
   return p.value === Infinity ? Infinity : p.value * 1048576;
 }
 const PEEK_BYTES = 65536;
-export async function readBodyCapped(request, max) {
+export async function readBodyCapped(request, max, verifyLength = false) {
   const cl = request.headers.get("content-length");
   const declared = cl !== null && /^\d+$/.test(cl.trim()) ? Number(cl) : null;
   if (!request.body) return { text: "" };
-  if (declared !== null && declared <= max) return { text: await request.text() };
+  if (!verifyLength && declared !== null && declared <= max) return { text: await request.text() };
   const reader = request.body.getReader();
   const parts = [];
   let n = 0;
-  if (declared !== null) { // too large: read just the start (for the id), then stop
+  if (declared !== null && declared > max) { // too large: read just the start (for the id), then stop
     while (n < PEEK_BYTES) { const { done, value } = await reader.read(); if (done) break; parts.push(value); n += value.byteLength; }
     try { await reader.cancel(); } catch {}
     return { tooLarge: declared, head: joinBytes(parts, n) };
@@ -1250,18 +1250,34 @@ async function handleFilesRoute(request, env, path, ctx) {
 
 async function handleRegister(request, env) {
   if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
+  // Check actual streamed bytes even when a small Content-Length is supplied.
   let b;
-  try { b = await request.json(); } catch { return json({ error: "bad json" }, 400); }
-  const role = roleOf(b && b.role);
+  try {
+    const body = await readBodyCapped(request, 1048576, true);
+    if (body.tooLarge) return json({error:'registration exceeds 1048576 bytes'}, 413);
+    b = JSON.parse(body.text);
+  } catch { return json({error:'bad json'}, 400); }
+  if (!b || typeof b !== 'object' || Array.isArray(b)) return json({error:'expected a JSON object'}, 400);
+  const runId = typeof b.run_id === 'string' || Number.isSafeInteger(b.run_id) ? String(b.run_id) : '';
+  if (!/^[0-9]{1,20}$/.test(runId)) return json({error:'registration needs the numeric run_id'}, 400);
+  if (b.tools !== undefined) {
+    if (!Array.isArray(b.tools) || b.tools.length > 512) return json({error:'expected at most 512 tools'},400);
+    const names = new Set();
+    for (const t of b.tools) {
+      if (!t || typeof t !== 'object' || Array.isArray(t) || typeof t.name !== 'string' ||
+          !/^[A-Za-z0-9_.-]{1,128}$/.test(t.name) || names.has(t.name))
+        return json({error:'invalid or duplicate tool name'},400);
+      names.add(t.name);
+    }
+  }
+  const role = roleOf(b.role);
   // #104: a runner on a named tunnel has no public address; the Worker reaches it through a Workers VPC binding and
   // tests that route before accepting it (refused = the runner falls back to a Quick Tunnel when RUNNER_TUNNEL=auto).
   const vpc = !!(b && b.transport === "vpc");
-  const runId = String((b && b.run_id) || "");
   const slot = vpcSlot(b && b.slot);
   let url;
   if (vpc) {
     if (role === "b") return json({ error: "transport vpc is for runner A only (layout split: runner B uses a Quick Tunnel)", vpc_unavailable: true }, 400);
-    if (!/^[0-9]{1,20}$/.test(runId)) return json({ error: "transport vpc needs the numeric run_id" }, 400);
     const st = await vpcSelfTest(env, slot, runId);
     if (!st.ok) return json({ error: `vpc: ${st.detail}`, vpc_unavailable: true }, st.missing ? 409 : 502);
     url = `vpc://${slot || "default"}/${runId}`;
