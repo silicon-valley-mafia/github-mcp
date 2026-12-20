@@ -1,3 +1,4 @@
+import {runnerBlocked} from './pc-fallback.js';
 // Schedule watch (2026-12-14). GitHub's "schedule" trigger is best effort: on 2026-12-14 it started almost nothing in
 // the owner's repositories for hours (a twice-hourly workflow fired once in ~10 h, a weekly one not at all). The
 // built-in backstops (schedule-backstop.js, housekeeping-backstop.js) cover this server's own workflows; this module
@@ -161,6 +162,9 @@ export async function watchRepo(env, repo, now = Date.now(), f = fetch) {
       const r = await ghJson(env, `/repos/${repo}/actions/workflows/${encodeURIComponent(w.file)}/runs?per_page=1&created=${encodeURIComponent(">=" + slotIso)}`, f);
       if (r.status !== 200) { out[w.file] = `error: runs: GitHub answered ${r.status}`; continue; }
       if (Number(r.d && r.d.total_count) > 0) { await putJ(env, wk, { slot: slotIso, done: true, result: "ran" }); out[w.file] = "ran"; continue; }
+      if(repo.toLowerCase()===env.GH_REPO?.toLowerCase() && await runnerBlocked(env,w.file)) {
+        out[w.file]='skip: PC offline';continue;
+      }
       const d = await gh(env, `/repos/${repo}/actions/workflows/${encodeURIComponent(w.file)}/dispatches`, { method: "POST",
         body: JSON.stringify({ ref: cr.branch, inputs: { as_schedule: "true" } }) }, f);
       try { await d.body?.cancel(); } catch {}

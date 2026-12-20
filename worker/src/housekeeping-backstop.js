@@ -1,3 +1,4 @@
+import {runnerBlocked} from './pc-fallback.js';
 // Weekly housekeeping backstop (2026-12-13). GitHub's own "schedule" trigger for housekeeping.yml did not fire on
 // Sunday 2026-12-13 (no run, no backup commit): a cron is only (re)armed by a push from a user, and the file was last
 // changed by a bot App. The Worker's 5-minute cron therefore checks, at most once an hour from Sunday 03:30 UTC
@@ -57,6 +58,7 @@ export async function housekeepingTick(env, now = new Date(), f = fetch) {
     const rd = await r.json().catch(() => ({}));
     if (rd && Number(rd.total_count) > 0) { await save({ done: true, result: "ran", at: now.toISOString() }); return "ran"; }
     // 3. Start it.
+    if(await runnerBlocked(env,wf))return fail('PC offline');
     const d = await gh(env, `/actions/workflows/${encodeURIComponent(wf)}/dispatches`, { method: "POST",
       body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: { repo: "" } }) }, f);
     try { await d.body?.cancel(); } catch {}

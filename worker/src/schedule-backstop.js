@@ -1,3 +1,4 @@
+import {runnerBlocked} from './pc-fallback.js';
 // Schedule backstop for the other scheduled workflows (2026-12-14). On Monday 2026-12-14 GitHub's own "schedule"
 // trigger started none of e2e.yml (02:15 UTC), platform-e2e.yml (Mon 02:17) and token-expiry.yml (Mon 03:30): the
 // workflow files were last changed by the bot App, and the one bot-edited cron that did fire (housekeeping) came 14 h
@@ -59,6 +60,7 @@ export async function backstopOne(env, b, now = new Date(), f = fetch) {
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return fail(`runs: GitHub answered ${r.status}`); }
     const rd = await r.json().catch(() => ({}));
     if (rd && Number(rd.total_count) > 0) { await save({ done: true, result: "ran", at: now.toISOString() }); return "ran"; }
+    if(await runnerBlocked(env,b.file))return fail('PC offline');
     const d = await gh(env, `/actions/workflows/${encodeURIComponent(b.file)}/dispatches`, { method: "POST",
       body: JSON.stringify({ ref: env.RUNNER_REF || "main", inputs: b.inputs || {} }) }, f);
     try { await d.body?.cancel(); } catch {}

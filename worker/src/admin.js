@@ -57,6 +57,7 @@ import { backupsView, backupsAdmin, storeCatalog, restoreState, applyProfileRows
 import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, lastOffer, carryReceipts } from "./admin-events-routes.js";
 import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 import {inboxOn} from './pc-inbox-client.js';
+import {blocked,runnerBlocked,fallbackAdmin,fallbackPanel,fallbackScript} from './pc-fallback.js';
 import {inboxAdmin,inboxPanel,inboxScript,inboxStyle} from './pc-inbox-admin.js';
 
 const SESSION_MS = 60 * 60 * 1000;
@@ -129,6 +130,7 @@ export async function adminCleanupTick(env, f = fetch) { // f: the cron hands in
   if (s && s.enabled && s.expires_at && Date.parse(s.expires_at) <= Date.now()) await deleteExpired(env, s);
   const mark = await env.STATE.get("admin_cleanup", "json");
   if (!mark) return "none";
+  if(await runnerBlocked(env,env.ADMIN_DISABLE_WORKFLOW||'admin-disable.yml'))return 'error: PC offline';
   const repo = env.GH_REPO;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return "error: GH_REPO / MCP_GH_PAT not set";
   let status = 0;
@@ -161,6 +163,7 @@ export async function adminCleanupTick(env, f = fetch) { // f: the cron hands in
 // (concurrency group in the workflow).
 export const SNAPSHOT_KEY = "profiles_snapshot";
 async function dispatchWorkflow(env, file, inputs = null, f = fetch) {
+  if(await runnerBlocked(env,file))return -1;
   const repo = env.GH_REPO;
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !env.MCP_GH_PAT) return -1;
   try {
@@ -696,7 +699,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
   // 2026-12-15: every page has its own address /admin/<page>
   { const m = /^\/admin\/([a-z]+)\/?$/.exec(path);
-    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env), inboxOn(env)); }
+    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env), inboxOn(env), env.PC_PROVIDER==='on'); }
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -727,6 +730,12 @@ async function handleAdminLocked(request, env, path, deps) {
   }
 
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
+  if(path==='/admin/api/pc-fallback') {
+    if(env.PC_PROVIDER!=='on')return notFound();
+    return fallbackAdmin(env,request.method,request.method==='POST'?await readBody(request):null,j);
+  }
+  if((path==='/admin/api/wake'||path==='/admin/api/handover') && await blocked(env))
+    return j({error:'PC offline. Actions fallback is OFF.'},409);
 
   if (path === '/admin/api/pc-inbox') {
     const result=await inboxAdmin(env,request,request.method==='POST'?await readBody(request):null,
@@ -1417,7 +1426,8 @@ async function handleAdminLocked(request, env, path, deps) {
   return notFound();
 }
 
-function page(mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false) {
+function page(mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false) {
+  const showFallback=pc && (view==='maintenance'||view==='all');
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const showInbox=inbox && (V==='maintenance'||V==='all');
   const U = V === "usage";
@@ -1436,7 +1446,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
 <nav class="tabs">${ADMIN_VIEWS.map(([k, t]) => `<a href="/admin${k === "overview" ? "" : "/" + k}"${V === k ? ' aria-current="page"' : ""}>${t}</a>`).join("")}<a href="/admin/all"${V === "all" ? ' aria-current="page"' : ""} title="every section on one long page">All</a></nav>
 <p id="gmsg" role="alert" hidden></p>
-${showInbox?inboxPanel:''}
+${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <section data-v="overview"${hid("overview")}>
 <p id="faov" class="muted"></p>
 <h2>Status</h2><div id="alerts" class="muted">loading…</div><p id="st" class="muted"></p>
@@ -1660,9 +1670,9 @@ $("rows").addEventListener("click",(ev)=>{const tr=ev.target.closest("tr[data-id
 $("cp").addEventListener("input",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{if(ev.target.dataset.k)dirty=true});
 $("cp").addEventListener("change",(ev)=>{const t=ev.target;if(!t.hasAttribute("data-p"))return;const n=t.closest("fieldset").querySelector("[data-pnote]");const v=t.value;n.textContent=v.startsWith("b:")?(presets.notes[v.slice(2)]||""):""});
-${showInbox?inboxScript:''}
+${showFallback?fallbackScript:''}${showInbox?inboxScript:''}
 async function load(){const {s,d}=await api("/admin/api/state");if(s!==200){$("login").style.display="";$("app").style.display="none";return}
-${showInbox?'if(!ibCurrent)ibLoad();':''}
+${showFallback?'if(!fbLoaded)fbRequest();':''}${showInbox?'if(!ibCurrent)ibLoad();':''}
 $("login").style.display="none";$("app").style.display="block";tiers=d.tiers;profs={};for(const r of d.rows)profs[r.id]=r.profile;if(VIEW==="usage"){if(!uAuto){uAuto=true;uLoad().catch((e)=>pageErr(e&&e.message))}}else{sLoad();if(!tLoaded){tLoaded=true;tLoad()}}
 defTier=d.default_tier;curMode=d.mode;$("info").textContent="Login mode: "+d.mode+" ("+d.mode_source+") · auto-off: "+(d.expires_at||"none (until admin-disable)")+" · new keys start: "+d.default_tier+(d.profiles_enforced?"":" · ENFORCEMENT OFF (PROFILES=off)");$("mode").value=d.mode_source==="page"?d.mode:"default";
 rowsById={};for(const r of d.rows)rowsById[r.id]=r;presets={builtin:d.builtin_presets||{},custom:d.presets||{},notes:d.preset_notes||{}};$("pstab").innerHTML=Object.keys(presets.builtin).sort((a,b)=>pgrp(a)-pgrp(b)).map((n)=>'<tr><td>'+esc(n)+'</td><td class="muted">'+esc(presets.notes[n]||"")+'</td></tr>').join("");$("pslist").textContent=Object.keys(presets.custom).join(", ")||"none";

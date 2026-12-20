@@ -863,6 +863,30 @@ try {
   if (!process.env.CLICK_ALL_NO_CLICK && CLICK_PAGES.includes('/admin/maintenance')) {
     admin.enableInbox();
     await openLogged('/admin/maintenance');
+    await page.waitForSelector('#fbSave:enabled');
+    const fb=()=>page.innerText('#fbStatus');
+    const previous=page.viewportSize();
+    for(const width of [390,768,1400])for(const colorScheme of ['light','dark']){
+      await page.setViewportSize({width,height:844});await page.emulateMedia({colorScheme});
+      step('PC fallback fits '+width+' '+colorScheme,await page.locator('#pcFallback').evaluate(el=>el.scrollWidth<=el.clientWidth+1));
+    }
+    if(previous)await page.setViewportSize(previous);
+    await page.emulateMedia({colorScheme:null});
+    step('PC fallback default OFF',!(await page.isChecked('#fbOn')) && (await fb()).includes('unavailable'));
+    cur={events:[],http:[],dialogs:[]};dialogMode='dismiss';
+    await page.check('#fbOn');await page.click('#fbSave');
+    step('PC fallback warning cancelled',cur.dialogs.length===1 && await page.isChecked('#fbOn'));
+    dialogMode='accept';await page.click('#fbSave');
+    step('PC fallback refuses early enable',!(await page.isChecked('#fbOn')) && (await fb()).includes('Refused'));
+    await page.click('#fbSave');
+    step('PC fallback saves OFF',await until(async()=> (await fb()).includes('Saved. OFF')));
+    await page.check('#fbOn');await page.click('#fbReload');
+    step('PC fallback reloads OFF',await until(async()=> !(await page.isChecked('#fbOn')) && (await fb()).includes('by admin')));
+    admin.m.set('pc_actions_fallback','bad');
+    await page.click('#fbReload');
+    step('PC fallback unreadable',await until(async()=> (await fb()).includes('Cannot read') && await page.isDisabled('#fbSave')));
+    admin.m.delete('pc_actions_fallback');await page.click('#fbReload');
+    await page.waitForSelector('#fbSave:enabled');cur=null;
     await page.waitForSelector('#ibAbandon:enabled');
     const viewport=page.viewportSize();
     for(const [width,height,colorScheme] of [[390,844,'dark'],[1400,900,'light']]) {

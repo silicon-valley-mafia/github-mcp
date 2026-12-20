@@ -60,6 +60,7 @@ import { acquireBranch, releaseBranch, branchLockOn, BranchBusy, noteOpen } from
 import { fixRepoArgs, fixApiPath, fixOwnerAliases } from "./repo-args.js";
 import { pcConnect, pcForward, pcError } from './pc-provider.js';
 import { inboxOn, sendRefusal, unauthenticated } from './pc-inbox-client.js';
+import {blocked} from './pc-fallback.js';
 export { PcHub } from './pc-provider.js';
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
@@ -371,7 +372,7 @@ let wakeMem = { a: 0, b: 0 };
 // lock decides, so a release sent to ANOTHER instance (e.g. a runner reporting a failed start) takes effect everywhere.
 const WAKE_MEM_MS_WITH_LOCK = 20000;
 export async function wake(env, role = "a") {
-  if (env.PC_PROVIDER === 'on') return 'error: PC offline';
+  if (env.PC_PROVIDER === 'on' && await blocked(env)) return 'error: PC offline';
   if (Date.now() - wakeMem[role] < (env.WAKE_LOCK ? WAKE_MEM_MS_WITH_LOCK : WAKE_DEDUP_MS)) return "already-starting";
   const repo = env.GH_REPO; // owner/repo of this deployment, set by the deploy workflow
   if (!repo || !/^[\w.-]+\/[\w.-]+$/.test(repo)) return "error: GH_REPO is not set (re-run the deploy workflow)";
@@ -452,7 +453,7 @@ async function ghApi(env, method, path, timeout = 10000) {
 }
 // Returns { wait, why, run_id } | { slot, why, cancelled } | null (could not tell).
 export async function wakePlan(env, repo, wf, role, now = Date.now()) {
-  if (env.PC_PROVIDER === 'on') return null;
+  if (env.PC_PROVIDER === 'on' && await blocked(env)) return null;
   // RUNNER_STUCK_MIN (Worker setting, admin page / variable + "Worker settings"): default 10 min, "off" = no check.
   // A healthy start registers within ~1-2 min.
   const stuckMin = parseRunnerSetting("RUNNER_STUCK_MIN", env.RUNNER_STUCK_MIN).value;
@@ -1557,7 +1558,8 @@ export default {
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       if (path === "/mcp") return await handleMcp(request, env, ctx);
-      if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') || path === '/admin/api/wake' || path === '/admin/api/handover')) {
+      if (env.PC_PROVIDER === 'on' && (path.startsWith('/mcp/files/') ||
+          ((path === '/admin/api/wake' || path === '/admin/api/handover') && await blocked(env)))) {
         if (inboxOn(env)) {
           const key = await clientKeyMatch(request,env);
           if (key) await sendRefusal(env,auditEvent(await keyId(key),'pc_route',{},'refuse','PC_OFFLINE'),ctx);
@@ -1631,7 +1633,7 @@ export default {
           if (wc && connectionOff(wc.profile, wAt)) return json({ error: "this connection is switched off or expired" }, 403);
           wOff = false;
         } finally { tapDecision(ctx, env, wc, "wake", null, !wOff, "connection_off", wAt); } // 3f-2: observes the decision just made
-        if (env.PC_PROVIDER === 'on') {
+        if (env.PC_PROVIDER === 'on' && await blocked(env)) {
           if (inboxOn(env)) await sendRefusal(env,auditEvent(await keyId(wk),'wake_runner',{},'refuse','PC_OFFLINE'),ctx);
           return pcError(null);
         }

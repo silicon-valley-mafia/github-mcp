@@ -100,6 +100,8 @@ Normal reconnect delays are 1, 2, 4, 8, 16 and then 30 seconds, capped at 30 sec
 
 ## Caller outcomes
 
+The authenticated owner policy `GET /admin/api/pc-fallback` reports effective `enabled`, `updated_at`, `by`, readiness and a refusal reason in PC mode. `POST` with `{"enabled":false}` persists OFF. Enabling returns HTTP 409 until eligible routing ships, even with confirmation. An unreadable policy reports OFF and refuses saves. Direct admin wake, handover and runner starts do not override OFF. The PC wire protocol and offline response are unchanged.
+
 Forward a valid JSON-RPC response unchanged. For provider failures use JSON-RPC error `-32000` and put the string code in `error.data.code`, for example:
 
 ```json
