@@ -99,6 +99,8 @@ test("gitConfig defaults and bounds", () => {
 function fakeExec(log, { failClone = false, missingRepo = false, stdout = "" } = {}) {
   return async (args, opts) => {
     log.push({ args, env: opts.env, cwd: opts.cwd });
+    if (args.includes('ls-remote')) return {code:0,stdout:'a'.repeat(40)+'\trefs/heads/feature/x\n',stderr:''};
+    if (args.includes('FETCH_HEAD^{commit}')) return {code:0,stdout:'a'.repeat(40)+'\n',stderr:''};
     const i = args.indexOf("clone");
     if (i >= 0 && missingRepo) return { code: 128, stdout: "", stderr: `Cloning into '${args[args.length - 1]}'...\nremote: Repository not found.\nfatal: repository 'https://github.com/me/r.git/' not found` };
     if (i >= 0) { if (failClone) return { code: 128, stdout: "", stderr: `fatal: auth ghp_SECRETTOKEN123 ${Buffer.from('x-access-token:ghp_SECRETTOKEN123').toString('base64')}` }; fs.mkdirSync(args[args.length - 1], { recursive: true }); }
@@ -162,6 +164,41 @@ test("token is scrubbed from git output", async () => {
   assert.match(e.message,/\*\*\*/);
   assert.ok(!e.message.includes("SECRETTOKEN") && !e.message.includes(Buffer.from("x-access-token:ghp_SECRETTOKEN123").toString("base64")));
   g.closeAll();
+});
+
+test('source-only fetch and LFS fetch; no destination mappings or gitlink creation',()=>{
+  for(const prefix of [['fetch'],['lfs','fetch']]) {
+    assert.equal(checkRunArgs([...prefix,'origin','dev']),null);
+    for(const tail of [['origin','main:local'],['src1','+refs/heads/dev:refs/remotes/origin/dev'],['--','origin',':local'],['--refmap=refs/heads/*:refs/remotes/o/*','origin']])
+      assert.ok(checkRunArgs([...prefix,...tail]));
+  }
+  for(const args of [['update-index','--cacheinfo','160000','a'.repeat(40),'sub'],['update-index','--cacheinfo=160000,'+'a'.repeat(40)+',sub'],['status','--ignore-submodules=none'],['diff','--no-ignore-submodules']]) assert.ok(checkRunArgs(args));
+  assert.equal(checkRunArgs(['update-index','--chmod=+x','--','run.sh']),null);
+});
+
+for(const isolated of [false,true]) test(`metadata aliases and repository pinning (isolated=${isolated})`,async t=>{
+  const root=tmp(), log=[];
+  const runAs=isolated ? {user:'mcpgit',root,node:'/node',exec:'/wrapper'} : null;
+  const g=makeGitSessions({root,runAs,env:ENV,exec:fakeExec(log)});
+  t.after(()=>{g.closeAll();fs.rmSync(root,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(root,session_id,'w');
+  for(const part of ['.git','.GiT','.git ','.git.','.GiT. .','GIT~1','git~1.','.git:stream','.g\u200cit']) {
+    const p=`sub/${part}/config`;
+    assert.match(checkWorkPath(p),/off limits/);
+    for(const args of [['mv','a',p],['mv',p,'b'],['rm','--',p],['add',':(top)'+p],['commit','-F'+p]]) assert.match(checkRunArgs(args),/\.git/);
+    for(const update of [{text:'x'},{delete:true},{executable:true},{text:'y',append:true}])
+      await assert.rejects(g.tools.git_session_write({session_id,files:[{path:'first',text:'ok'},{path:p,...update}]}),/off limits/);
+  }
+  assert.equal(fs.existsSync(path.join(work,'first')),false);
+  assert.equal(checkWorkPath('sub/.gitignore'),null);
+  assert.equal(checkWorkPath('sub/.github/notes'),null);
+  await g.tools.git_run({session_id,args:['status']});
+  const child=log.at(-1);
+  for(const item of ['safe.directory=','core.fsmonitor=false','protocol.file.allow=never','submodule.recurse=false','diff.ignoreSubmodules=all','--ignore-submodules=all']) assert.ok(child.args.includes(item),item);
+  assert.equal(child.env.GIT_DIR,path.join(work,'.git'));
+  assert.equal(child.env.GIT_WORK_TREE,work);
+  assert.equal(child.env.GIT_CEILING_DIRECTORIES,path.dirname(work));
 });
 
 test("push: missing owner/repo named clearly; omitted branch = the session's branch; detached HEAD refused", async () => {
@@ -235,6 +272,55 @@ function fixture() {
     remoteUrl: (o, r) => `file://${path.join(dir, o, r)}.git` });
   return { dir, bare, seed, g };
 }
+
+test('real git: diverged topic may retain workflows from its merge base or match the new default', {skip:!hasGit}, async t=>{
+  const {dir,bare,seed,g}=fixture();
+  t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(dir,'sessions',session_id,'w');
+  fs.writeFileSync(path.join(work,'topic.txt'),'ordinary');
+  G(work,'add','-A');G(work,'commit','-m','topic change');
+  const workflow='.github/workflows/default.yml';
+  fs.mkdirSync(path.join(seed,'.github','workflows'),{recursive:true});
+  fs.writeFileSync(path.join(seed,workflow),'fixture\n');
+  G(seed,'add','-A');G(seed,'commit','-m','new default workflow');G(seed,'push',bare,'main');
+  const push=branch=>g.tools.git_push({session_id,owner:'me',repo:'r',branch});
+  // Topic differs from the default, but matches their common ancestor.
+  assert.equal((await push('from-common')).pushed,true);
+  await g.tools.git_session_write({session_id,files:[{path:workflow,text:'fixture\n'}]});
+  G(work,'add','-A');G(work,'commit','-m','same workflow as current default');
+  assert.equal((await push('from-default')).pushed,true);
+});
+
+test('real git: merge-only workflow on a tag is refused before publishing either ref', {skip:!hasGit}, async t=>{
+  const {dir,bare,g}=fixture();
+  t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(dir,'sessions',session_id,'w');
+  G(work,'checkout','-b','side');
+  fs.writeFileSync(path.join(work,'ordinary.txt'),'side');
+  G(work,'add','-A');G(work,'commit','-m','side');
+  G(work,'checkout','main');G(work,'merge','--no-ff','--no-commit','side');
+  fs.mkdirSync(path.join(work,'.github','workflows'),{recursive:true});
+  fs.writeFileSync(path.join(work,'.github','workflows','merge.yml'),'fixture');
+  G(work,'add','-A');G(work,'commit','-m','merge');
+  G(work,'tag','-a','merge-only','-m','tagged merge');
+  G(work,'reset','--hard','HEAD^1');
+  await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:'clean',tags:['merge-only']}),/tag merge-only.*workflow files are off limits/);
+  assert.equal(G(dir,'--git-dir',bare,'tag','--list','merge-only'),'');
+  assert.equal(G(dir,'--git-dir',bare,'branch','--list','clean'),'');
+});
+
+test('real git: orphan history receives full-tree workflow check', {skip:!hasGit}, async t=>{
+  const {dir,g}=fixture();
+  t.after(()=>{g.closeAll();fs.rmSync(dir,{recursive:true,force:true});});
+  const {session_id}=await g.tools.git_session_open({owner:'me',repo:'r'});
+  const work=path.join(dir,'sessions',session_id,'w');
+  G(work,'checkout','--orphan','unrelated');
+  await g.tools.git_session_write({session_id,files:[{path:'.github/workflows/orphan.yml',text:'fixture'}]});
+  G(work,'add','-A');G(work,'commit','-m','independent root');
+  await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:'unrelated'}),/workflow files are off limits/);
+});
 
 test("real git: exec bit + annotated tag + push; workflow commit refused; stale push rejected", { skip: !hasGit && "git not installed" }, async () => {
   const { dir, bare, seed, g } = fixture();

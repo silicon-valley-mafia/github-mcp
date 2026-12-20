@@ -12,6 +12,7 @@
 // verbosity (full | lean | minimal, shared with verbosity.mjs), fields (keep only these keys, dotted paths allowed,
 // in every list item or in the single object). Unknown arguments are refused (an ignored argument looks like it
 // worked). The reply budget (shaping.mjs) still applies.
+import { hasGitMetadata } from './git-path-policy.mjs';
 import { parseApiCall, COPY_GRAPHQL_RE, COPY_API_RE, pathMatches } from "../worker/src/profiles.js";
 import { LEVELS, slim } from "./verbosity.mjs";
 import { workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
@@ -161,7 +162,7 @@ export function guard(call, args, env = process.env) {
     const m = /^\/repos\/[^/]+\/[^/]+\/contents\/(.*)$/.exec(call.path);
     if (m) {
       const p = decodeURIComponent(m[1]).toLowerCase();
-      if (p === ".git" || p.startsWith(".git/")) return "writes to .git are off limits";
+      if (hasGitMetadata(p)) return "writes to .git are off limits";
       if (p.startsWith(".github/workflows/") && !workflowsAllowed()) return "writes to .github/workflows are refused: workflow files are off limits for this connection (owner: admin page -> workflows)";
       if (!workflowsAllowed() && guardedCodeDir(call.owner, call.repo, p)) return `writes to ${p} are refused: ${guardedText(call.owner, call.repo, p)}`; // G8
       const denied = deniedPathOf(m[1]); // TODO 376b (the raw path: deny-paths.mjs decodes %xx itself)

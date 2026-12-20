@@ -11,6 +11,7 @@
 // The check fails CLOSED (it is a permission check): if GitHub can't answer, the call is refused with the reason,
 // except a 404 for the PR / commit itself, which is left to GitHub (it answers 404 too and nothing changes).
 import { workflowsAllowed, WORKFLOWS_OFF_TEXT, internalGh, codeGuard, uncheckableWriteRefusal, copyWriteRefusal } from "./call-context.mjs";
+import { matchingRefBase } from './ref-base-policy.mjs';
 import { decodedPath } from "../worker/src/profiles.js";
 const G = (gh) => internalGh("guards", gh); // #157: these reads are the server's own safety checks
 
@@ -103,9 +104,10 @@ export function checkRefWorkflows(gh, owner, repo, ref, sha, old, stats = workfl
     const info = await gh("GET", `/repos/${owner}/${repo}`);
     const def = info.data && info.data.default_branch;
     if (!def) throw new Error("no default branch");
-    if (await workflowsSig(gh, owner, repo, def) === target) return null;
-    const mb = await mergeBase(gh, owner, repo, def, sha);
-    if (await workflowsSig(gh, owner, repo, mb) === target) return null;
+    const matched = await matchingRefBase(def,
+      base => mergeBase(gh, owner, repo, base, sha),
+      async base => await workflowsSig(gh, owner, repo, base) === target);
+    if (matched) return null;
     return refused(stats, what, `that commit has workflow files that are not on ${old ? `refs/${ref} or ` : ""}${def}`);
   });
 }

@@ -104,6 +104,18 @@ test("G8 git_push / git_branch_transfer: guarded or workflow changes already on 
       let r = await g.tools.git_run({ session_id, args: ["fetch", "origin", br] }); assert.equal(r.exit_code, 0, r.stderr);
       r = await g.tools.git_run({ session_id, args: ["reset", "--hard", "FETCH_HEAD"] }); assert.equal(r.exit_code, 0, r.stderr);
       await assert.rejects(g.tools.git_push({ session_id, owner: "me", repo: "r", branch: "main" }), re, br);
+      // An existing non-default tip is not an allowed base for a new ref.
+      const fresh=`new-${br}`;
+      await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:fresh}),re);
+      assert.equal(Gt(dir,'--git-dir',bare,'branch','--list',fresh),'');
+      const file=br==='wfb'?'.github/workflows/x.yml':'runner/run.sh';
+      await g.tools.git_session_write({session_id,files:[{path:file,text:'changed locally\n'}]});
+      for(const args of [['add','-A'],['commit','-m','local change']]) {
+        const result=await g.tools.git_run({session_id,args});
+        assert.equal(result.exit_code,0,result.stderr);
+      }
+      await assert.rejects(g.tools.git_push({session_id,owner:'me',repo:'r',branch:fresh+'-changed'}),re);
+      assert.equal(Gt(dir,'--git-dir',bare,'branch','--list',fresh+'-changed'),'');
       await assert.rejects(g.tools.git_branch_transfer({ source_owner: "me", source_repo: "r", source_branch: br, owner: "me", repo: "r", branch: "main" }), re, "transfer " + br);
     }
     assert.equal(Gt(dir, "--git-dir", bare, "log", "--format=%s", "main"), "first", "main unchanged");

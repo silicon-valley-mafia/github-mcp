@@ -23,6 +23,9 @@ import { gitRunAs, gitCommand, gitIsolation, dirMode } from "./git-user.mjs";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { hasGitMetadata } from './git-path-policy.mjs';
+import { remotePushBase, defaultMergeBase } from './git-push-base.mjs';
+import { matchingRefBase } from './ref-base-policy.mjs';
 import { withGitCredential, sweepGitCredentials } from './git-credential.mjs';
 import { scratchRoot, childEnvBase } from "./paths.mjs";
 import { workflowsAllowed, WORKFLOW_DIR_RE, WORKFLOWS_OFF_TEXT, noteRequest, isGuardedPath, guardedText, uncheckableWriteRefusal } from "./call-context.mjs";
@@ -61,13 +64,13 @@ const BAD_LONG = ["--exec", "--upload-pack", "--receive-pack", "--open-files-in-
   // TODO 376b step 2 review (baOC02): grep / diff --no-index read the file system outside the repository
   "--no-index",
   // round 4: git apply --unsafe-paths writes patch paths outside the work tree
-  "--unsafe-paths"];
+  "--unsafe-paths", "--ignore-submodules", "--no-ignore-submodules", "--submodule", "--recurse-submodules-default"];
 // Security review G1: git also takes any unique start of a long option ("--exe" is --exec, "--outp" is --output), so
 // a long option that is the start of a refused one is refused too. These real options only look like such a start.
 const SAFE_PREFIX_OPTS = new Set(["--text"]);
 const badLong = (flag) => BAD_LONG.includes(flag) || (flag.length > 2 && !SAFE_PREFIX_OPTS.has(flag) && BAD_LONG.some((b) => b.startsWith(flag)));
-// A value that names the repository's own .git folder ("--output=.git/config", ".git/hooks/x", "./.GIT/config").
-const namesGitDir = (v) => /^(\.\/)*\.git(\/|$)/i.test(String(v).replace(/^:(\([^)]*\)|[^A-Za-z0-9.(]*)/, ""));
+// Strip Git pathspec magic, then check every path component, including aliases.
+const namesGitDir = v => hasGitMetadata(String(v).replace(/^:(\([^)]*\)|[^A-Za-z0-9.(]*)/, ''));
 // Dangerous short options per subcommand (also inside clusters such as -ix): rebase -x <cmd> runs a shell command,
 // grep -O<cmd> runs a pager program.
 const BAD_SHORT = { rebase: "x", grep: "O" };
@@ -143,7 +146,7 @@ export function checkWorkPath(p) {
   if (parts.some((s) => s === ".")) return `refused path "${p}" ("." is not allowed as a path part)`;
   if (p.endsWith("/")) return `refused path "${p}" (a file path can't end with /)`;
   if (parts.includes("")) return `refused path "${p}" (empty folder name (//))`;
-  if (parts[0].toLowerCase() === ".git") return `refused path "${p}" (.git is off limits)`;
+  if (hasGitMetadata(p)) return `refused path "${p}" (.git is off limits)`;
   return null;
 }
 
@@ -187,6 +190,9 @@ export function checkRunArgs(args) {
     return `git ${sub} is not allowed here${hint} (allowed: ${[...RUN_ALLOWED].join(", ")}; pushing is git_push)`;
   }
   if (sub === "lfs" && !LFS_ALLOWED.has(rest[0])) return `git lfs ${rest[0] || ""} is not allowed (allowed: ${[...LFS_ALLOWED].join(", ")}; git_push uploads LFS objects)`;
+  if (sub==='update-index' && rest.some(a=>/(^|[=,])0*160000(,|$)/.test(a))) return 'gitlink mode 160000 is not allowed';
+  if (sub==='update-index' && rest.some(a=>a.startsWith('--') && a.length>2 && ['--cacheinfo','--index-info'].some(n=>n.startsWith(a.split('=')[0])))) return 'direct index entries are not allowed';
+  const fetching=sub==='fetch' || (sub==='lfs' && rest[0]==='fetch');
   let afterDashes = false;
   let messageNext = false;
   for (const a of rest) {
@@ -213,6 +219,8 @@ export function checkRunArgs(args) {
     }
     if (namesGitDir(val)) return `"${a}" points into .git, which is off limits`;
     if (/:\/\/|::|^[^\s/@]+@[^\s/:]+:/.test(val)) return `"${a}" looks like a URL or remote helper; only the session's own remote is used`;
+    if (fetching && (a.includes(':') || (a.startsWith('--') && a.length>2 && '--refmap'.startsWith(a.split('=')[0]))))
+      return 'fetch destination refspecs and refmaps are not allowed; fetch a source branch only';
   }
   return null;
 }
@@ -272,14 +280,13 @@ export function linksOutside(root, rel) {
 
 /** Security review G1: does `full` (symlinks on the way followed) land in root's own .git folder? Creates nothing. */
 export function insideGitDir(root, full) {
-  const gitDir = path.join(root, ".git").toLowerCase();
+  if (hasGitMetadata(path.relative(root,full))) return true;
   let d = full;
   for (;;) {
     let real = null;
     try { real = fs.realpathSync(d); } catch { real = null; }
     if (real !== null) {
-      const res = path.join(real, path.relative(d, full)).toLowerCase();
-      return res === gitDir || res.startsWith(gitDir + path.sep);
+      return hasGitMetadata(path.relative(root, path.join(real, path.relative(d,full))));
     }
     const up = path.dirname(d);
     if (up === d) return false;
@@ -344,7 +351,11 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (identity) Object.assign(e, { GIT_AUTHOR_NAME: identity.name, GIT_AUTHOR_EMAIL: identity.email, GIT_COMMITTER_NAME: identity.name, GIT_COMMITTER_EMAIL: identity.email });
     return e;
   }
-  const PRE = ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=" + (env.GIT_ALLOW_PROTOCOL_TEST ? "always" : "never"), "-c", "advice.detachedHead=false"];
+  // Preserve Git's owner check (reset exceptions, never trust '*'). Do not
+  // inspect nested worktrees, including submodules already in a checkout.
+  const PRE = ['-c','safe.directory=', '-c','submodule.recurse=false', '-c','fetch.recurseSubmodules=false',
+    '-c','diff.ignoreSubmodules=all','-c','core.protectHFS=true','-c','core.protectNTFS=true',
+    "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "-c", "protocol.file.allow=" + (env.GIT_ALLOW_PROTOCOL_TEST ? "always" : "never"), "-c", "advice.detachedHead=false"];
   // Git LFS: the clean/smudge filters normally live in the global config (which is off here), so they are given per
   // command when git-lfs is installed. A repository's .gitattributes can then only name this one filter.
   let lfsPre = null;
@@ -368,12 +379,21 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (isNetworkGit(args)) noteRequest(`${(sourceOf && sourceOf(selected)) || 'unknown'}/git`);
     // Blobless clones can fetch lazily even on a nominally local command.
     // Never attach a helper to config, remote setup or local LFS inspection.
-    const needsAuth=scopes.length && !['config','remote','init','rev-parse','symbolic-ref','status','branch','show-ref','count-objects'].includes(args[0]) &&
+    const needsAuth=scopes.length && !['config','remote','init','rev-parse','symbolic-ref','status','branch','show-ref','count-objects','update-ref','for-each-ref'].includes(args[0]) &&
       (args[0]!=='lfs' || isNetworkGit(args));
-    const argv=[...PRE, ...(await lfsArgs()), ...args];
-    const options={cwd:s ? s.dir : root,env:baseEnv(s ? s.home : root),timeoutMs,runAs};
+    const command=args[0]==='status' ? ['status','--ignore-submodules=all',...args.slice(1)] : args;
+    const argv=[...PRE, ...(await lfsArgs()), ...command];
+    const child=baseEnv(s ? s.home : root);
+    child.GIT_CEILING_DIRECTORIES=path.resolve(s ? s.base : path.dirname(root));
+    child.GIT_DISCOVERY_ACROSS_FILESYSTEM='0';
+    child.GIT_NO_REPLACE_OBJECTS='1';
+    if(s) {
+      child.GIT_DIR=path.resolve(s.dir,'.git');
+      child.GIT_WORK_TREE=path.resolve(s.dir);
+    }
+    const options={cwd:s ? s.dir : root,env:child,timeoutMs,runAs};
     const r=await withGitCredential(root,needsAuth ? selected : null,scopes,options,o=>exec(argv,o));
-    return {code:r.code,stdout:scrub(r.stdout,selected),stderr:scrub(r.stderr,selected)};
+    return {code:r.code,stdout:scrub(r.stdout,selected),stderr:scrub(r.stderr,selected),truncated:!!r.truncated || (r.stdout || '').length>=4*MAX_OUT};
   }
   async function ensureIdentity() {
     if (identity) return;
@@ -528,6 +548,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         const full = path.join(s.dir, f.path);
         // Refuse writes through a symbolic link that leaves the work tree (checked again right before writing).
         if (!insideTree(root, full)) refuse(`git_session_write: ${f.path} leaves the work tree`);
+        if (insideGitDir(root,full)) refuse('git_session_write: .git is off limits');
         const parent = path.dirname(full);
         fs.mkdirSync(parent, { recursive: true });
         const realParent = fs.realpathSync(parent);
@@ -596,6 +617,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         // "=" and the value glued to a short option (-Fx). Sessions are locked, so nothing changes in between.
         for (const c of new Set([x, v, ...shortValues(x)])) {
           // round 6: no "-" exception - a file name may start with "-" (-F-env reads the file "-env")
+          if (c && !/^[\/~]/.test(c) && insideGitDir(root,path.join(root,c))) refuse('git_run: path leads into .git, which is off limits');
           if (c && !/^[\/~]/.test(c) && linksOutside(root, c)) refuse(`git_run: "${x}" is a symlink to something outside the work tree; git may not read through it`);
         }
       }
@@ -626,30 +648,51 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
     if (!Array.isArray(tags) || tags.length > 50 || tags.some((t) => typeof t !== "string" || !/^[A-Za-z0-9._\/-]{1,250}$/.test(t) || t.startsWith("-") || t.includes(".."))) refuse("git_push: bad tags list");
     if (a.force_with_lease && !cfg.forcePush) refuse("git_push: force_with_lease is off on this server (variable GIT_FORCE_PUSH=on turns it on; plain --force is never used)");
     return locked(s, async () => {
-      // What would be pushed: commits on HEAD not on any remote-tracking branch (fetch the target first).
-      await git(s, ["fetch", "--no-tags", "origin", `+refs/heads/${branch}:refs/remotes/origin/${branch}`]);
-      const files = await git(s, ["log", "--format=", "--name-only", "HEAD", "--not", "--remotes=origin"]);
-      if (files.code !== 0) throw new Error(`git_push: could not list the commits to push: ${files.stderr.trim().slice(0, 500)}`);
-      const wfOk = workflowsAllowed();
-      // G8 review (connected agent, PR #391): commits already on ANOTHER remote branch were not listed above, so a branch
-      // holding workflow / guarded-code changes could be pushed onto the target unchecked. The target's real change is
-      // the diff between its current tip and HEAD: check that too.
-      let landing = "";
-      if (!wfOk) {
-        const tip = await git(s, ["rev-parse", "--verify", "-q", `refs/remotes/origin/${branch}^{commit}`]);
-        if (tip.code === 0 && tip.stdout.trim()) {
-          const d = await git(s, ["diff", "--name-only", "--no-renames", tip.stdout.trim(), "HEAD"]);
-          if (d.code !== 0) refuse(`git_push: could not compare with ${branch} to check workflow / guarded files; nothing pushed`);
-          landing = d.stdout;
+      const {tip,base}=await remotePushBase(argv=>git(s,argv),branch,async()=>{
+        if(!gh || s.repo.endsWith('.wiki'))return null;
+        return (await gh('GET',`/repos/${s.owner}/${s.repo}`)).data?.default_branch;
+      });
+      const wfOk=workflowsAllowed();
+      const guarded=async (argv,what)=>{
+        const result=await git(s,argv);
+        if(result.code!==0 || result.truncated) refuse(`git_push: cannot verify ${what}; nothing pushed`);
+        return result.stdout.split('\0').find(p=>p && isGuardedPath(s.owner,s.repo,p));
+      };
+      // A merge can introduce paths absent from ordinary per-commit name lists.
+      // Existing branches, tags and unknown defaults retain history checks.
+      const changes=async (ref,base,what,treeOnly=false)=>{
+        const tree=base ? ['diff','--name-only','-z','--no-renames','--ignore-submodules=none',base,ref,'--']
+          : ['ls-tree','-r','--name-only','-z',ref,'--'];
+        const changed=await guarded(tree,what);
+        if(changed || treeOnly)return changed;
+        return await guarded(['log','--format=','--name-only','-z','--no-renames',ref,...(base?['--not',base]:[]),'--'],what);
+      };
+      let selected=null;
+      if(!wfOk) {
+        let bad;
+        if(!tip && base) {
+          // API parity: the guarded landing tree, not the history of the
+          // source branch, decides whether the new ref is permitted.
+          selected=await matchingRefBase(base,
+            def=>defaultMergeBase(argv=>git(s,argv),def),
+            async candidate=>{
+              bad=await changes('HEAD',candidate,'a commit to push',true);
+              return !bad;
+            });
+          if(!selected && !bad) refuse('git_push: cannot verify guarded tree; nothing pushed');
+        } else {
+          selected=base;
+          bad=await changes('HEAD',base,'a commit to push');
         }
+        if(bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
       }
-      const bad = wfOk ? null : (files.stdout + "\n" + landing).split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p)); // + G8
-      if (bad) refuse(`git_push: a commit to push changes ${bad}; ${guardedText(s.owner, s.repo, bad)}`);
-      for (const t of tags) {
-        const tf = await git(s, ["log", "--format=", "--name-only", `refs/tags/${t}`, "--not", "--remotes=origin", "HEAD"]);
-        if (tf.code !== 0) refuse(`git_push: tag ${t} not found in this session`);
-        const tb = wfOk ? null : tf.stdout.split("\n").map((x) => x.trim()).filter(Boolean).find((p) => isGuardedPath(s.owner, s.repo, p));
-        if (tb) refuse(`git_push: tag ${t} points at commits changing ${tb}; ${guardedText(s.owner, s.repo, tb)}`);
+      for(const t of tags) {
+        const ref=`refs/tags/${t}^{commit}`;
+        if((await git(s,['rev-parse','--verify','-q',ref])).code!==0) refuse(`git_push: tag ${t} not found in this session`);
+        if(!wfOk) {
+          const bad=await changes(ref,selected,`tag ${t}`);
+          if(bad) refuse(`git_push: tag ${t} changes ${bad}; ${guardedText(s.owner,s.repo,bad)}`);
+        }
       }
       const lfs = await git(s, ["lfs", "ls-files", "--name-only"]);
       let lfsPushed = false;
@@ -659,7 +702,7 @@ export function makeGitSessions({ token, secrets = null, gh = null, env = proces
         lfsPushed = true;
       }
       const refspecs = [`HEAD:refs/heads/${branch}`, ...tags.map((t) => `refs/tags/${t}:refs/tags/${t}`)];
-      const args = ["push", "--porcelain", ...(a.force_with_lease ? [`--force-with-lease=refs/heads/${branch}`] : []), "origin", ...refspecs];
+      const args = ["push", "--porcelain", ...(a.force_with_lease || !tip ? [`--force-with-lease=refs/heads/${branch}:${tip || ''}`] : []), "origin", ...refspecs];
       const r = await git(s, args, 110000);
       stats.pushes++;
       const head = (await git(s, ["rev-parse", "HEAD"])).stdout.trim();

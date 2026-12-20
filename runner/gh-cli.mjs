@@ -8,6 +8,7 @@
 // written there first (relative names only) and the folder is deleted afterwards. Secret values only travel in
 // stdin_text, never in args; the token and stdin_text are scrubbed from the output. Owner must be in ALLOWED_OWNERS.
 // Limits: 100 s per command, files <= 100 MB in total, output capped.
+import { hasGitMetadata } from './git-path-policy.mjs';
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -41,7 +42,7 @@ export const GH_RUN_TOOL = {
 
 export function checkFileName(n) {
   const s = String(n || "");
-  if (!s || s.length > 200 || s.includes("\u0000") || s.includes(":") || s.startsWith("/") || s.startsWith("~") || s.includes("\\") ||
+  if (!s || hasGitMetadata(s) || s.length > 200 || s.includes("\u0000") || s.includes(":") || s.startsWith("/") || s.startsWith("~") || s.includes("\\") ||
       s.split("/").some((x) => x === "" || x === "." || x === "..")) return `file name "${s.slice(0, 80)}" must be a relative path without . or .. parts`;
   return null;
 }
