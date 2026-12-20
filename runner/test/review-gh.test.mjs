@@ -57,10 +57,13 @@ test("actions_cleanup: more than 3000 runs is never 'done' after one call", asyn
   const page = () => ({ status: 200, data: { total_count: 3100, workflow_runs: Array.from({ length: 50 }, () => ({ id: id--, status: "completed", created_at: new Date(1e12 + id * 1000).toISOString(), name: "ci" })) } });
   const gh = fakeGh([["GET", /\/actions\/runs\?/, page]]);
   const out = await makeExtraTools({ gh, sleep: async () => {} }).actions_cleanup({ owner: "me", repo: "r", confirm: "me/r", dry_run: true, keep_latest: 5 });
-  assert.equal(out.total_runs, 3000);
+  // Defer the whole last second at the cap: page 61 might contain more IDs tied with row 3000.
+  assert.equal(out.total_runs, 2999);
   assert.equal(out.done, false);
-  assert.equal(out.not_listed, 100);
-  assert.match(out.next, /not listed/);
+  assert.equal(out.not_listed, 101);
+  assert.equal(out.below_run_id, 7002);
+  assert.equal(Date.parse(out.below_created_at), 1e12 + 7001 * 1000);
+  assert.equal(out.next, `call again with below_run_id 7002 and below_created_at ${out.below_created_at}`);
   id = 500;
   const small = await makeExtraTools({ gh: fakeGh([["GET", /\/actions\/runs\?/, () => ({ status: 200, data: { total_count: 3, workflow_runs: [0, 1, 2].map(() => ({ id: id--, status: "completed", created_at: "2026-01-01T00:00:00Z" })) } })]]), sleep: async () => {} })
     .actions_cleanup({ owner: "me", repo: "r", confirm: "me/r", dry_run: true, keep_latest: 1 });

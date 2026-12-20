@@ -26,14 +26,20 @@ export async function cleanupWindow(getPage, keep, below, created) {
         if(boundary && !(Date.parse(row.created_at)<=Date.parse(boundary))) stalled();
         seen.set(row.id,row);
       }
-      if(seen.size===before) stalled();
+      // A response can contain more than the requested page size. Count
+      // distinct IDs before deciding a repeated page is a stalled listing.
+      if(seen.size>=total) {
+        more=!!boundary && total>=1000;
+        break;
+      }
+      if(seen.size===before && seen.size<total) stalled();
       // A short page may have holes. Read through the keep boundary's entire second.
       if(prefixOnly && seen.size>keep) {
         const sorted=[...seen.values()].sort(newest);
         if(Date.parse(sorted.at(-1).created_at)<Date.parse(sorted[keep-1].created_at)) break;
       }
       if(page===cap) more=!Number.isFinite(total) || total>seen.size || (boundary && total>=1000);
-      if(page*50>=total) break;
+      // Short pages after deletions can have holes; keep reading until empty.
     }
     let rows=[...seen.values()].sort(newest);
     // The last second may be split in arbitrary order across pages. Re-fetch
@@ -46,7 +52,10 @@ export async function cleanupWindow(getPage, keep, below, created) {
     return {rows,unseen:more ? Math.max(1,(total||seen.size)-rows.length) : 0};
   }
   // Recompute keep on the original workflow, NEVER on the narrowed search.
-  const {rows,unseen}=await scan(created);
+  // Ask through T+1s even if the server treats <= as exclusive. The strict
+  // (created_at,id) comparison below still uses T, not this search bound.
+  const overlap=paired ? new Date(Date.parse(created)+1000).toISOString().replace('.000Z','Z') : undefined;
+  const {rows,unseen}=await scan(overlap);
   const prefix=keep && (paired || (unseen && rows.length<keep)) ? await scan(null,true) : null;
   const kept=(prefix?.rows ?? rows).slice(0,keep);
   if(prefix?.unseen && kept.length<keep) stalled();

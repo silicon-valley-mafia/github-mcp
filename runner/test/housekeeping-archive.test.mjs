@@ -256,11 +256,28 @@ test('logs_artifacts: retry across 3,001 rows and a split second; fresh keep is 
   assert.equal(first.below_run_id,rows[2998].id);
   rows.unshift({...rows[0],id:10001,created_at:'2026-12-16T00:00:00Z'});
   const next=await f.clean({...options,below_run_id:first.below_run_id,below_created_at:first.below_created_at});
-  assert.deepEqual(searches,['<='+first.below_created_at]);
+  assert.deepEqual(searches,['<='+rows[2998].created_at.replace('.000Z','Z')]); // T+1 after unshift
   assert.deepEqual(next.kept,[10001,9000]);
   assert.deepEqual(next.processed_ids,[9900]);
   assert.equal(next.deleted_logs,1);
   assert.equal(next.done,true);
+});
+
+for (const inclusive of [false,true]) test(`creation overlap with ${inclusive?'inclusive':'exclusive'} server keeps smaller IDs at T only`,async()=>{
+  const at='2026-12-01T00:00:00Z';
+  const rows=[{id:1,created_at:'2026-12-01T00:00:01Z'},
+    ...[9,8,7].map(id=>({id,created_at:at})),{id:11,created_at:'2026-11-30T23:59:59Z'}];
+  const f=fake({intercept:async(_,method,url)=>{
+    assert.equal(method,'GET');
+    const filter=new URLSearchParams(url.split('?')[1]).get('created');
+    assert.equal(filter,'<=2026-12-01T00:00:01Z');
+    const bound=filter.slice(2);
+    const selected=rows.filter(r=>inclusive ? r.created_at<=bound : r.created_at<bound);
+    return {data:{total_count:selected.length,workflow_runs:selected.map(r=>({...r,status:'completed',run_attempt:1}))}};
+  }});
+  const result=await f.clean({mode:'logs_artifacts',dry_run:true,below_created_at:at,below_run_id:8});
+  assert.deepEqual(result.would_delete.map(r=>r.id),[7,11]);
+  assert.equal(result.done,true);
 });
 
 test('repeated Actions listing fails closed before any write',async()=>{
