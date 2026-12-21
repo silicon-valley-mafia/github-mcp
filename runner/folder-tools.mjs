@@ -214,7 +214,7 @@ function intArg(v, def, min, max, what) {
   return n;
 }
 
-export function makeFolderTools({ gh, now = () => Date.now() }) {
+export function makeFolderTools({ gh, now = () => Date.now(), cacheMaxBytes = CACHE_MAX_BYTES }) {
   const cache = new Map(); // key -> { at, result }
   const stats = { calls: 0, archives: 0, cache_hits: 0 };
 
@@ -230,13 +230,22 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
   function remember(key, result) {
     const t = now();
     for (const [k, v] of cache) if (t - v.at >= CACHE_TTL_MS) cache.delete(k);
-    if ((result.total || 0) > CACHE_MAX_BYTES) return; // too big to keep: the next slice reads it again
     cache.set(key, { at: t, result });
-    trimCache();
+    trimCache(result);
   }
-  const cacheBytes = () => [...cache.values()].reduce((n,v)=>n+(v.result.total||0)+(v.result.zip?.length||0),0);
-  function trimCache() {
-    while (cache.size > CACHE_MAX || cacheBytes() > CACHE_MAX_BYTES) cache.delete(cache.keys().next().value);
+  const bytes = () => [...cache.values()].reduce((n, { result }) =>
+    n + (result.total || 0) + (result.zip?.length || 0), 0);
+  function trimCache(active) {
+    // The limit governs coexistence, not admission. A files-mode hit can
+    // materialize its ZIP later, when the active entry is the oldest one.
+    const CACHE_MAX_BYTES = cacheMaxBytes;
+    while (cache.size > 1 && (cache.size > CACHE_MAX || bytes() > CACHE_MAX_BYTES)) {
+      for (const [key, entry] of cache) {
+        if (entry.result === active) continue;
+        cache.delete(key);
+        break;
+      }
+    }
   }
   async function collect(a, commit, folder) {
     for (const [k, v] of cache) if (now() - v.at >= CACHE_TTL_MS) cache.delete(k); // G20
@@ -327,7 +336,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
         name: f.path, data: f.data, unixMode: f.mode === "120000" ? 0o120777 : f.mode === "100755" ? 0o100755 : 0o100644,
       })));
       res.zipSha = sha256(res.zip);
-      trimCache();
+      trimCache(res);
     }
     return res.zip;
   }
@@ -434,5 +443,5 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     return out;
   }
 
-  return { tools: { download_folder }, stats: () => ({ ...stats, cached: cache.size, cached_bytes: cacheBytes() }) };
+  return { tools: { download_folder }, stats: () => ({ ...stats, cached: cache.size, cached_bytes: bytes() }) };
 }
