@@ -164,7 +164,7 @@ export function splitPlan(target, size, splitOver, partBytes) {
   return { split: true, files, sha_file: `${target}.parts.sha256` };
 }
 
-export function makeUrlTools({ gh, io=fs, fetchImpl = guardedFetch, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
+export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
   const jobs = new Map(); // id -> job
   const stats = { calls: 0, jobs: 0, bytes: 0, saved_files: 0, failed: 0 };
 

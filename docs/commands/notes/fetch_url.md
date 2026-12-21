@@ -38,7 +38,7 @@ A long download first answers `"status": "running"` with `bytes_so_far`: poll wi
 - 3 downloads running at a time and 20 jobs kept on the server; one download may take at most 30 minutes.
 - `wait_s` default 50, max 80. `max_inline_bytes` (send) default 30,000, max 200,000.
 - Give `url` (new download) or `download_id` (follow-up), not both. An unknown or expired `download_id` is refused.
-- Existing target files are refused unless `overwrite: true`; `expected_sha256` (64 hex characters) mismatch saves nothing. A failed job answers `status: "failed"` with `error` (and `partly_saved` if some parts were committed).
+- Existing target files are refused unless `overwrite: true`; `expected_sha256` (64 hex characters) mismatch saves nothing. A failed job answers `status: "failed"` with `error`. If `save_and_send` saves the file but cannot read a requested slice, `partly_saved` identifies the completed save.
 - The runner verifies the staged length and SHA-256, then stages one part at a time. All parts, `.parts.sha256` and stale part removals land in one target commit. Terminal failures return `failed: true`, including polls. Check `partly_saved` or `outcome_unknown` before retrying.
 - `mode: "send"` writes nothing (it is a read for permissions) and refuses `owner` / `repo` / `branch` / `path`.
 - Jobs and their bytes stay on the server for 60 minutes and end when the server stops - a saved file is then read
