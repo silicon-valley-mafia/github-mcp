@@ -228,9 +228,8 @@ export async function reserveAuthorize(env, ip, digest) {
   const caller = await addressHash(ipKey(ip)) || 'unknown';
   if (env.AUTH_GUARD) return (await call(env,{op:'authorize_get',caller,digest}))?.ok !== false;
   const scope = env.__rawState || env.STATE || env;
-  if (authorizeSlot(scope,caller,Date.now())) return true;
   await seedMetadata(env).catch(()=>{});
-  return metadataStep(localMetadata.get(scope) || {},{op:'authorize_known',digest},Date.now());
+  return metadataStep(localMetadata.get(scope) || {},{op:'authorize_known',digest},Date.now()) || authorizeSlot(scope,caller,Date.now());
 }
 export const reserveMetadata = (env,ip,digest) => metadataOp(env,'metadata_fetch',ip,digest);
 export const approveMetadata = (env,digest) => metadataOp(env,'metadata_approved',null,digest);
@@ -247,8 +246,9 @@ export async function grantDigestPage(kv, cursor) {
   const grants = await Promise.all(keys.map(({name})=>kv.get(name,'json')));
   for (const [index,{name}] of keys.entries()) {
     const grant = grants[index];
-        !(/^(?:https:\/\/|gmc\.)/i.test(grant.client_id)) || grant.client_id.length > 600 || !grant.refresh_hash) continue;
-        !/^https:\/\//i.test(grant.client_id) || grant.client_id.length > 512 || !grant.refresh_hash) continue;
+    if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' || !grant.refresh_hash) continue;
+    if (!(/^https:\/\//i.test(grant.client_id) && grant.client_id.length <= 512) &&
+        !(/^gmc\./.test(grant.client_id) && grant.client_id.length <= 600)) continue;
     const bytes = new TextEncoder().encode(grant.client_id);
     digests.add(Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join(''));
   }
@@ -299,10 +299,9 @@ export class AuthGuard {
     const now = Date.now();
     const kind = b.kind === "admin" ? "admin" : "oauth";
     if (b.op === 'authorize_get') {
-      if (authorizeSlot(this,b.caller,now)) return Response.json({ok:true});
       await this.ensureSeed().catch(()=>{});
       const data = await this.store.get('metadata-fetch-window') || {};
-      return Response.json({ok:metadataStep(data,{op:'authorize_known',digest:b.digest},Date.now())});
+      return Response.json({ok:metadataStep(data,{op:'authorize_known',digest:b.digest},Date.now()) || authorizeSlot(this,b.caller,Date.now())});
     }
     if (b.op === 'metadata_seed' || b.op === 'metadata_fetch') {
       await this.ensureSeed().catch(()=>{});
