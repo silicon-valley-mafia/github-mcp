@@ -1,4 +1,4 @@
-name: Freeze synthetic OAuth fixture
+name: Verify synthetic OAuth fixture
 on:
   push:
     branches: [test-hardening-1]
@@ -6,37 +6,13 @@ on:
 permissions:
   contents: read
 jobs:
-  freeze:
+  verify:
     runs-on: ubuntu-latest
-    timeout-minutes: 3
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
         with:
-          ref: eb3840333047bf75b69e3063502ac127748c6442
           persist-credentials: false
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444
         with:
           node-version: 22
-      - name: Produce offline public test data only
-        run: |
-          node --input-type=module <<'JS'
-          import worker from './worker/src/index.js';
-          import {createHash} from 'node:crypto';
-          const now=1800000000000; Date.now=()=>now;
-          const origin='https://frozen-worker.invalid', client_id='https://fixture.invalid/client.json', redirect_uri='https://fixture.invalid/callback';
-          const RUNNER_KEY='public-test-vector-not-a-secret-eb384033';
-          const m=new Map(), STATE={get:async(k,t)=>!m.has(k)?null:t==='json'?JSON.parse(m.get(k)):m.get(k),put:async(k,v)=>m.set(k,v),delete:async k=>m.delete(k)};
-          const env={STATE,RUNNER_KEY,OAUTH:'on',MCP_KEY:'public-fixture-only-12345678',ADMIN_MASTER_PASSWORD:'fixture-only',GH_REPO:'fixture/test'};
-          globalThis.fetch=async url=>{if(String(url)!==client_id)throw Error('offline');return Response.json({client_id,redirect_uris:[redirect_uri],client_name:'Frozen fixture'});};
-          const call=(path,b)=>worker.fetch(new Request(origin+path,b?{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded'},body:new URLSearchParams(b)}:{}),env,{waitUntil(){}});
-          const code_verifier='a'.repeat(64),code_challenge=createHash('sha256').update(code_verifier).digest('base64url');
-          const page=await call('/oauth/authorize?'+new URLSearchParams({response_type:'code',client_id,redirect_uri,code_challenge,code_challenge_method:'S256'}));
-          const req=/name="req" value="([^"]+)"/.exec(await page.text())[1];
-          const approval=await call('/oauth/authorize',{req,password:'fixture-only',decision:'approve'});
-          const code=new URL(approval.headers.get('location')).searchParams.get('code');
-          const response=await call('/oauth/token',{grant_type:'authorization_code',code,code_verifier,client_id,redirect_uri});
-          if(response.status!==200)throw Error('fixture exchange failed');
-          const {access_token,refresh_token}=await response.json();
-          const grant=await STATE.get('oauth_grant:'+refresh_token.split('.')[1],'json');
-          console.log('FROZEN_VECTOR '+JSON.stringify({main:'eb3840333047bf75b69e3063502ac127748c6442',now,origin,RUNNER_KEY,grant,refresh_token,access_token}));
-          JS
+      - run: node --test worker/test/oauth-frozen.test.mjs
