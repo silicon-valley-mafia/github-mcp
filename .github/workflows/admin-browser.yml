@@ -5,12 +5,20 @@
 name: admin-browser
 on:
   pull_request:
+    paths:
+      - 'worker/src/**'
+      - 'worker/admin-ui/**'
+      - 'worker/test-browser/**'
+      - 'worker/test/admin-next*.test.mjs'
+      - 'worker/package.json'
+      - '.github/workflows/admin-browser.yml'
   push:
     branches: [main]
     paths: ["worker/**", ".github/workflows/admin-browser.yml"]
   workflow_dispatch:
 permissions:
   contents: read
+  pull-requests: read
 concurrency:
   group: admin-browser-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -18,7 +26,38 @@ defaults:
   run:
     shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    outputs:
+      classic: ${{ steps.classify.outputs.classic }}
+      next: ${{ steps.classify.outputs.next }}
+    steps:
+      - id: classify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          FILE_COUNT: ${{ github.event.pull_request.changed_files }}
+        run: |
+          classic=true
+          next=true
+          if [[ "$GITHUB_EVENT_NAME" == pull_request && "$FILE_COUNT" -lt 3000 ]]; then
+            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
+              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/admin-files"
+            classic=false
+            next=false
+            while IFS= read -r path; do
+              case "$path" in
+                worker/admin-ui/*|worker/src/admin-next/*|worker/test-browser/admin-next.mjs|worker/test/admin-next*.test.mjs) next=true ;;
+                worker/src/*|worker/test-browser/click-all-server.mjs|worker/package.json|.github/workflows/admin-browser.yml) classic=true; next=true ;;
+                worker/test-browser/*) classic=true ;;
+              esac
+            done < "$RUNNER_TEMP/admin-files"
+          fi
+          printf 'classic=%s\nnext=%s\n' "$classic" "$next" >> "$GITHUB_OUTPUT"
   admin-next:
+    needs: changes
+    if: needs.changes.outputs.next == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -37,6 +76,8 @@ jobs:
           node --test test/admin-next.test.mjs
           WORKER_MODULE=/tmp/admin-next-worker.mjs node test-browser/admin-next.mjs
   browser:
+    needs: changes
+    if: needs.changes.outputs.classic == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -115,6 +156,8 @@ jobs:
   # which one runs the viewport pass. Coverage must still be complete in every job. Before the login the script runs a
   # self-test of its click helper (a Save that is disabled once its box is filled must count as failed).
   click-all:
+    needs: changes
+    if: needs.changes.outputs.classic == 'true'
     name: click-all (${{ matrix.target }}, ${{ matrix.shard }})
     runs-on: ubuntu-latest
     timeout-minutes: 45
