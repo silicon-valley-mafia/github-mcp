@@ -1,4 +1,3 @@
-import {deferredScan} from './cron-state.js';
 import {clientIdDigest, reserveAuthorize, reserveMetadata, approveMetadata, metadataEvent, evCall} from './auth-guard.js';
 import {scrubEvent} from './admin-events.js';
 // custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
@@ -19,7 +18,7 @@ import {scrubEvent} from './admin-events.js';
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 import {signingRoot, signingStatus} from './signing-key.js';
-import { grantCommand, guard, clientIp, withStateLock, safeEqual } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock, safeEqual } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, bookBase, replayPolicy, pendingPrefix, queueRegistration } from './policy-writer.js';
 import { keyId, loadProfiles, loadForWrite, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
@@ -257,7 +256,7 @@ async function grantAlive(env, gid) {
   const c = grantSeen.get(gid);
   if (c && Date.now() - c.at < GRANT_CACHE_MS) return c.ok;
   let ok = false;
-  try { ok = !!(await currentGrant(env,gid)); } catch { return false; }
+  try { ok = !!(await env.STATE.get(`oauth_grant:${gid}`, "json")); } catch { return false; }
   grantSeen.set(gid, { ok, at: Date.now() });
   if (grantSeen.size > 5000) grantSeen.delete(grantSeen.keys().next().value);
   return ok;
@@ -428,13 +427,7 @@ export function idleDaysOf(data, conn, env = {}) {
   const v = conn ? profileFor(data, conn, env).oauth_idle_days : null;
   return v === null || v === undefined ? OAUTH_IDLE_DAYS_DEFAULT : v;
 }
-// KV-only installations retain their existing TTL. An index alone cannot authorize.
-async function currentGrant(env,gid,cleanup=false) {
-  const grant=await env.STATE.get(`oauth_grant:${gid}`,'json');
-  if(!grant?.guard_owned) return grant;
-  const info=await grantCommand(env,{op:'grant_info',gid,cleanup});
-  return info.ok ? {...grant,last_used:info.last_used,exp_at:info.exp_at} : null;
-}
+// Write a grant with the KV expiry that matches its connection's idle limit (no expiry when the limit is off).
 async function putGrant(env, grant, days) {
   grant.idle_days = days;
   await env.STATE.put(`oauth_grant:${grant.gid}`, JSON.stringify(grant), days > 0 ? { expirationTtl: days * DAY_S } : {});
@@ -447,21 +440,19 @@ export async function applyIdleLimit(env, data, conn) {
   const grant = await env.STATE.get(`oauth_grant:${gid}`, "json");
   if (!grant) return null;
   const days = idleDaysOf(data, conn, env);
-  if(env.AUTH_GUARD) {
-    if(!(await grantCommand(env,{op:'grant_idle',gid,days})).ok) return null;
-  } else await putGrant(env, grant, days);
+  await putGrant(env, grant, days);
   return { days };
 }
 // For the admin page: when an OAuth row ends if not used again (null = never / not live).
 export async function idleInfo(env, data, conn) {
   const gid = data.oauth && data.oauth[conn] && data.oauth[conn].g;
   if (!gid) return null;
-  const grant = await currentGrant(env,gid);
+  const grant = await env.STATE.get(`oauth_grant:${gid}`, "json");
   if (!grant) return { live: false };
   const days = idleDaysOf(data, conn, env);
   const last = Date.parse(grant.last_used || grant.created || "");
   return { live: true, last_used: grant.last_used || null, days,
-    ends_if_unused: grant.guard_owned ? (grant.exp_at ? new Date(grant.exp_at).toISOString() : null) : days > 0 && Number.isFinite(last) ? new Date(last + days * DAY_S * 1000).toISOString() : null };
+    ends_if_unused: days > 0 && Number.isFinite(last) ? new Date(last + days * DAY_S * 1000).toISOString() : null };
 }
 
 async function issueTokens(env, o, grant, data = null) {
@@ -471,10 +462,7 @@ async function issueTokens(env, o, grant, data = null) {
   grant.last_used = new Date().toISOString();
   let days = OAUTH_IDLE_DAYS_DEFAULT;
   try { days = idleDaysOf(data || (await loadProfiles(env)), grant.conn, env); } catch {} // profiles unreadable: keep the default
-  if(env.AUTH_GUARD) {
-    const result=await grantCommand(env,{op:'grant_init',gid:grant.gid,grant,days}).catch(()=>null);
-    if(!result?.ok) return oauthError('temporarily_unavailable','Grant storage temporarily unavailable',503);
-  } else await putGrant(env, grant, days);
+  await putGrant(env, grant, days);
   grantSeen.set(grant.gid, { ok: true, at: Date.now() });
   const access = await sign(env, "gma", { g: grant.gid, aud: resourceOf(o), exp: Date.now() + ACCESS_TTL_S * 1000 });
   return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: "mcp" });
@@ -535,7 +523,6 @@ async function token(request, env) {
     try { days = idleDaysOf(await loadProfiles(env), grant.conn, env); } catch {}
     const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
     const r = await guard.refresh(env, { gid: m[1], client: client.id.slice(0, 600), presented: h, next: await refreshDigest(env, refresh), ttl_s: days > 0 ? days * DAY_S : 0, idle_days: days });
-    if(r.temporary) return oauthError('temporarily_unavailable','Retry refresh shortly',503);
     if (r.reuse) {
       grantSeen.set(m[1], { ok: false, at: Date.now() });
       try { await forgetSignIn(env, await keyId(`oauth:${m[1]}`)); } catch {}
@@ -562,7 +549,6 @@ async function revoke(request, env) {
   if (m) {
     // checked in the AuthGuard object: it holds the newest grant (KV here may predate the last refresh)
     const r = await guard.revoke(env, { gid: m[1], client: a.client.id.slice(0, 600), hash: await refreshDigest(env, t) });
-    if(r.temporary) return oauthError('temporarily_unavailable','Retry revocation shortly',503);
     if (r && r.ok) gid = m[1];
   } else if (t.startsWith("gma.")) {
     const v = await verify(env, "gma", t);
@@ -570,12 +556,7 @@ async function revoke(request, env) {
     if (g && g.client_id === a.client.id.slice(0, 600)) gid = v.g;
   }
   if (gid) {
-    if(!m) {
-      if(env.AUTH_GUARD) {
-        const ended=await grantCommand(env,{op:'grant_end',gid}).catch(()=>null);
-        if(!ended?.ok) return oauthError('temporarily_unavailable','Retry revocation shortly',503);
-      } else await env.STATE.delete(`oauth_grant:${gid}`);
-    }
+    await env.STATE.delete(`oauth_grant:${gid}`);
     grantSeen.set(gid, { ok: false, at: Date.now() });
     try { await forgetSignIn(env, await keyId(`oauth:${gid}`)); } catch {} // the sign-in is already ended; tidy-up only
   }
@@ -676,7 +657,7 @@ export async function resetRow(env, data, conn) {
   const label = row ? String(row.label || "") : "";
   const idx = data.oauth && data.oauth[conn];
   if (!label.startsWith(OAUTH_LABEL) && !(idx && idx.g)) return null;
-  if (idx && idx.g && env.STATE && !(await currentGrant(env,idx.g))) return null;
+  if (idx && idx.g && env.STATE && !(await env.STATE.get(`oauth_grant:${idx.g}`))) return null;
   const fallback = profileFor({ connections: {} }, conn, env).tier;
   return normalizeProfile({ tier: fallback, label: label || `${OAUTH_LABEL}${(idx && idx.name) || "sign-in"}`.slice(0, 120) }, fallback);
 }
@@ -707,8 +688,6 @@ export async function liveConns(env) { // also read by the timed-access shadow r
 // Bounded cron recovery. Never recreate a revoked grant or replace an edited row.
 export async function registerDeferred(env) {
   if (!hasWriter(env)) return;
-  const scan=await deferredScan(env);
-  if(!scan)return;
   const cursorKey='policy_registration_cursor';
   const cursor=await env.STATE.get(cursorKey);
   const page = await env.STATE.list({prefix:pendingPrefix,limit:4,...(cursor?{cursor}:{})});
@@ -717,10 +696,8 @@ export async function registerDeferred(env) {
     const item = await env.STATE.get(name,'json');
     if (!item || !/^[a-f0-9]{32}$/.test(item.gid) || await keyId(`oauth:${item.gid}`)!==conn) continue;
     const done = await withStateLock(env,e=>replayPolicy(e,async()=>{
-      const grant = await currentGrant(e,item.gid);
-      // A revoked or not-yet-visible grant must never recreate a profile.
-      // Allow the post-notification retry and daily repair, not a hot list loop.
-      if (!grant || grant.conn!==conn) return null;
+      const grant = await e.STATE.get(`oauth_grant:${item.gid}`,'json');
+      if (!grant || grant.conn!==conn) return false;
       const data = await loadForWrite(e);
       if (data.connections[conn]) return true;
       const label = String(grant.client_name || '').slice(0,120);
@@ -735,7 +712,6 @@ export async function registerDeferred(env) {
   }
   if (!page.list_complete && page.cursor) await env.STATE.put(cursorKey,page.cursor);
   else if (cursor) await env.STATE.delete(cursorKey);
-  await scan.ack(!!(!page.list_complete && page.cursor));
 }
 
 export async function oauthSweep(env, now = Date.now()) {
@@ -757,7 +733,7 @@ async function sweepRows(env,now) {
   for (const [conn, e] of Object.entries(data.oauth || {})) {
     const at = Date.parse(e && e.at);
     if (!e || !e.g || !Number.isFinite(at) || now - at < SWEEP_MIN_AGE_MS) continue;
-    if (await currentGrant(env,e.g,true)) continue;
+    if (await env.STATE.get(`oauth_grant:${e.g}`)) continue;
     const d = dropRow(data, conn, env, now);
     changed = changed || d.changed;
     if (d.removed) removed.push(conn);

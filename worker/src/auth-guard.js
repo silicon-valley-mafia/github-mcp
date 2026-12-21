@@ -1,4 +1,3 @@
-import {cronOperation} from './cron-state.js';
 // G9-G12 step 1 (agent review 2026-12-13, owner yes 2026-12-14): sign-in guards that must not lose a write.
 // Before: login lockout counters and OAuth grants were KV read-modify-write, so
 //  - 5 wrong logins from ANYONE locked the owner out for 15 minutes (one global counter);
@@ -255,7 +254,7 @@ export async function grantDigestPage(kv, cursor) {
   const grants = await Promise.all(keys.map(({name})=>kv.get(name,'json')));
   for (const [index,{name}] of keys.entries()) {
     const grant = grants[index];
-    if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' || (!grant.refresh_hash && !grant.guard_owned)) continue;
+    if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' || !grant.refresh_hash) continue;
     if (!(/^https:\/\//i.test(grant.client_id) && grant.client_id.length <= 512) &&
         !(/^gmc\./.test(grant.client_id))) continue;
     digests.add(await clientIdDigest(grant.client_id));
@@ -305,10 +304,6 @@ export class AuthGuard {
     let b = {};
     try { b = await request.json(); } catch {}
     const now = Date.now();
-    if (typeof b?.op==='string' && b.op.startsWith('cron_')) {
-      const answer=await cronOperation(this.state,b);
-      if(answer)return answer;
-    }
     const kind = b.kind === "admin" ? "admin" : "oauth";
     if (b.op === 'authorize_get') {
       await this.ensureSeed().catch(()=>{});
@@ -342,34 +337,6 @@ export class AuthGuard {
       const ok = await claimCode(this.store, String(b.g || ""), Number(b.exp) || 0, now);
       if (Math.random() < 0.05) await this.sweep(now);
       return Response.json({ ok });
-    }
-    if (['grant_init','grant_info','grant_idle','grant_end'].includes(b.op)) {
-      let out={ok:false};
-      await this.state.blockConcurrencyWhile(async()=>{
-        const key=`grant:${b.gid}`;
-        if(b.op==='grant_init') {
-          if(await this.store.get(key)) return;
-          await publishGrant(this.env,this.store,b.grant,b.days,Date.now());
-          out={ok:true}; return;
-        }
-        if(b.op==='grant_end') {
-          await dropGrant(this.env,b.gid,this.store,Date.now());out={ok:true};return;
-        }
-        const row=await this.store.get(key);
-        if(row?.gone) return;
-        if(row?.exp_at && row.exp_at<=Date.now()) {
-          if(b.cleanup && row.grant?.guard_owned) await dropGrant(this.env,b.gid,this.store,Date.now());
-          return;
-        }
-        if(b.op==='grant_idle') {
-          const grant=await loadGrant(this.env,b.gid,this.store,Date.now());
-          if(!grant) return;
-          await publishGrant(this.env,this.store,grant,b.days,Date.now());
-          out={ok:true};return;
-        }
-        if(row?.grant) out={ok:true,last_used:row.grant.last_used,exp_at:row.exp_at};
-      });
-      return Response.json(out);
     }
     if (b.op === "refresh") {
       // KV is outside the object: hold every other request until this rotation is written
@@ -416,10 +383,7 @@ export class AuthGuard {
     const list = await this.state.storage.list({ prefix: "code:", limit: 200 });
     for (const [k, v] of list) if (!v || v.exp < now) await this.state.storage.delete(k);
     const gl = await this.state.storage.list({ prefix: "grant:", limit: 200 });
-    for (const [k, v] of gl) if (String(k).startsWith('grant:') && (!v || (v.exp_at && v.exp_at < now))) {
-      if(v?.grant?.guard_owned) await dropGrant(this.env,String(k).slice(6),this.store,now);
-      else await this.state.storage.delete(k);
-    }
+    for (const [k, v] of gl) if (String(k).startsWith("grant:") && (!v || (v.exp_at && v.exp_at < now))) await this.state.storage.delete(k);
   }
 }
 
@@ -430,57 +394,25 @@ async function loadGrant(env, gid, store, now) {
   if (store) {
     const c = await store.get(`grant:${gid}`);
     if (c && c.gone) return null;
-    if (c?.grant) return c.exp_at && c.exp_at <= now ? null : structuredClone(c.grant);
+    if (c && c.grant && !(c.exp_at && c.exp_at < now)) return c.grant;
   }
-  const legacy=await env.STATE.get(`oauth_grant:${gid}`, 'json');
-  // An index is never sufficient to authenticate a refresh, even after DO loss.
-  return legacy?.guard_owned ? null : legacy;
+  return env.STATE.get(`oauth_grant:${gid}`, "json");
 }
 async function dropGrant(env, gid, store, now) {
   await env.STATE.delete(`oauth_grant:${gid}`);
   if (store) await store.put(`grant:${gid}`, { gone: true, exp_at: now + 30 * 86400000 });
 }
-function grantIndex(grant) {
-  const {gid,client_id,client_name,conn,created,idle_days}=grant;
-  return JSON.stringify({gid,client_id,client_name,conn,created,idle_days,guard_owned:true});
-}
-async function publishGrant(env,store,grant,days,now) {
-  const next={...grant,idle_days:days,guard_owned:true};
-  const key=`grant:${grant.gid}`;
-  // Stage before removing the legacy digest. A retry can still read the old grant.
-  if(!await store.get(key)) await store.put(key,{grant,exp_at:days?now+days*86400000:0});
-  await env.STATE.put(`oauth_grant:${grant.gid}`,grantIndex(next));
-  await store.put(key,{grant:next,exp_at:days?now+days*86400000:0});
-}
-export async function grantCommand(env,body) {
-  const reply=await call(env,body);
-  if(!reply) throw Error('OAuth guard temporarily unavailable');
-  return reply;
-}
 export async function refreshKV(env, b, now = Date.now(), store = null) {
   const key = `oauth_grant:${b.gid}`;
   const grant = await loadGrant(env, b.gid, store, now);
   if (!grant || grant.client_id !== b.client) return { ok: false };
-  const migrate=store && !grant.guard_owned;
-  const changed=b.idle_days!==undefined && b.idle_days!==grant.idle_days;
-  const before=migrate ? structuredClone(grant) : null;
   const r = rotate(grant, b.presented, b.next, now);
   if (r.reuse) { await dropGrant(env, b.gid, store, now); return { ok: false, reuse: true }; }
   if (!r.ok) return { ok: false };
   grant.last_used = new Date(now).toISOString();
   if (b.idle_days !== undefined) grant.idle_days = b.idle_days;
-  if (!store) {
-    await env.STATE.put(key, JSON.stringify(grant), b.ttl_s > 0 ? { expirationTtl: b.ttl_s } : {});
-  } else {
-    const dk=`grant:${b.gid}`;
-    if(migrate && !await store.get(dk)) {
-      // Preserve the presented token until the metadata conversion has committed.
-      await store.put(dk,{grant:before,exp_at:b.ttl_s>0?now+b.ttl_s*1000:0});
-    }
-    grant.guard_owned=true;
-    if(migrate || changed) await env.STATE.put(key,grantIndex(grant));
-    await store.put(dk,{grant,exp_at:b.ttl_s>0?now+b.ttl_s*1000:0});
-  }
+  await env.STATE.put(key, JSON.stringify(grant), b.ttl_s > 0 ? { expirationTtl: b.ttl_s } : {});
+  if (store) await store.put(`grant:${b.gid}`, { grant, exp_at: b.ttl_s > 0 ? now + b.ttl_s * 1000 : 0 });
   return { ok: true, grant };
 }
 
@@ -544,8 +476,8 @@ export const guard = {
   async fail(env, kind, ip) { return (await call(env, { op: "fail_add", kind, ip })) || failAdd(failureStore(env), kind, ip); },
   async clear(env, kind, ip) { if (!(await call(env, { op: "fail_clear", kind, ip }))) await failClear(failureStore(env), kind, ip); },
   async claim(env, g, exp) { const r = await call(env, { op: "claim_code", g, exp }); return r ? !!r.ok : claimCode(kvStore(env), g, exp); },
-  async refresh(env,b) { return env.AUTH_GUARD ? (await call(env,{op:'refresh',...b})) || {temporary:true} : refreshKV(env,b); },
-  async revoke(env,b) { return env.AUTH_GUARD ? (await call(env,{op:'revoke',...b})) || {temporary:true} : revokeKV(env,b); },
+  async refresh(env, b) { return (await call(env, { op: "refresh", ...b })) || refreshKV(env, b); },
+  async revoke(env, b) { return (await call(env, { op: "revoke", ...b })) || revokeKV(env, b); },
 };
 
 // ---- G9-G12 step 2: the state lock ----

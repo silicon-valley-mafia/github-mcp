@@ -136,9 +136,7 @@ test("G12 AuthGuard object: refreshes run one at a time (blockConcurrencyWhile) 
   const [r1, r2] = await Promise.all([dobj.fetch(req("B")), dobj.fetch(req("C"))]);
   assert.equal((await r1.json()).ok, true);
   assert.equal((await r2.json()).ok, true);
-  // Both concurrent refreshes must survive in the authoritative DO, never the KV index.
-  const g = storage.get('grant:g1').grant;
-  assert.equal(JSON.parse(kv.get('oauth_grant:g1')).hashes,undefined);
+  const g = JSON.parse(kv.get("oauth_grant:g1"));
   assert.ok(hashValid(g, "B") && hashValid(g, "C"), "both answers valid: nothing lost");
 });
 
