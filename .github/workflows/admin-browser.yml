@@ -18,7 +18,6 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
-  pull-requests: read
 concurrency:
   group: admin-browser-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
@@ -29,6 +28,8 @@ jobs:
   changes:
     runs-on: ubuntu-latest
     timeout-minutes: 3
+    permissions:
+      pull-requests: read
     outputs:
       classic: ${{ steps.classify.outputs.classic }}
       next: ${{ steps.classify.outputs.next }}
@@ -74,7 +75,14 @@ jobs:
           npx playwright install --with-deps chromium
           npx esbuild src/index.js --bundle --platform=neutral --format=esm --target=es2022 --keep-names --outfile=/tmp/admin-next-worker.mjs
           node --test test/admin-next.test.mjs
-          WORKER_MODULE=/tmp/admin-next-worker.mjs node test-browser/admin-next.mjs
+          OUT_DIR="$RUNNER_TEMP/admin-next-report" WORKER_MODULE=/tmp/admin-next-worker.mjs node test-browser/admin-next.mjs
+      - name: Upload next admin report
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: admin-next-report
+          path: ${{ runner.temp }}/admin-next-report/
+          if-no-files-found: ignore
   browser:
     needs: changes
     if: needs.changes.outputs.classic == 'true'
