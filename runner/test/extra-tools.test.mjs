@@ -114,7 +114,7 @@ test("read_blob: too-big slice lists the exact read_blob calls; following them r
   assert.equal(out.content_base64, undefined);
   assert.match(out.content_note, /run the read_calls in order/);
   assert.deepEqual(out.read_calls.map((c) => [c.arguments.offset, c.arguments.length]), [[0, 30000], [30000, 30000], [60000, 10000]]);
-  assert.deepEqual(out.read_calls[0], { tool: "read_blob", arguments: { owner: "me", repo: "r", blob_sha: sha, name_hint: "x.bin", offset: 0, length: 30000 } });
+  assert.deepEqual(out.read_calls[0], { tool: "read_blob", arguments: { owner: "me", repo: "r", blob_sha: sha, name_hint: "x.bin", offset: 0, length: 30000, max_inline_bytes: 30000 } });
   assert.equal(out.read_calls_next_offset, null);
   const parts = [];
   for (const c of out.read_calls) parts.push(Buffer.from((await t[c.tool](c.arguments)).content_base64, "base64"));

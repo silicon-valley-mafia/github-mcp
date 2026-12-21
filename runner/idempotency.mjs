@@ -16,7 +16,7 @@ export const ARG_SCHEMA = {
   type: "string",
   description:
     "Optional. Any unique string (e.g. a UUID) for this exact write. If you repeat the call with the same key and the " +
-    "same arguments (for example after a timeout), the first result is returned and nothing is written twice.",
+    "same arguments, protection is process-local (default 24 hours, 2,000 entries). Handover, restart, expiry or eviction loses it; check the destination before retrying.",
 };
 
 // Canonical JSON (sorted keys) so the same arguments always hash the same.
@@ -27,14 +27,14 @@ function canon(v) {
 }
 export const argsHash = (tool, args) => crypto.createHash("sha256").update(`${tool}\n${canon(args)}`).digest("hex");
 
-export function isWriteTool(name) {
-  try { return effectOf(name, {}) !== "read"; } catch { return true; }
+export function isWriteTool(name, args = {}) {
+  try { return effectOf(name, args) !== "read"; } catch { return true; }
 }
 
 // Adds the optional idempotency_key property to every write tool's input schema (reads are unchanged).
 export function addKeyToSchemas(tools) {
   return (tools || []).map((t) => {
-    if (!t || !isWriteTool(t.name) || !t.inputSchema || t.inputSchema.type !== "object") return t;
+    if (!t || !isWriteTool(t.name, t.name === 'download_folder' ? { save_to: {} } : {}) || !t.inputSchema || t.inputSchema.type !== "object") return t;
     const props = t.inputSchema.properties || {};
     if (props[ARG]) return t;
     return { ...t, inputSchema: { ...t.inputSchema, properties: { ...props, [ARG]: ARG_SCHEMA } } };
@@ -164,7 +164,9 @@ export function withIdempotency(httpHandler, store) {
     const args = msg && msg.method === "tools/call" && msg.params && msg.params.arguments;
     if (!args || typeof args !== "object" || args[ARG] === undefined) return httpHandler(replay(raw), res);
     // #83 item 30: a dry run writes nothing, so it must not take the key (the real call that follows may use it).
-    if (args.dry_run === true) {
+    // A folder read has no effect to remember. Never retain its ZIP slice
+    // or reserve a key that may subsequently be used for save_to.
+    if (args.dry_run === true || (msg.params.name === 'download_folder' && !isWriteTool('download_folder', args))) {
       const { [ARG]: _k, ...plain } = args;
       return httpHandler(replay(Buffer.from(JSON.stringify({ ...msg, params: { ...msg.params, arguments: plain } }))), res);
     }

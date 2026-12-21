@@ -1,3 +1,4 @@
+import { withModePreserve } from './filemode.mjs';
 // custom GitHub MCP - file tools (added 2026-12-01, asked for by the VLSI coach):
 //   copy_path       copy / move / rename files inside a repository by re-using their blobs (no bytes travel), or
 //                   from another repository (the runner copies the bytes; nothing passes through the caller)
@@ -124,7 +125,7 @@ export const FILE_TOOLS = [
       "Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least " +
       "min_output_bytes (default 65536), for clients that save big tool results to disk. Decode content_base64 only " +
       "(ignore padding; gunzip it first when compression is gzip); check size and sha256 of the slice, then file_sha256 " +
-      "of the joined file. A bigger file comes back in parts: call again with offset = next_offset until it is null. " +
+      "of the joined file. A bigger file comes back in parts: use next_call with blob_sha and next_offset until next_offset is null. " +
       "Give path (+ ref) or blob_sha.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path (or use blob_sha)"), ref: str("Branch, tag or commit (default: default branch)"),
@@ -267,7 +268,7 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
       const want = a.expected_sha256 ? String(a.expected_sha256).toLowerCase() : null;
       if (want && !/^[0-9a-f]{64}$/.test(want)) throw new Error("expected_sha256 must be 64 hex characters");
       let info = null;
-      const once = () => commitChanges(gh, {
+      const once = () => commitChanges(withModePreserve(gh), {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message,
         build: async (head) => {
           const tree = (await gh("GET", `/repos/${a.owner}/${a.repo}/git/commits/${head}`)).data.tree.sha;
@@ -351,10 +352,11 @@ export function makeFileTools({ gh, sleep = (ms) => new Promise((r) => setTimeou
       out.how_to_use = (comp === "gzip" ? "base64-decode content_base64, then gunzip; " : "decode content_base64 only; ") +
         "padding is filler; check size and sha256 of this slice" +
         (out.next_offset === null ? (whole ? "" : "; join all slices in offset order and check file_sha256") :
-          `; then call again with offset ${out.next_offset} (same path/ref or blob_sha) and check file_sha256 of the joined bytes at the end`);
+          `; then call again with offset ${out.next_offset} and blob_sha ${out.git_blob_sha} instead of path/ref and check file_sha256 of the joined bytes at the end`);
       const base = Buffer.byteLength(JSON.stringify(out));
       const need = min - base - 16;
       out.padding = need > 0 ? ".".repeat(need) : "";
+      if (out.next_offset !== null) out.next_call = { owner: a.owner, repo: a.repo, blob_sha: out.git_blob_sha, offset: out.next_offset, length: slice.length, compression: out.compression };
       return out;
     },
   };

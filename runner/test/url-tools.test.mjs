@@ -23,7 +23,8 @@ function setup({ body = Buffer.from("hello world"), headers = {}, redirects = []
   const gh = async () => ({ data: { default_branch: "main" } });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fu-"));
   const lookup = async (h) => [{ address: dnsMap[h] || "93.184.216.34", family: 4 }];
-  const t = makeUrlTools({ gh, fetchImpl, commit, kindOf, dir, lookup, env: { ALLOWED_OWNERS: "me", FETCH_URL_REPO: "arts" } });
+  const inventory=async()=>({entries:[...existing].filter(p=>/\.part\d\d$/.test(p)).map(p=>({name:p.split('/').pop(),type:'file',sha:'a'.repeat(40)})),manifest:existing.has('x/big.bin.parts.sha256')?'b'.repeat(64)+'  big.bin\n'+[1,2,3,4,5].map(i=>'# part0'+i+' '+'a'.repeat(40)).join('\n'):undefined});
+  const t = makeUrlTools({ gh, fetchImpl, commit, kindOf, inventory, dir, lookup, env: { ALLOWED_OWNERS: "me", FETCH_URL_REPO: "arts" } });
   return { t, fetched, commits };
 }
 
@@ -74,8 +75,9 @@ test("save split: parts + .parts.sha256, joined bytes match", async () => {
   const files = commits.flatMap((c) => c.files);
   assert.deepEqual(files.map((f) => f.path), ["x/big.bin.part01", "x/big.bin.part02", "x/big.bin.part03", "x/big.bin.parts.sha256"]);
   assert.ok(Buffer.concat(files.slice(0, 3).map((f) => f.bytes)).equals(body));
-  assert.equal(files[3].bytes.toString(), `${sha(body)}  big.bin\n`);
-  assert.match(r.saved.rebuild, /cat big\.bin\.part\?\? > big\.bin/);
+  assert.equal(files[3].bytes.toString().split('\n')[0], `${sha(body)}  big.bin`);
+  assert.equal(files[3].bytes.toString().match(/^# part/gm).length,3);
+  assert.ok(r.saved.rebuild.startsWith("cat './big.bin.part01' './big.bin.part02' './big.bin.part03' > './big.bin'"));
 });
 
 test("send: slices join to the file; follow-ups by download_id", async () => {

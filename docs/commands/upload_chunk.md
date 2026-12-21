@@ -25,7 +25,7 @@ Send a big file in small pieces (e.g. 3,600 base64 characters each) when one too
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; repeating the call with the same key and arguments returns the first result and writes nothing twice
+- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
 
 ## When to use
 

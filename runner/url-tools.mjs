@@ -1,7 +1,9 @@
+import { checksum, rebuild, partIdentity, obsolete, splitInventory, orphanScanner } from './download-state.mjs';
+import { withModePreserve } from './filemode.mjs';
 // custom GitHub MCP - fetch_url (owner asked 2026-12-12): the runner downloads an https link (like curl) and then
 //   mode "save"          (default) commits it to a repository - files over split_over (default 100,000,000 bytes) are
 //                        split into <name>.part01, .part02 ... (part_bytes each, default 95,000,000) + <name>.parts.sha256,
-//                        the same layout as the public-toolbox size_guard.py (rebuild: cat name.part?? > name);
+//                        the same layout as the public-toolbox size_guard.py (rebuild: use saved.rebuild);
 //   mode "send"          returns the bytes to the caller in base64 slices (offset / length, like download_folder);
 //   mode "save_and_send" does both.
 // Default target: owner = the first ALLOWED_OWNERS entry, repo = FETCH_URL_REPO (default github-mcp-artifacts-1),
@@ -106,7 +108,7 @@ export const URL_TOOLS = [
       "Download a file from an https link on the server (like curl) and save it to a repository, send it back to you, " +
       "or both (mode: save (default) | send | save_and_send). Saving: a file of split_over bytes or more (default " +
       "100,000,000) is split into <name>.part01, .part02 ... of part_bytes each (default 95,000,000) plus " +
-      "<name>.parts.sha256 (rebuild: cat <name>.part?? > <name>, then sha256sum -c). Default target: the artifacts repo " +
+      "<name>.parts.sha256 (rebuild: use saved.rebuild with the exact ordered parts, then verify the checksum). Default target: the artifacts repo " +
       "(FETCH_URL_REPO, default github-mcp-artifacts-1) at downloads/<date>/<file name>; give owner/repo/branch/path to " +
       "choose. Sending: the reply carries a base64 slice (offset/length, max_inline_bytes up to 200000) - call again " +
       "with download_id and offset = next_offset until next_offset is null, join the slices, check sha256. Big files " +
@@ -164,14 +166,24 @@ export function splitPlan(target, size, splitOver, partBytes) {
   return { split: true, files, sha_file: `${target}.parts.sha256` };
 }
 
-export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
+export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, inventory = splitInventory, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
   const jobs = new Map(); // id -> job
   const stats = { calls: 0, jobs: 0, bytes: 0, saved_files: 0, failed: 0 };
 
+  Object.assign(stats,{cleanup_failures:0,recovered:0});
+  const scan = orphanScanner(dir,stats);
+  function drop(j) {
+    try { fs.rmSync(j.dir,{recursive:true,force:true}); j.dropped=true; return true; }
+    catch { stats.cleanup_failures++; return false; }
+  }
+  const reserved = () => [...jobs.values()].reduce((s,j)=>s+(j.dropped?0:j.state==='running'?j.maxBytes:(j.size??j.maxBytes)),0);
+  scan();
+  const timer = setInterval(()=>{sweep();scan();},60000);
+  timer.unref();
   function sweep() {
     for (const [id, j] of jobs) {
       const ttl = j.state === "failed" ? FAILED_TTL_MS : JOB_TTL_MS; // G23: failed jobs hold no file - keep them only briefly
-      if (j.state !== "running" && now() - j.touched > ttl) { try { fs.rmSync(j.dir, { recursive: true, force: true }); } catch {} jobs.delete(id); }
+      if (j.state !== 'running' && now() - j.touched >= ttl && (j.dropped || drop(j))) jobs.delete(id);
     }
   }
 
@@ -258,24 +270,19 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorag
       const bytes=readRange(job,f.offset,f.length);
       digest.update(bytes);
       if(!plan.split) return {path:f.path,bytes};
-      return {path:f.path,length:f.length,sha256:hash(bytes),loadBytes:()=>readRange(job,f.offset,f.length)};
+      return {path:f.path,length:f.length,git:partIdentity(bytes),sha256:hash(bytes),loadBytes:()=>readRange(job,f.offset,f.length)};
     });
     if(digest.digest('hex')!==job.sha256) throw Error('staged digest mismatch before publication');
-    if(plan.sha_file) files.push({path:plan.sha_file,bytes:Buffer.from(`${job.sha256}  ${t.path.split('/').pop()}\n`)});
+    if (plan.sha_file) files.push({path:plan.sha_file, bytes:checksum(t.path.split('/').pop(),job.sha256,files)});
     job.step='saving';
-    const r=await commit(gh,{owner:t.owner,repo:t.repo,branch:t.branch,message:base,
+    const r=await commit(withModePreserve(gh),{owner:t.owner,repo:t.repo,branch:t.branch,message:base,
       build:async head=>{
         const stale=[];
         if(!job.overwrite) {
           for(const x of files) if(await kindOf(gh,t.owner,t.repo,x.path,head)!=='none')
             throw Error(`${x.path} already exists in ${t.owner}/${t.repo} (pass overwrite: true)`);
-        } else if(plan.split) {
-          for(let k=plan.files.length+1;k<=LIMITS.maxParts;k++) {
-            const p=`${t.path}.part${String(k).padStart(2,'0')}`;
-            if(await kindOf(gh,t.owner,t.repo,p,head)==='none') break;
-            stale.push({path:p,delete:true});
-          }
         }
+        if (plan.split) stale.push(...obsolete(t.path, plan.files.length, await inventory(gh,t,head), job.overwrite));
         job.removed_stale_parts=stale.map(x=>x.path);
         return [...files,...stale];
       }});
@@ -290,7 +297,7 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorag
         sha256:x.sha256??hash(x.bytes),html_url:`https://github.com/${t.owner}/${t.repo}/blob/${encPath(r.commit)}/${encPath(x.path)}`});
       stats.saved_files++;
     }
-    job.saved.rebuild = plan.split ? `cat ${t.path.split("/").pop()}.part?? > ${t.path.split("/").pop()} && sha256sum -c ${plan.sha_file.split("/").pop()}` : null;
+    job.saved.rebuild = plan.split ? rebuild(plan,t.path) : null;
   }
 
   async function runJob(job) {
@@ -316,7 +323,7 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorag
       job.touched = now();
       // Bug hunt 2026-12-13: a saved or failed download kept its whole copy (up to 2 GB) on the runner disk for 60
       // minutes - 20 kept jobs could fill the disk (and break git sessions). Only send modes read it later.
-      if (job.state === "failed" || job.mode === "save") { try { fs.rmSync(job.dir, { recursive: true, force: true }); } catch {} job.dropped = true; }
+      if (job.state === "failed" || job.mode === "save") drop(job);
     }
   }
 
@@ -338,12 +345,7 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorag
     const off = intArg(a.offset, 0, 0, Number.MAX_SAFE_INTEGER, "offset");
     const want = a.length === undefined || a.length === null ? maxInline : intArg(a.length, 0, 1, Number.MAX_SAFE_INTEGER, "length");
     const start = Math.min(off, job.size);
-    const n = Math.min(job.size - start, want);
-    if (n > maxInline) {
-      out.content_note = `slice of ${n} bytes is over max_inline_bytes ${maxInline}; ask for a smaller length`;
-      out.next_offset = start;
-      return out;
-    }
+    const n = Math.min(job.size - start, want, maxInline);
     let slice;
     try { slice=readRange(job,start,n); }
     catch {
@@ -354,7 +356,7 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorag
     out.content_base64 = slice.toString("base64");
     if (off > 0 && off >= job.size) out.offset_note = `offset ${off} is past the end (${job.size} bytes)`;
     out.next_offset = start + slice.length < job.size ? start + slice.length : null;
-    out.slices_left = out.next_offset === null ? 0 : Math.ceil((job.size - out.next_offset) / Math.max(1, want));
+    out.slices_left = out.next_offset === null ? 0 : Math.ceil((job.size - out.next_offset) / Math.min(maxInline, want));
     out.how_to_use = out.next_offset === null
       ? "last slice: base64-decode each slice, join them in offset order, check sha256"
       : `call fetch_url with download_id ${job.id} and offset ${out.next_offset} (same max_inline_bytes / length)`;
@@ -409,12 +411,14 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorag
     if (running >= 3) throw new Error("3 downloads are already running on this server; wait for one to finish");
     if (jobs.size >= JOBS_MAX) { // G23: make room by dropping the oldest FAILED jobs first (they keep no bytes)
       const failed = [...jobs.values()].filter((j) => j.state === "failed").sort((x, y) => x.touched - y.touched);
-      while (jobs.size >= JOBS_MAX && failed.length) jobs.delete(failed.shift().id);
+      while (jobs.size >= JOBS_MAX && failed.length) { const j=failed.shift(); if(j.dropped || drop(j)) jobs.delete(j.id); }
     }
     if (jobs.size >= JOBS_MAX) throw new Error(`${JOBS_MAX} downloads are kept on this server; try again later`);
     const id = crypto.randomBytes(12).toString("hex");
-    const jdir = path.join(dir, id);
-    fs.mkdirSync(jdir, { recursive: true });
+    if (reserved()+maxBytes > 6000000000) throw Error('download disk budget exceeded; lower max_bytes or wait for expiry');
+    const jdir = path.join(dir, `job-${process.pid}-${id}`);
+    fs.mkdirSync(dir,{recursive:true,mode:0o700});
+    fs.mkdirSync(jdir,{mode:0o700});
     const job = { id, url: a.url, mode, target, message: a.message, overwrite: a.overwrite === true, splitOver, partBytes, maxBytes, expectedSha,
       name: a.path && !String(a.path).endsWith("/") ? String(a.path).split("/").pop() : null, dir: jdir, file: path.join(jdir, "data"), got: 0, state: "running", step: "starting", touched: now() };
     job.followStorage=!!liveStorage && !a.owner && !a.repo;
@@ -425,5 +429,5 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, liveStorag
     return answer(job, a);
   }
 
-  return { tools: { fetch_url }, stats: () => ({ ...stats, kept: jobs.size }), _jobs: jobs };
+  return { tools: { fetch_url }, stats: () => ({ ...stats, kept: jobs.size, reserved_bytes: reserved() }), _jobs: jobs, sweep, close:()=>clearInterval(timer) };
 }

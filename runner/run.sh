@@ -298,6 +298,8 @@ log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://
 #    vpc (#104): no address is sent; the Worker tests GET /status through its VPC binding first (HTTP 409 = no binding,
 #    502 = route not working yet) and those are retried for ~40 s while the new connector spreads.
 register_once() {
+  local retry_id
+  retry_id=$(node -p 'require("node:crypto").randomUUID()') || return 1
   if [ "$TRANSPORT" = vpc ]; then
     jq -n --arg run "$RUN_ID" --arg role "$ROLE" --arg slot "$VPC_SLOT" --slurpfile t tools.json \
       '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:$t[0].result.tools}' > register.json
@@ -308,7 +310,7 @@ register_once() {
   [ "$TRANSPORT" = vpc ] && { tries=8; pause=5; }
   for i in $(seq 1 "$tries"); do
     code=$(curl -sS -o reg.out -w '%{http_code}' -X POST "$WORKER_URL/runner/register" \
-      -H "X-Runner-Key: $RUNNER_KEY" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 2>/dev/null || echo 000)
+      -H "X-Runner-Key: $RUNNER_KEY" -H "X-Registration-Id: $retry_id" -H 'Content-Type: application/json' --data-binary @register.json --max-time 30 2>/dev/null || echo 000)
     [ "$code" = "200" ] && break
     [ "$TRANSPORT" = vpc ] && [ "$code" = 409 ] && break   # this Worker has no VPC binding: retrying will not help
     sleep "$pause"

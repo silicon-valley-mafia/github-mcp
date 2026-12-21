@@ -119,6 +119,7 @@ function howToCall(c) {
   return "through `github` {tool, arguments}";
 }
 function permission(c) {
+  if (c.name === 'download_folder') return 'read (write with `save_to`)';
   if (c.source === "official") return baseEffect(c.name);
   return effect(c.name);
 }
@@ -132,7 +133,7 @@ function extraArgs(c) {
   const props = (c.inputSchema && c.inputSchema.properties) || {};
   const w = new Set(c.source === "official" ? c.wrappers || [] : []);
   if (c.source !== "official") for (const k of ["verbosity", "all_pages", "max_items", "idempotency_key"]) if (props[k]) w.add(k);
-  if (c.source === "server" && !props.idempotency_key && permission(c) !== "read") w.add("idempotency_key");
+  if (c.source === "server" && !props.idempotency_key && (permission(c) !== "read" || c.name === 'download_folder')) w.add("idempotency_key");
   if (c.source !== "worker" && !NO_TOKEN_TOOLS.has(c.name)) w.add("token"); // #152
   return [...w].sort();
 }
@@ -140,7 +141,7 @@ const EXTRA_TEXT = {
   verbosity: "`verbosity` - `full` (default) | `lean` (no API links; users -> login; repos -> full_name) | `minimal` (lean + long text cut)",
   all_pages: "`all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)",
   max_items: "`max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)",
-  idempotency_key: "`idempotency_key` - any unique string for this exact write; repeating the call with the same key and arguments returns the first result and writes nothing twice",
+  idempotency_key: "`idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying",
   keep_fields: "`keep_fields` - keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. `[\"number\",\"title\",\"user.login\"]`; max 50",
   token: "`token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)",
 };

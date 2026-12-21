@@ -98,6 +98,7 @@ function fakeGh(tgz, { onWrite } = {}) {
     if (method === "GET" && /^\/repos\/me\/r\/tarball\//.test(url)) { assert.ok(opts.raw); return tgz; }
     // target repo for save_to
     if (method === "GET" && /^\/repos\/me\/t\/git\/ref\/heads\//.test(url)) return ok({ object: { sha: head } });
+    if (method==='GET' && url.includes('/git/trees/')) return ok({tree:[{type:'blob',mode:'100755',path:'dl/docs.zip'}]});
     if (method === "GET" && /^\/repos\/me\/t\/git\/commits\//.test(url)) return ok({ tree: { sha: "t".repeat(40) } });
     if (method === "GET" && /^\/repos\/me\/t\/contents/.test(url)) {
       const dir = decodeURIComponent(url.split("?")[0].replace("/repos/me/t/contents", "").replace(/^\//, ""));
@@ -105,7 +106,7 @@ function fakeGh(tgz, { onWrite } = {}) {
       return list.length ? ok(list) : { status: 404, data: {} };
     }
     if (method === "POST" && url === "/repos/me/t/git/blobs") { const b = Buffer.from(body.content, "base64"); return ok({ sha: gitBlobSha(b) }); }
-    if (method === "POST" && url === "/repos/me/t/git/trees") { for (const t of body.tree) repoFiles.set(t.path, t.sha); return ok({ sha: "n".repeat(40) }); }
+    if (method === "POST" && url === "/repos/me/t/git/trees") { gh.lastTree=body.tree; for (const t of body.tree) repoFiles.set(t.path, t.sha); return ok({ sha: "n".repeat(40) }); }
     if (method === "POST" && url === "/repos/me/t/git/commits") return ok({ sha: "c".repeat(40) });
     if (method === "PATCH" && /^\/repos\/me\/t\/git\/refs\/heads\//.test(url)) { head = body.sha; onWrite && onWrite(); return ok({}); }
     throw new Error(`unexpected ${method} ${url}`);
@@ -154,6 +155,7 @@ test("zip: whole folder in >= 2 slices, same SHA-256, every blob sha matches, on
   const gh = fakeGh(tarball(ENTRIES));
   const { tools, stats } = makeFolderTools({ gh });
   const first = await tools.download_folder({ owner: "me", repo: "r", path: "docs/", max_inline_bytes: 1000 });
+  assert.equal(stats().cached_bytes, first.zip.bytes + first.manifest.reduce((n,f)=>n+f.bytes,0), 'T-19: include retained ZIP');
   assert.equal(first.commit, COMMIT);
   assert.equal(first.file_count, 7);
   assert.ok(first.next_offset > 0);
@@ -225,7 +227,7 @@ test("files: every file exactly once across pages, budget respected", async () =
   assert.match(c.content_note, /not inline .*run the read_calls in order/);
   // #83 P2: exact follow-up calls, pinned to the listed commit, parts of max_inline_bytes covering the whole file
   assert.ok(c.read_calls.length >= 1);
-  assert.deepEqual(c.read_calls[0], { tool: "read_file_any_size", arguments: { owner: "me", repo: "r", path: "docs/sub/deeper/c.bin", ref: big.commit, offset: 0, length: Math.min(100, c.bytes) } });
+  assert.deepEqual(c.read_calls[0], { tool: "read_file_any_size", arguments: { owner: "me", repo: "r", path: "docs/sub/deeper/c.bin", ref: big.commit, offset: 0, length: Math.min(100, c.bytes), max_inline_bytes: Math.min(100,c.bytes) } });
   assert.match(big.commit, /^a{40}$/);
   const covered = c.read_calls.reduce((n, k) => n + k.arguments.length, 0);
   assert.equal(c.read_calls_next_offset === null ? covered : c.read_calls_next_offset, c.read_calls_next_offset === null ? c.bytes : covered);
@@ -291,6 +293,7 @@ test("save_to: commits the zip, refuses overwrite, write-path rules", async () =
   assert.equal(r.saved.git_blob_sha, gh.repoFiles.get("dl/docs.zip"));
   await assert.rejects(t.download_folder({ owner: "me", repo: "r", path: "docs", save_to: { owner: "me", repo: "t", branch: "main", path: "dl/docs.zip" } }), /already exists/);
   const r2 = await t.download_folder({ owner: "me", repo: "r", path: "docs", save_to: { owner: "me", repo: "t", branch: "main", path: "dl/docs.zip", overwrite: true } });
+  assert.equal(gh.lastTree[0].mode,'100755','T-15 overwrite keeps executable');
   assert.equal(r2.saved.path, "dl/docs.zip");
   await assert.rejects(t.download_folder({ owner: "me", repo: "r", path: "docs", save_to: { owner: "me", repo: "t", branch: "main", path: ".github/workflows/x.zip" } }), /refused path/);
   await assert.rejects(t.download_folder({ owner: "me", repo: "r", path: "docs", save_to: { owner: "octocat", repo: "t", branch: "main", path: "x.zip" } }), /not allowed/);
@@ -315,6 +318,7 @@ test("download_folder: a runaway include glob fails fast instead of freezing the
 // agent review 2026-12-13: (1) a zero-byte request must not hand back a next_offset that does not move (endless loop);
 // (2) with 1,000+ entries in the folder (GitHub's listing cap) the exact path decides, not a guess of "file".
 test("zip: length 0 / max_inline_bytes 0 never returns a next_offset that does not advance", async () => {
+
   const gh = fakeGh(tarball(ENTRIES));
   const { tools } = makeFolderTools({ gh });
   for (const extra of [{ length: 0 }, { max_inline_bytes: 0 }]) {
@@ -334,4 +338,81 @@ test("pathKind: listing capped at 1,000 entries -> asks for the exact path (abse
   assert.equal(await pathKind(gh, "me", "t", "dl/absent.zip", "main"), "none");
   assert.equal(await pathKind(gh, "me", "t", "dl/there.zip", "main"), "file");
   assert.equal(await pathKind(gh, "me", "t", "dl/sub", "main"), "dir");
+});
+
+test('T-10/T-11: oversized ZIP budgets advance, all folder calls yield data',async()=>{
+  const {makeTools}=await import('../aggregator.mjs');
+  const body=Buffer.alloc(120001,65);
+  const t=makeFolderTools({gh:fakeGh(tarball([['docs/big.txt',body]]))}).tools;
+  const args={owner:'me',repo:'r',path:'docs'};
+  const z=await t.download_folder({...args,length:10,max_inline_bytes:5,manifest_limit:0});
+  assert.equal(z.next_offset,5);assert.equal(Buffer.from(z.content_base64,'base64').length,5);
+  const result=await t.download_folder({...args,format:'files',max_inline_bytes:50000});
+  const read=makeTools({gh:async(m,p,b,o)=>o?.raw?body:{data:[]}});
+  const chunks=[];
+  for(const c of result.files[0].read_calls){
+    assert.equal(c.arguments.ref,result.commit);assert.ok(c.arguments.max_inline_bytes>=c.arguments.length);
+    const reply=await read[c.tool](c.arguments);assert.equal(reply.read_calls,undefined);chunks.push(Buffer.from(reply.text));
+  }
+  assert.deepEqual(Buffer.concat(chunks),body);
+});
+
+test('T-19: one archive serves several slices even when files plus ZIP exceed the cache budget', async () => {
+  // Scale down the real eviction threshold to avoid a 300 MB allocation in every CI job.
+  const cap = 4096;
+  const gh = fakeGh(tarball([['docs/data', crypto.randomBytes(3072)], ['other/x', 'other']]));
+  const {tools, stats} = makeFolderTools({gh, cacheMaxBytes: cap});
+  const args = {owner:'me',repo:'r',path:'docs',ref:COMMIT,max_inline_bytes:512};
+  let offset = 0;
+  const chunks = [];
+  do {
+    const r = await tools.download_folder({...args, offset});
+    chunks.push(Buffer.from(r.content_base64, 'base64'));
+    assert.equal(stats().cached, 1);
+    assert.ok(stats().cached_bytes > cap);
+    assert.ok(r.next_offset === null || r.next_offset > offset);
+    offset = r.next_offset;
+    if (offset === null) assert.equal(sha256(Buffer.concat(chunks)), r.zip.sha256);
+  } while (offset !== null);
+  assert.ok(chunks.length > 2);
+  assert.equal(gh.calls.filter(c=>c.url.includes('/tarball/')).length, 1);
+  // Materialize a ZIP on the oldest files-mode hit; evict the other entry.
+  const second = makeFolderTools({gh,cacheMaxBytes:cap});
+  for (const path of ['docs','other']) await second.tools.download_folder({...args,path,format:'files'});
+  assert.equal(second.stats().cached,2);
+  await second.tools.download_folder(args);
+  assert.equal(second.stats().cached,1);
+  await second.tools.download_folder({...args,offset:512});
+  assert.equal(second.stats().archives,2);
+});
+
+test('download_folder through keyed MCP: plain read is harmless, identical saves publish exactly once', async t => {
+  const {Readable} = await import('node:stream');
+  const {createHandler,CUSTOM_TOOLS} = await import('../aggregator.mjs');
+  const {makeIdempotencyStore,withIdempotency} = await import('../idempotency.mjs');
+  const schema = FOLDER_TOOLS.find(x=>x.name==='download_folder');
+  if (!CUSTOM_TOOLS.some(x=>x.name===schema.name)) {
+    CUSTOM_TOOLS.push(schema);
+    t.after(()=>CUSTOM_TOOLS.splice(CUSTOM_TOOLS.indexOf(schema),1));
+  }
+  let writes = 0;
+  const gh = fakeGh(tarball(ENTRIES), {onWrite:()=>writes++});
+  const runnerKey = 'fixture-only-key-123456';
+  const handler = createHandler({runnerKey, tools:makeFolderTools({gh}).tools});
+  const request = withIdempotency(handler.http,makeIdempotencyStore());
+  async function call(args,id) {
+    const message = {jsonrpc:'2.0',method:'tools/call',id,params:{name:'download_folder',arguments:args}};
+    const req = Object.assign(Readable.from([Buffer.from(JSON.stringify(message))]),{method:'POST',url:'/mcp',headers:{'x-runner-key':runnerKey}});
+    let body=''; await request(req,{writeHead(){},end(s){body+=s;}});
+    const reply=JSON.parse(body);assert.equal(reply.id,id);assert.equal(reply.result.isError,false,reply.result.content[0].text);
+    return reply.result;
+  }
+  const args = {owner:'me',repo:'r',path:'docs',ref:COMMIT,idempotency_key:'folder-test'};
+  const read = await call(args,1);
+  assert.ok(JSON.parse(read.content[0].text).content_base64);assert.equal(writes,0);
+  const save = {...args,save_to:{owner:'me',repo:'t',branch:'main',path:'dl/docs.zip'}};
+  const first = await call(save,2), replay = await call(save,3);
+  assert.ok(JSON.parse(first.content[0].text).saved.commit);
+  assert.deepEqual(replay.content,first.content);assert.equal(replay._meta.idempotent_replay,true);
+  assert.equal(writes,1);assert.equal(gh.calls.filter(c=>c.method==='POST' && c.url.endsWith('/git/commits')).length,1);
 });

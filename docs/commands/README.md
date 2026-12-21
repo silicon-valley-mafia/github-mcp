@@ -19,7 +19,7 @@ Find commands with `github` {"find": "words"}, get exact argument schemas with `
 - `verbosity` - `full` (default) | `lean` (no API links; users -> login; repos -> full_name) | `minimal` (lean + long text cut)
 - `all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)
 - `max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)
-- `idempotency_key` - any unique string for this exact write; repeating the call with the same key and arguments returns the first result and writes nothing twice
+- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
 - `keep_fields` - keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. `["number","title","user.login"]`; max 50
 - `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 - `dry_run` + `plan` (on `commit_files`, `patch_text`, `append_text`, `undo_commit`) - preview a write, then apply exactly that preview
@@ -207,7 +207,7 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | [`create_or_update_file`](create_or_update_file.md) | Create or update a single file in a GitHub repository. | write | official |
 | [`delete_file`](delete_file.md) | Delete a file from a GitHub repository | destructive | official |
 | [`delete_upload`](delete_upload.md) | Delete uploads made with upload_chunk from the runner (nothing on GitHub changes). | write | this server |
-| [`download_folder`](download_folder.md) | Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a | read | this server |
+| [`download_folder`](download_folder.md) | Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a | read (write with `save_to`) | this server |
 | [`fetch_url`](fetch_url.md) | Download a file from an https link on the server (like curl) and save it to a repository, send it back to you, or both (mode: save (default) \| send \| save_and | write | this server |
 | [`get_file_blame`](get_file_blame.md) | Get git blame information for a file, showing the commit that last modified each line. | read | official |
 | [`get_file_contents`](get_file_contents.md) | Get the contents of a file or directory from a GitHub repository | read | official |

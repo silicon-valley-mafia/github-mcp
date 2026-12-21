@@ -254,7 +254,7 @@ function applyEditsInner(text, edits, eol) {
       if (!Number.isInteger(n) || n < 1 || n > t.count + 1) throw new Error(`edit ${i + 1}: at_line must be 1..${t.count + 1} (file has ${t.count} lines); nothing written`);
       let ins = conv(e.new, /\r/.test(e.new));
       if (!ins.endsWith("\n")) ins += eol;
-      const at = n <= t.count ? t.starts[n - 1] : s.length;
+      const at = n === 1 && s.charCodeAt(0) === 0xfeff ? 1 : n <= t.count ? t.starts[n - 1] : s.length;
       if (n === t.count + 1 && s !== "" && !t.endsNl) ins = eol + ins.replace(/\r?\n$/, "");
       ops.push({ i, start: at, end: at, text: ins, a: n, b: n - 1 });
     }

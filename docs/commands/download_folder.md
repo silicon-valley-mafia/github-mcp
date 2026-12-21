@@ -8,7 +8,7 @@
 |---|---|
 | Source | this server - runner 0.59.0 |
 | How to call | listed directly (core) |
-| Permission class | read |
+| Permission class | read (write with `save_to`) |
 
 ## What it does
 
@@ -37,10 +37,12 @@ Download a whole folder (all sub-folders and files) of a repository in ONE call:
 
 ## Extra arguments added by this server
 
+- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
 - `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
 
 ## When to use
 
+With `save_to` this is a write and accepts `idempotency_key`; without it this is a read. ZIP slices clamp to the inline budget. Continue at the returned offset and commit.
 Getting a whole folder (or the whole repository, `path: ""`) in one go - as a zip sliced into base64 parts, as file contents (`format: "files"`), or committed as a zip into another repository (`save_to`) when the client can't hold big replies.
 
 ## Example call

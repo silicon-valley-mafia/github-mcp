@@ -10,7 +10,9 @@ const save = { ...dl, save_to: { owner: "me", repo: "art", branch: "dl", path: "
 
 test("download_folder: read by default, write with save_to, listed directly", () => {
   assert.equal(baseEffect("download_folder"), "read");
-  assert.equal(annotationsFor("download_folder").readOnlyHint, true);
+  // A static hint cannot promise read-only for a tool that accepts save_to.
+  assert.equal(annotationsFor('download_folder').readOnlyHint, false);
+  assert.equal(annotationsFor('download_folder').idempotentHint, false);
   assert.equal(effectOf("download_folder", dl), "read");
   assert.equal(effectOf("download_folder", save), "write");
   assert.ok(PREFIX_CORE.includes("download_folder"));

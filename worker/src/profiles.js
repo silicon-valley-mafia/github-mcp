@@ -213,6 +213,8 @@ export function effectOf(tool, args = {}) {
 
 // MCP tool annotations derived from the same table (clients treat them as hints only; we still enforce).
 export function annotationsFor(tool) {
+  // Static MCP hints describe all argument forms, including save_to.
+  if (tool === 'download_folder') return {readOnlyHint:false, destructiveHint:false, idempotentHint:false, openWorldHint:true};
   const e = baseEffect(tool);
   // idempotentHint (#83 item 2): repeating a read changes nothing; writes are not assumed idempotent (an identical
   // second create/append/commit makes a second change) - callers get that only by passing idempotency_key.
