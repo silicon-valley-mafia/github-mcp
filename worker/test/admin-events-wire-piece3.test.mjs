@@ -140,7 +140,8 @@ const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf
 // Approval-only metadata exemptions and bounded, read-only grant seeding. Keep the whole guard pinned.
 // S4c-05: authorize GET window and seeding approved DCR IDs alongside URL clients.
 // #542 follow-up: normalize full and stored DCR IDs through clientIdDigest.
-const AUTH_GUARD_SHA256 = '199a2d7cf5e36c8a5681f854c294fff1403ec85cd046fe82b4a192b0df8abbf8';
+// #543: only the isolated cron dispatch and import differ from main.
+const AUTH_GUARD_SHA256 = 'f5ddf002a1bfde0e1c214d27c888e2c7f3df5c48f7b3c277260060d0329ef667';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 

@@ -1,3 +1,4 @@
+import { quotaTick, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
 import {signingStatus} from './signing-key.js';
 // custom GitHub MCP - front door Worker (fixed address for any MCP client).
@@ -1517,6 +1518,7 @@ async function healthBody(env, detailed) {
     runner: state,
     runner_since: r ? new Date(r.at).toISOString() : null,
     // #79 part 3: an old runner sees it was replaced (another run_id registered) and stops after draining.
+    ...(detailed && await saverOn(env) ? {cf_quota_saver:true} : {}),
     runner_run_id: r && r.run_id ? String(r.run_id) : null,
     // #104: how the Worker reaches runner A (quick = Quick Tunnel, vpc = named tunnel via Workers VPC) + bindings present.
     runner_transport: r ? (r.transport === "vpc" ? `vpc${r.slot ? ":" + r.slot : ""}` : "quick") : null,
@@ -1672,7 +1674,7 @@ export default {
       }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        return json(await runnerTokens(env));
+        return json(await runnerTokens(env),200,await saverOn(env) ? {'x-cf-quota-saver':'on'} : {});
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
@@ -1765,6 +1767,10 @@ export default {
     ctx.waitUntil(scheduleBackstopTick(env, undefined, net.fetch).catch(() => {})); // e2e / platform-e2e / token-expiry if GitHub's schedule missed them
     ctx.waitUntil(scheduleWatchTick(env, undefined, net.fetch).catch(() => {})); // other repos: admin page > Repos > Schedule watch
     ctx.waitUntil(rerunDroppedTick(env, undefined, net.fetch).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
+    // Run after existing work and before events so all external calls share the same budget.
+    if (env.CF_ANALYTICS_TOKEN && new Date(event.scheduledTime ?? Date.now()).getUTCMinutes() % 30 === 5) {
+      ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).catch(()=>console.warn('Cloudflare quota: check LOG_KEEP_REPO and Contents permissions.')));
+    }
     // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs,
     // with the calls they left. CRON_UNCOUNTED (empty today): jobs that do not take the counting fetch - while
     // there are any, what is left is not known and the event files are NOT written from the cron (maxCalls: null).

@@ -196,6 +196,7 @@ jobs:
           HOUSEKEEPING_WORKFLOW: ${{ vars.HOUSEKEEPING_WORKFLOW }}
           ICONS: ${{ vars.ICONS }}
           LISTED_TOOLS: ${{ vars.LISTED_TOOLS }}
+          CF_QUOTA_SAVER: ${{ vars.CF_QUOTA_SAVER }}
           MCP_MAX_BODY_MB: ${{ vars.MCP_MAX_BODY_MB }}
           OAUTH: ${{ vars.OAUTH }}
           PROFILE_SNAPSHOTS: ${{ vars.PROFILE_SNAPSHOTS }}
@@ -235,7 +236,7 @@ jobs:
             STORAGE_VIEW_MIN STORAGE_WATCH STORAGE_ROLLOVER STORAGE_EVERY_MIN STORAGE_WARN_MB STORAGE_FULL_MB \
             AUDIT ADMIN_DISABLE_WORKFLOW ALLOWED_OWNERS SIGNING_KEY_MODE BRANCH_LOCK_WAIT_MS CODE_GUARD CONFIRM_DESTRUCTIVE \
             FILES FORWARD_TIMEOUT_MS HOUSEKEEPING_BACKSTOP HOUSEKEEPING_BACKSTOP_MAX_PER_WEEK HOUSEKEEPING_WORKFLOW ICONS LISTED_TOOLS \
-            MCP_MAX_BODY_MB OAUTH PROFILE_SNAPSHOTS RERUN_DROPPED RERUN_DROPPED_HOURS RERUN_DROPPED_MAX \
+            CF_QUOTA_SAVER MCP_MAX_BODY_MB OAUTH PROFILE_SNAPSHOTS RERUN_DROPPED RERUN_DROPPED_HOURS RERUN_DROPPED_MAX \
             RERUN_DROPPED_MINUTES RERUN_DROPPED_REPOS RULES_PREVIEW RUNNER_LAYOUT RUNNER_REF RUNNER_STUCK_MIN \
             RUNNER_WORKFLOW SCHEDULED_ALERTS SCHEDULE_BACKSTOP SCHEDULE_BACKSTOP_SKIP SCHEDULE_WATCH \
             SKILLS SNAPSHOT_WORKFLOW TASKS TOOL_LISTING WAKE_POLL_MS WAKE_WAIT_MS WORKER_BRANCH_LOCK; do
@@ -254,6 +255,10 @@ jobs:
           rm -f deploy.log
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
           echo "Worker deployed; its address is shown in the Cloudflare dashboard (Workers & Pages) and in docs/SETUP.md step 5."
+      - name: Count account cron triggers (read only)
+        continue-on-error: true
+        timeout-minutes: 2
+        run: node scripts/cf-trigger-count.mjs
       - name: "Upload Worker secrets"
         working-directory: worker
         env:
@@ -281,6 +286,26 @@ jobs:
           # Optional: master password for the admin page (TODO #76 Part B). Removed from the Worker when the secret is removed.
           if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4.169.1 secret put ADMIN_MASTER_PASSWORD
           else node ../scripts/worker-inbox-secrets.mjs remove-admin; fi
+      - name: Verify and install Cloudflare analytics
+        continue-on-error: true
+        working-directory: worker
+        env:
+          CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ANALYTICS_ACCOUNT: ${{ secrets.CF_ANALYTICS_ACCOUNT || vars.CF_ANALYTICS_ACCOUNT || secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # Only absence selects the fallback. Never retry a rejected dedicated token with broader access.
+          if node ../scripts/cf-analytics-preflight.mjs; then
+            if ! printf '%s' "$CF_ANALYTICS_ACCOUNT" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_ACCOUNT; then
+              echo '::warning::Cloudflare analytics account upload failed. Skipping token upload and continuing deployment.'
+              exit 1
+            fi
+            if ! printf '%s' "$CF_ANALYTICS_TOKEN" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_TOKEN; then
+              echo '::warning::Cloudflare analytics token upload failed after the account was updated. Check both bindings. Continuing deployment.'
+              exit 1
+            fi
+          else
+            echo '::warning::Cloudflare analytics check failed. Verify Account Analytics:Read on the selected account and API availability. Skipping both analytics secrets; existing bindings are unchanged.'
+          fi
       - name: "Health check"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}

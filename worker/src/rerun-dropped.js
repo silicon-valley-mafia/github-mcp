@@ -1,3 +1,4 @@
+import { readCron, writeCron } from './cron-state.js';
 // Re-run CI jobs GitHub dropped for lack of a runner (owner idea 2026-12-15). Live that night: queued macOS jobs on
 // PRs #423/#424/#425 were dropped again and again - check-run annotation "The job was not acquired by Runner of type
 // hosted even after multiple attempts" + "Due to capacity constraints, jobs targeting macOS arm64 runners may experience
@@ -62,7 +63,7 @@ export async function rerunDroppedTick(env, now = new Date(), f = fetch) {
   if (!cfg.on) return { result: "off" };
   if (!cfg.repos.length || !env.MCP_GH_PAT) return { result: "error: GH_REPO / MCP_GH_PAT not set" };
   if (!env.STATE) return { result: "error: no STATE" };
-  const st = (await env.STATE.get(RERUN_KEY, "json").catch(() => null)) || {};
+  const st = (await readCron(env, RERUN_KEY)) || {};
   if (st.checked_at && now.getTime() - Date.parse(st.checked_at) < cfg.minutes * 60e3) return { result: "wait" };
   const reran = [], skipped = [], errors = [];
   const since = new Date(now.getTime() - cfg.hours * 3600e3).toISOString();
@@ -100,7 +101,7 @@ export async function rerunDroppedTick(env, now = new Date(), f = fetch) {
   }
   const log = [...reran, ...(Array.isArray(st.log) ? st.log : [])].slice(0, 30);
   const total = (Number(st.total) || 0) + reran.length;
-  await env.STATE.put(RERUN_KEY, JSON.stringify({ checked_at: now.toISOString(), total, log,
-    last: { reran: reran.length, skipped, errors } })).catch(() => {});
+  await writeCron(env,RERUN_KEY,{checked_at:now.toISOString(), total, log,
+    last:{reran:reran.length, skipped, errors}},st);
   return { result: errors.length && !reran.length ? `error: ${errors[0]}` : "ok", reran, skipped, errors };
 }

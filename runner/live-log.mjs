@@ -177,7 +177,7 @@ export function diskFreeMb(dir) {
 }
 
 // audit: makeAuditLog result (add); memory: memory guard (stats().in_flight); log: console line.
-export function makeHeartbeat({ audit, memory = null, log = () => {}, config = heartbeatConfig(), readMem = readMemory,
+export function makeHeartbeat({ saving = () => false, audit, memory = null, log = () => {}, config = heartbeatConfig(), readMem = readMemory,
   disk = () => diskFreeMb(os.tmpdir()), load = () => os.loadavg()[0], t0 = Date.now(), now = Date.now } = {}) {
   let timer = null, beats = 0, last = null;
   function beat() {
@@ -193,7 +193,8 @@ export function makeHeartbeat({ audit, memory = null, log = () => {}, config = h
     beat,
     start() {
       if (!config.every_min || timer) return false;
-      timer = setInterval(beat, config.every_min * 60000);
+      let ticks = 0;
+      timer = setInterval(() => { if (!saving() || ++ticks % 3 === 0) beat(); }, config.every_min * 60000);
       if (timer.unref) timer.unref();
       return true;
     },
