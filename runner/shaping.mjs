@@ -55,6 +55,21 @@ function cutString(s, keep) {
   return `${s.slice(0, head)}\n...[${s.length - head - tail} characters cut by the reply budget]...\n${s.slice(s.length - tail)}`;
 }
 
+// Never turn a large failure into an empty success. Keep small control fields
+// verbatim; never present a shortened cursor or identifier as usable.
+function summary(value, budget) {
+  const out = {};
+  for (const k of ['failed','refused','outcome_unknown','isError','ok','success','written','status','code','commit','candidate_commit','sha','id','receipt_id','next_offset','next_page','next_cursor','continuation_token','next','_auto_paging','receipt','partly_saved','error','reason','message','errors']) {
+    if (!Object.hasOwn(value,k)) continue;
+    const v = value[k];
+    if (ser({...out,[k]:v}).length <= budget - 300) out[k]=v;
+    else if (/^(error|reason|message|errors)$/.test(k)) out[k] = cutString(typeof v === 'string' ? v : ser(v), 120);
+    else if (k === 'partly_saved') out[k]=true;
+    else out[k+'_omitted']=true;
+  }
+  return out;
+}
+
 // Shape one JSON value to fit maxChars. Returns { value, info } (info null = untouched).
 export function fitJson(value, maxChars) {
   const total = ser(value).length;
@@ -85,17 +100,17 @@ export function fitJson(value, maxChars) {
       }
     }
   }
-  return { value: null, info: { kind: "raw", chars_before: total } }; // could not keep valid JSON: caller cuts raw text
+  return { value: summary(value, budget), info: { kind: 'summary', chars_before: total } };
 }
 
 export function noteFor(info, maxChars) {
-  const what = info.kind === "list"
+  const what = info.kind === 'summary' ? 'showing only a result summary' : info.kind === "list"
     ? `showing ${info.returned} of ${info.total} items of ${info.at}`
     : info.kind === "text"
       ? `kept the first and last part of ${info.at} (${info.returned} of ${info.total} characters; the middle was cut)`
       : `kept the first ${info.returned} of ${info.total} characters`;
   return `OUTPUT TRIMMED by custom-github-mcp (reply budget ${maxChars} characters; full reply ${info.chars_before}): ${what}. ` +
-    "Nothing was changed. For the rest, call again with paging (page / perPage / after / offset) or narrower filters.";
+    "Only the displayed reply was shortened. For reads, use paging or narrower filters. Verify writes before retrying.";
 }
 
 // Shape one text string. Returns { text, info } (info null = untouched).
@@ -171,6 +186,7 @@ export function makeShaper(cfg = shapingConfig()) {
   const stats = { trimmed: 0 };
   return {
     config: cfg, stats: () => ({ ...cfg, ...stats }),
+    object: (out, name) => shapeObject(out, name, cfg, stats),
     official(callOfficialImpl) {
       return async (gmsUrl, token, body) => {
         const r = await callOfficialImpl(gmsUrl, token, body);

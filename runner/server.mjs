@@ -18,6 +18,8 @@ import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { makeUnsignedOfficialWrites } from "./commit-signing.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
+import { dispatched } from './official-outcome.mjs';
+import { officialHealth } from './official-health.mjs';
 import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries, stripProtocolMeta } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
@@ -326,12 +328,12 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
     body = stripProtocolMeta(body);
     // #124: the tool name lets the token pool keep user-scoped tools (get_me, ...) on the primary token
     if (typeof token === "function") token = token(body && body.params && body.params.name);
-    const res = await fetchImpl(gmsUrl, {
+    return dispatched(body, () => fetchImpl(gmsUrl, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
         authorization: "Bearer " + token, "mcp-protocol-version": "2025-06-18" },
       body: JSON.stringify(body), signal: AbortSignal.timeout(110000),
-    });
+    }), async res => {
     const text = await res.text();
     let m = null;
     if ((res.headers.get("content-type") || "").includes("text/event-stream")) {
@@ -345,6 +347,7 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
       throw new Error(`official server tools/list failed: ${String((m && m.error && m.error.message) || "no tool list").slice(0, 200)}`);
     }
     return m;
+    });
   };
 }
 
@@ -370,7 +373,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const folderT = makeFolderTools({ gh });
   Object.assign(tools, folderT.tools);
   // fetch_url (owner 2026-12-12): download an https link -> save to a repo (split into < 100 MB parts) / send back / both.
-  const urlT = makeUrlTools({ gh, liveStorage });
+  const urlT = makeUrlTools({ gh, liveStorage, hooks: memory });
   Object.assign(tools, urlT.tools);
   // full_app (owner 2026-12-15): any REST command of the full-permission App (admin page -> App commands).
   const faT = makeFullAppTool({ appTokens, allowedOwners: fullAppOwners || '' });
@@ -482,7 +485,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // run_id (#104): the Worker checks that GET /status through a Workers VPC binding reached THIS run.
   // version / started_at / max_minutes (#135): the admin page status panel shows them (no secrets).
   const startedAt = new Date().toISOString();
-  const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
+  let watchdog;
+  const extraStatus = () => ({ ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
     version: SERVER_VERSION, started_at: startedAt, max_minutes: Number(process.env.MAX_MINUTES) || null,
     ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}),
     ...(heartbeat ? { heartbeat: heartbeat.stats() } : {}), ...(liveLog ? { live_log: liveLog.stats() } : {}) });
@@ -492,9 +496,34 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const explainNotFound = makeNotFoundExplainer(gh);
   const checkMerge = makeMergeChecker(gh);
   const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge })
-    : createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
+    : createHandler({ runnerKey, token, gmsUrl, tools, shapeResult: shaper.object, remote: shaper.remote(rem),
       callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge });
-  return { ...h, http: withRedaction(h.http, red) };
+  const watchDir = process.env.GMS_WATCH_DIR;
+  if (watchDir && gmsUrl === 'http://127.0.0.1:8082/' && !callOfficial) {
+    watchdog = officialHealth({
+      generation() {
+        const pid = Number(fs.readFileSync(`${watchDir}/pid`, 'utf8'));
+        if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('missing official PID');
+        process.kill(pid, 0);
+        return pid;
+      },
+      async probe(signal) {
+        let once = makeCallOfficialOnce((url, opts) => fetch(url, {...opts, signal, redirect:'error'}));
+        if (pager) once = pager.official(once);
+        if (verbosity) once = verbosity.official(once);
+        const reply = await once(gmsUrl, token, {jsonrpc:'2.0', id:'local-health', method:'tools/list', params:{}});
+        if (reply.error || reply.id !== 'local-health') throw Error('invalid official probe');
+        return reply.result.tools;
+      },
+      refresh(list) {
+        // Refresh through the regular decorators, preserving hosted-only routes.
+        h.refreshDiscovery(list);
+      },
+      requestRestart: () => fs.writeFileSync(`${watchDir}/restart`, 'restart')
+    });
+    setInterval(watchdog.tick, 20000).unref();
+  }
+  return { ...h, downloads: urlT, http: withRedaction(h.http, red) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -655,13 +684,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
   if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
-  if (audit.enabled || liveLog.stats().enabled) {
+  { // Accepted background work must drain even with audit and live logs off.
     // Last audit flush (+ #194 last live log) on shutdown. 8 s was too short for a full batch to the log repo (several
     // GitHub calls); run.sh waits AUDIT_SHUTDOWN_MS + 5 s for this process before killing it.
     let leaving = null;
     const last = () => leaving || (leaving = Promise.race([
-      Promise.all([audit.enabled ? audit.flush().catch(() => {}) : null, liveLog.upload("stop").catch(() => {})]),
-      new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => process.exit(0)));
+      Promise.all([h.downloads.drain(), audit.enabled ? audit.flush().catch(() => {}) : null, liveLog.upload("stop").catch(() => {})]),
+      new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => {
+        const pending = h.downloads.pending();
+        if (pending.length) console.error('Download shutdown deadline; verify unresolved saves before retrying', JSON.stringify(pending));
+        process.exit(0);
+      }));
     process.on("SIGTERM", last);
     process.on("SIGINT", last);
   }

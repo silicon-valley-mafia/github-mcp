@@ -89,7 +89,37 @@ export function outline(tree, depth, maxEntries) {
   entries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   const by_extension = Object.fromEntries([...ext.entries()].sort((a, b) => b[1] - a[1] || (a[0] < b[0] ? -1 : 1)).slice(0, OV_LIMITS.extTop));
   const out = { files: files.length, bytes, by_extension, entries: entries.slice(0, maxEntries) };
-  if (entries.length > maxEntries) out.entries_truncated = entries.length - maxEntries;
+  if (entries.length > maxEntries) {
+    // Select by navigation value, present in the original lexical order.
+    const levels = Array.from({length: depth}, () => []);
+    const parents = new Map();
+    for (const e of entries) {
+      if (e.type !== 'file') {
+        levels[e.path.replace(/\/$/, '').split('/').length - 1].push(e);
+      } else {
+        const parent = e.path.slice(0, e.path.lastIndexOf('/') + 1);
+        if (!parents.has(parent)) parents.set(parent, []);
+        parents.get(parent).push(e);
+      }
+    }
+    const navigation = levels.flat();
+    const selected = new Set(navigation.slice(0, maxEntries));
+    let groups = [...parents.values()];
+    for (let i = 0; groups.length && selected.size < maxEntries; i++) {
+      const remaining = [];
+      for (const group of groups) {
+        selected.add(group[i]);
+        if (selected.size === maxEntries) break;
+        if (group.length > i + 1) remaining.push(group);
+      }
+      groups = remaining;
+    }
+    out.entries = entries.filter(e => selected.has(e));
+    out.entries_truncated = entries.length - selected.size;
+    out.directories_omitted = Math.max(0, navigation.length - selected.size); // includes submodules
+    out.files_omitted = out.entries_truncated - out.directories_omitted;
+    if (out.directories_omitted) out.hint = 'Use list_files with a path prefix and the same commit for a subtree.';
+  }
   return out;
 }
 

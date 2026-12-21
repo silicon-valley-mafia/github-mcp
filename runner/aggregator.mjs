@@ -1260,12 +1260,13 @@ export function makeTools({ gh, fetchImpl = fetch }) {
 }
 
 // ---------- MCP plumbing ----------
+import { dispatched, isMutation } from './official-outcome.mjs';
 import { callWithRefRetry } from "./ref-retry.mjs";
 async function callOfficial(gmsUrl, token, body) {
   body = stripProtocolMeta(body); // see stripProtocolMeta: modern clients' per-request protocol keys
   // #124: the tool name lets the token pool keep user-scoped tools (get_me, ...) on the primary token
   if (typeof token === "function") token = token(body && body.params && body.params.name);
-  const res = await fetch(gmsUrl, {
+  return dispatched(body, () => fetch(gmsUrl, {
     method: "POST",
     headers: {
       "content-type": "application/json", accept: "application/json, text/event-stream",
@@ -1273,17 +1274,7 @@ async function callOfficial(gmsUrl, token, body) {
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(110000),
-  });
-  const text = await res.text();
-  const ct = res.headers.get("content-type") || "";
-  if (ct.includes("text/event-stream")) {
-    const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
-    for (let i = datas.length - 1; i >= 0; i--) {
-      try { const m = JSON.parse(datas[i]); if (m && (m.result !== undefined || m.error !== undefined)) return m; } catch {}
-    }
-    throw new Error(`official server: no result in event stream (HTTP ${res.status})`);
-  }
-  try { return JSON.parse(text); } catch { throw new Error(`official server: HTTP ${res.status}`); }
+  }), res => readMcpReply(res, 'official server'));
 }
 
 // One MCP reply from a fetch Response (JSON or event stream).
@@ -1339,41 +1330,58 @@ export function stripProtocolMeta(msg) {
 }
 export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS, fetchImpl = fetch }) {
   let session; // undefined = not initialized; null = server is stateless
-  const post = (body, sid) => fetchImpl(url, {
+  const post = (body, sid, credential) => fetchImpl(url, {
     method: "POST",
     headers: {
       "content-type": "application/json", accept: "application/json, text/event-stream",
-      authorization: "Bearer " + (typeof token === "function" ? token() : token), "mcp-protocol-version": "2025-06-18",
+      authorization: "Bearer " + credential, "mcp-protocol-version": "2025-06-18",
       "x-mcp-toolsets": toolsets, "x-mcp-features": gmsFeatures(),
       ...(sid ? { "mcp-session-id": sid } : {}),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(110000),
   });
-  async function init() {
+  async function init(credential) {
     const res = await post({ jsonrpc: "2.0", id: "init", method: "initialize",
-      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "custom-github-mcp", version: VERSION } } });
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "custom-github-mcp", version: VERSION } } }, undefined, credential);
     if (!res.ok) { await res.text().catch(() => {}); throw new Error(`hosted GitHub MCP: initialize HTTP ${res.status}`); }
-    session = res.headers.get("mcp-session-id") || null;
-    await readMcpReply(res, "hosted GitHub MCP");
-    const n = await post({ jsonrpc: "2.0", method: "notifications/initialized" }, session);
+    const sid = res.headers.get('mcp-session-id') || null;
+    const hello = await readMcpReply(res, 'hosted GitHub MCP');
+    if (!hello?.result || hello.error) throw Error('hosted GitHub MCP: initialize refused');
+    const n = await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid, credential);
     await n.text().catch(() => {});
+    if (!n.ok) throw Error('hosted GitHub MCP: initialized notification refused');
+    session = sid;
   }
   return {
     async call(msg) {
       msg = stripProtocolMeta(msg);
-      if (session === undefined) await init();
-      let res = await post(msg, session);
-      if (session && (res.status === 404 || res.status === 400)) { // session expired: start a new one once
-        await res.text().catch(() => {});
-        await init();
-        res = await post(msg, session);
-      }
-      if (res.status === 401 || res.status === 403) {
-        await res.text().catch(() => {});
-        throw new Error(`hosted GitHub MCP refused the token (HTTP ${res.status})`);
-      }
-      return readMcpReply(res, "hosted GitHub MCP");
+      const credential = typeof token === 'function' ? token(msg.params?.name) : token;
+      if (session === undefined) await init(credential);
+      const sentSession = session;
+      const refusal = text => ({jsonrpc:'2.0', id:msg.id, result:{isError:true,content:[{type:'text',text}]}});
+      return dispatched(msg, () => post(msg, sentSession, credential), async res => {
+        if (sentSession && (res.status === 404 || res.status === 400)) {
+          const detail = await res.text().catch(() => '');
+          // A delayed refusal must not wipe a newer successful handshake.
+          if (session === sentSession) session = undefined;
+          if (isMutation(msg)) {
+            if (/session(?:[ _-]?id)?["' :_-]*(?:is )?(?:not found|expired|invalid|missing|terminated)|(?:invalid|expired|unknown|missing) (?:mcp[- ])?session|^gone$/i.test(detail)) {
+              return refusal('Hosted session expired; nothing was sent again. Retry to establish a new session.');
+            }
+            return refusal(`Hosted GitHub MCP rejected the request (HTTP ${res.status}); session reset. Nothing was replayed. Check arguments before retrying.`);
+          }
+          if (session === undefined) await init(credential);
+          res = await post(msg, session, credential);
+        }
+        if (res.status === 401 || res.status === 403) {
+          await res.text().catch(() => {});
+          const text = `hosted GitHub MCP refused the token (HTTP ${res.status})`;
+          if (isMutation(msg)) return refusal(text);
+          throw new Error(text);
+        }
+        return readMcpReply(res, 'hosted GitHub MCP');
+      });
     },
   };
 }
@@ -1443,7 +1451,7 @@ export function runnerMcpMaxBytes(env = process.env) {
   // Includes Infinity for off. Allow space for the Worker's forwarding envelope.
   return Math.max(8, workerMiB + 1) * 1048576;
 }
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = null, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
   const maxBytes = runnerMcpMaxBytes();
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
@@ -1495,13 +1503,16 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, bad)}` }], isError: true } };
       }
       try {
-        const out = await tools[params.name](params.arguments || {});
+        const raw = await tools[params.name](params.arguments || {});
+        const uncertain = !!(raw?.outcome_unknown || raw?.partly_saved);
+        const isError = uncertain || raw?.refused === true || raw?.failed === true;
+        const out = shapeResult ? shapeResult(raw, params.name) : raw;
         // Bug hunt 2026-12-10: a refused write (write_binary / upload_chunk / upload_release_asset checksum mismatch, asset
         // name taken) answered isError: false, so a client that only checks the flag saw success. Tools mark such
         // replies refused: true; the body stays the same, only the flag changes. Real no-ops (dry runs, nothing to undo)
         // are not refusals.
-        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: !!(out && typeof out === "object" && (out.refused === true || out.failed === true)) };
-        if (out?.outcome_unknown || out?.partly_saved) result._meta = { outcome_unknown:true };
+        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError };
+        if (uncertain) result._meta = { outcome_unknown:true };
         // #83 P2 resources: links a tool hands out also travel as MCP resource_link items (Copilot Studio reads those
         // with resources/read; the Worker serves github:// uris). The JSON copy stays for text-only clients.
         if (out && Array.isArray(out.resource_links)) {
@@ -1607,6 +1618,15 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
 
   return {
     state,
+    refreshDiscovery(local) {
+      // Do not publish a local-only list during cold hosted discovery.
+      if (!state.officialTools) return;
+      const refreshed = local.filter(t => !custom.has(t.name));
+      const have = new Set(refreshed.map(t => t.name));
+      const hosted = state.officialTools.filter(t => state.remoteNames.has(t.name) && !have.has(t.name));
+      state.remoteNames = new Set(hosted.map(t => t.name));
+      state.officialTools = [...refreshed, ...hosted];
+    },
     async http(req, res) {
       const send = (status, obj) => {
         res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });

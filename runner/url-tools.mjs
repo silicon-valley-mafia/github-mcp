@@ -166,7 +166,7 @@ export function splitPlan(target, size, splitOver, partBytes) {
   return { split: true, files, sha_file: `${target}.parts.sha256` };
 }
 
-export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, inventory = splitInventory, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
+export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, hooks = null, inventory = splitInventory, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
   const jobs = new Map(); // id -> job
   const stats = { calls: 0, jobs: 0, bytes: 0, saved_files: 0, failed: 0 };
 
@@ -368,6 +368,16 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, inventory 
     while (job.state === "running" && now() < end) await Promise.race([job.promise, new Promise((r) => setTimeout(r, 250))]);
   }
 
+  let draining = false;
+  const active = new Set();
+  async function drain() {
+    draining = true;
+    await Promise.allSettled([...active].map(j => j.promise));
+  }
+  function pending() {
+    return [...active].map(j => ({download_id:j.id, step:j.step, outcome_unknown:j.mode !== 'send'}));
+  }
+
   async function fetch_url(a = {}) {
     stats.calls++;
     sweep();
@@ -407,6 +417,7 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, inventory 
     } else if (a.owner || a.repo || a.path || a.branch) {
       throw new Error("mode send writes nothing: owner / repo / branch / path are only for save or save_and_send");
     }
+    if (draining) throw Error('Runner is draining; download not started');
     const running = [...jobs.values()].filter((j) => j.state === "running").length;
     if (running >= 3) throw new Error("3 downloads are already running on this server; wait for one to finish");
     if (jobs.size >= JOBS_MAX) { // G23: make room by dropping the oldest FAILED jobs first (they keep no bytes)
@@ -424,10 +435,15 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, inventory 
     job.followStorage=!!liveStorage && !a.owner && !a.repo;
     jobs.set(id, job);
     stats.jobs++;
-    job.promise = runJob(job);
+    hooks?.enter();
+    active.add(job);
+    job.promise = runJob(job).finally(() => {
+      active.delete(job);
+      hooks?.leave();
+    });
     await waitFor(job, waitS);
     return answer(job, a);
   }
 
-  return { tools: { fetch_url }, stats: () => ({ ...stats, kept: jobs.size, reserved_bytes: reserved() }), _jobs: jobs, sweep, close:()=>clearInterval(timer) };
+  return { tools: { fetch_url }, stats: () => ({ ...stats, kept: jobs.size, reserved_bytes: reserved() }), _jobs: jobs, sweep, drain, pending, close:()=>clearInterval(timer) };
 }

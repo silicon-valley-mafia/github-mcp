@@ -91,7 +91,8 @@ test('E2E self-overview: runner/test/ beyond the default sorted prefix (run 5072
     assert.equal(old.tree.entries.length, 100);
     assert.equal(old.tree.entries_truncated, rank - 100);
     assert.ok(old.tree.entries.some(e => e.path === 'runner/'));
-    assert.ok(!old.tree.entries.some(e => e.path === 'runner/test/'));
+    // A: the original default request must now keep the directory too.
+    assert.ok(old.tree.entries.some(e => e.path === 'runner/test/'));
     const result = await call(selfOverviewArgs(O, R, ref));
     assert.equal(result.tree.files, old.tree.files);
     assert.equal(result.tree.entries[rank - 1].path, 'runner/test/');
@@ -99,6 +100,22 @@ test('E2E self-overview: runner/test/ beyond the default sorted prefix (run 5072
     assert.equal(result.tree.entries[rank - 1].files, 1);
     assert.equal(result.tree.entries.length, rank);
   }
+});
+
+test('bounded outline selects navigation first, then round-robins files, with exact omission counts', () => {
+  const tree = [dir('a'), ...Array.from({length:150}, (_,i)=>blob(`a/f${i}`)), dir('runner'),
+    dir('runner/test'), dir('runner/test/sub'), blob('runner/test/x'), blob('runner/y'), {type:'commit',path:'sub'}];
+  for (const depth of [1,2,3]) {
+    const all = outline(tree,depth,300), cut = outline(tree,depth,2);
+    assert.deepEqual(cut.entries.map(e=>e.path), ['a/','runner/']);
+    assert.equal(cut.directories_omitted,depth);
+    assert.equal(cut.files_omitted,all.entries.filter(e=>e.type==='file').length);
+    assert.deepEqual(cut,outline([...tree].reverse(),depth,2));
+    assert.equal(cut.files,all.files); assert.equal(cut.bytes,all.bytes);
+    assert.deepEqual(cut.by_extension,all.by_extension);
+    assert.equal(all.entries_truncated,undefined);
+  }
+  assert.deepEqual(outline(tree,2,6).entries.map(e=>e.path),['a/','a/f0','runner/','runner/test/','runner/y','sub']);
 });
 
 test("outline depth 1: top-level only, folder totals cover everything below", () => {

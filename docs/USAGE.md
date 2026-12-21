@@ -13,6 +13,15 @@ When replacing an older split download with fewer parts, verify and remove lefto
 
 Each runner reserves up to 6,000,000,000 bytes for downloads (running jobs reserve `max_bytes`, retained files count actual bytes). A sweep every 60 seconds expires idle send files after 60 minutes and failed jobs after 10 minutes. Startup and periodic recovery inspect up to 64 local directory entries per pass, removing only recognized jobs with a dead owner PID. Legacy unmarked folders and uncertain owners require manual inspection. Stats include `cleanup_failures`, `recovered` and `reserved_bytes`.
 
+### Aggregator results and retries
+
+- `pull_request_read` uses `page` and `perPage` for `get_files`, commits, reviews, comments and check runs. Only `get_review_comments` uses `after`. With `all_pages`, check `_auto_paging.complete` and `_auto_paging.error`; absent or stalled cursor evidence is not proof of completion. For a budget stop, continue from `_auto_paging.next` with the original filters. For a partial first page use `page_offset` exactly as returned, with the original page size and filters. Only a single oversized item requires narrowing the query before retrying.
+- `repo_overview` still defaults to 100 entries (1–300), depth 1 (1–3). When capped, folders and submodules are selected shallowest first, then files by turns across parents. Rows still display in lexical order. `directories_omitted` includes submodules; `files_omitted` counts eligible files omitted locally. `github_truncated` separately signals incomplete upstream totals. To explore an omitted subtree use `list_files` with `path` and a pinned commit.
+- A hosted session-expired refusal clears that session. The write is not replayed; retry explicitly to initialize a new session. HTTP 401/403 is a definite authorization refusal. A PR number, path or line number such as 547 is not a server status.
+- If three rounds of trimming do not fit a JSON reply, a read may show only control fields and a trimming notice rather than a partial JSON string.
+- A shortened reply describes display size, not whether a write happened. Check `isError`, `failed`, `refused`, commit/receipt fields and any `outcome_unknown`. After a lost or malformed write reply, inspect the destination before resubmitting. A retained key blocks automatic replay in this process only. Official branch writes retry only explicit non-fast-forward or expected/current ref conflicts, not generic update failures or 5xx responses.
+- A `fetch_url` job returning `running` is counted through final cleanup, even without polling. Shutdown drains accepted jobs and refuses new downloads. Poll by ID while the runner is available. If the shutdown deadline expires, the runner log identifies unresolved jobs; verify saves in the destination repository. Jobs are not migrated to another process.
+
 ### Upload errors
 
 Upload successes retain the runner response body. Failures use safe JSON instead of runner diagnostics. Check `reason`: `invalid_or_expired` (request a fresh target), `bad_size` (known Content-Length mismatch), `bad_request` (unspecified runner HTTP 400), `too_large`, `bad_id`, `expired`, `conflict`, `unauthorized`, `forbidden`, `rate_limited`, `unavailable` or `refused`. A target belonging to another connection gets the same response as an unknown or expired target.
@@ -520,18 +529,17 @@ A bigger reply is **trimmed honestly, never silently**:
 
 ### Auto-paging (runner 0.9.2)
 
-Every official / hosted list tool that pages (by `page` + `perPage`, or by an `after` cursor) gets two extra
+Every official / hosted list tool that pages (by `page` + `perPage`, or by an `after` cursor) gets extra
 arguments: **`all_pages: true`** fetches the following pages in the same call, **`max_items`** caps it (default 200,
 max 1000). One call instead of many, never unbounded, never silently incomplete:
 
-- Whole pages only. The reply has `_auto_paging: {pages, items, complete, stopped_by, next}`; `next` holds the
-  exact arguments for the next call (`{page, perPage}` or `{after}`), null when the list is complete.
+- The reply has `_auto_paging: {pages, items, complete, stopped_by, next}`. Merge `next` into your original arguments; it is null when complete. `pages` counts full pages and `items` counts delivered rows. If the starting page is too large, the runner returns the largest whole-item prefix that fits. For example, `{page: 3, perPage: 6, all_pages: true, page_offset: 2}` resumes at the third item of page 3. Cursor tools use the starting `after` plus `page_offset`, not the upstream end cursor. Use the same filters and order, and pin a revision where possible; changing results may shift positions.
 - Stops at `max_items` (whole pages, so you may get up to one page more), 20 pages, the time budget (variable
-  `AUTO_PAGING_MS`, default 40 s - clients time out at 60-120 s) or the reply budget (the page that would cross
+  `AUTO_PAGING_MS`, default 40 s - clients time out at 60-120 s) or the reply budget (a later page that would cross
   `OUTPUT_MAX_CHARS` is not added; `next` re-fetches it).
 - A failing later page keeps the pages already fetched and reports `_auto_paging.error`; `next` = the failed page.
-- For cursor tools the reply's own `pageInfo` is rewritten to describe the last page added.
-- `all_pages` / `max_items` are removed before the call reaches GitHub's server. `server_info.auto_paging` shows
+- For cursor tools use `_auto_paging.next` rather than `pageInfo` when a page is partial. If a single item cannot fit, no row is consumed; narrow the query or increase the display budget.
+- `all_pages` / `max_items` / `page_offset` are removed before the call reaches GitHub's server. `server_info.auto_paging` shows
   usage. Our own `list_files` pages with `offset` / `next_offset` instead.
 
 ### Fewer fields per item (runner 0.9.3)
