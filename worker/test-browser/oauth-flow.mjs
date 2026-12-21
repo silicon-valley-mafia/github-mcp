@@ -30,10 +30,14 @@ const server=createServer(async (req,res)=>{
     const chunks=[]; for await(const part of req) chunks.push(part);
     const request=new Request(origin+req.url,{method:req.method,headers:req.headers,
       ...(chunks.length?{body:Buffer.concat(chunks)}:{})});
+    if (process.env.OAUTH_NEGATIVE_CONTROL==='1' && req.url==='/oauth/authorize' && req.method==='POST') {
+      assert.equal(request.headers.get('sec-fetch-mode'),'navigate');
+      request.headers.delete('sec-fetch-mode');
+    }
     const response=await worker.fetch(request,env,{waitUntil:p=>pending.push(p)});
     const bytes=Buffer.from(await response.arrayBuffer());
     if(req.url==='/oauth/authorize' && req.method==='POST') {
-      approvals.push({mode:req.headers['sec-fetch-mode'],status:response.status,location:response.headers.has('location'),
+      approvals.push({mode:request.headers.get('sec-fetch-mode'),status:response.status,location:response.headers.has('location'),
         script:bytes.includes('location.replace(')});
     }
     res.writeHead(response.status,Object.fromEntries(response.headers)); res.end(bytes);
@@ -71,9 +75,18 @@ try {
     assert.ok((await page.locator('body').innerText()).includes(redirect_uri));
     await page.locator('input[name=password]').fill(env.ADMIN_MASTER_PASSWORD);
     // No manual callback navigation: Chromium must execute the real nonce script under CSP.
-    await Promise.all([page.waitForURL(u=>u.origin===callbackOrigin && u.pathname==='/return',{timeout:15000}),
-      page.getByRole('button',{name:'Approve',exact:true}).click()]);
-    assert.deepEqual(approvals.at(-1),{mode:'navigate',status:200,location:false,script:true});
+    // Inspect the POST itself before awaiting the callback: CSP can block an
+    // external 302 after a form submission. A timeout is not a valid control.
+    const posted=page.waitForResponse(r=>r.url()===origin+'/oauth/authorize' && r.request().method()==='POST');
+    await page.getByRole('button',{name:'Approve',exact:true}).click({noWaitAfter:true});
+    await posted;
+    const actual=approvals.at(-1);
+    if (process.env.OAUTH_NEGATIVE_CONTROL==='1') {
+      assert.deepEqual(actual,{mode:null,status:302,location:true,script:false});
+    }
+    assert.equal(actual.mode,'navigate','OAUTH_NAVIGATION_ASSERTION: expected navigate');
+    assert.deepEqual(actual,{mode:'navigate',status:200,location:false,script:true});
+    await page.waitForURL(u=>u.origin===callbackOrigin && u.pathname==='/return',{timeout:15000});
     const dest=new URL(page.url());
     assert.equal(dest.searchParams.get('fixture'),'1'); assert.equal(dest.searchParams.get('state'),state);
     assert.equal(dest.searchParams.get('iss'),origin);
