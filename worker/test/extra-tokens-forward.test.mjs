@@ -45,6 +45,17 @@ test("x-mcp-tokens: read-write -> *, read-only -> -, a list -> names; the client
   }
 });
 
+test('both status routes count bytes even with understated content-length', async () => {
+  const env = await setup({ tier: 'full' });
+  for (const [route, cap] of [['tokens', 65536], ['connect', 262144]]) {
+    const postBody = body => worker.fetch(new Request(`https://w.example.workers.dev/runner/${route}/status`, {
+      method: 'POST', headers: { 'x-runner-key': RUNNER_KEY, 'content-type': 'application/json', 'content-length': '1' }, body
+    }), env, { waitUntil() {} });
+    const exact = 'Ā'.repeat(cap / 2);
+    assert.equal((await postBody(exact)).status, 400, 'at cap reaches JSON parsing');
+    assert.equal((await postBody(exact + 'a')).status, 413);
+  }
+});
 test("POST /runner/tokens/status: runner key only; keeps known short fields; admin API shows it", async () => {
   const env = await setup({ tier: "full" });
   const post = (h, body) => worker.fetch(new Request("https://w.example.workers.dev/runner/tokens/status", { method: "POST", headers: { "content-type": "application/json", ...h }, body }), env, { waitUntil() {} });

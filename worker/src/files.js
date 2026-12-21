@@ -1,3 +1,4 @@
+import { profileAllowsRepo } from './profiles.js';
 import {signingRoot} from './signing-key.js';
 // F3: MCP files extension (io.modelcontextprotocol/files, DRAFT 2026-11 for protocol 2026-07-28; experimental, expect
 // breaking changes - FILES=off switches it off). Bytes go between the client and the server without the model.
@@ -202,11 +203,17 @@ export async function downloadMeta(env, principal, owner, repo, facts, now = Dat
 }
 
 // GET <MCP address>/files/d/<token>. fetchFromRunner(owner, repo, blobSha) -> Response.
-export async function handleDownload(env, principal, token, fetchFromRunner, now = Date.now()) {
+export async function handleDownload(env, principal, token, fetchFromRunner, now = Date.now(), repos = []) {
   const t = env && signingRoot(env) ? await unseal(signingRoot(env), "get", token, now) : null;
   if (!t || t.p !== String(principal)) return new Response(JSON.stringify({ error: "unknown or expired download target" }), { status: 403, headers: { "content-type": "application/json" } });
+  if (!profileAllowsRepo(repos, `${t.o}/${t.r}`)) return Response.json({ error: "repository no longer allowed" }, { status: 403 });
   const r = await fetchFromRunner(t.o, t.r, t.b);
   if (!r || !r.ok) return new Response(JSON.stringify({ error: `the file could not be read (${r ? r.status : "no runner"})` }), { status: 502, headers: { "content-type": "application/json" } });
+  const fallback = t.n.replace(/[^\x20-\x7e]|["\\]/gu, '_');
+  // Repair unpaired surrogates before URI encoding, including on older runtimes.
+  const name = t.n.replace(/[\uD800-\uDFFF]/gu, '\uFFFD');
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
   return new Response(r.body, { status: 200, headers: { "content-type": "application/octet-stream", "content-length": String(t.s),
-    "content-disposition": `attachment; filename="${t.n.replace(/["\r\n\\]/g, "_")}"`, "cache-control": "no-store", "x-content-type-options": "nosniff" } });
+    "content-disposition": `attachment; filename="${fallback}"; filename*=UTF-8''${encoded}`,
+    "accept-ranges": "none", "cache-control": "no-store", "x-content-type-options": "nosniff" } });
 }

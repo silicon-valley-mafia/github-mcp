@@ -147,10 +147,25 @@ test("download: _meta target for a verified blob, GET streams it for the same pr
   let asked = null;
   const from = async (o, r, b) => { asked = [o, r, b]; return new Response("test"); };
   assert.equal((await handleDownload(env(), "q", tok, from)).status, 403);
+  assert.equal((await handleDownload(env(), 'p', tok, from, Date.now(), ['o/other'])).status, 403);
+  assert.equal(asked, null, 'narrowing the repo list blocks the signed target before runner access');
   const ok = await handleDownload(env(), "p", tok, from);
   assert.equal(ok.status, 200); assert.equal(await ok.text(), "test");
   assert.deepEqual(asked, ["o", "r", facts.git_blob_sha]);
   assert.match(ok.headers.get("content-disposition"), /a\.bin/);
+  for (const path of ['Ā漢🚀.bin', 'a"\t\\\0.bin', "café'(*).bin", 'bad\ud800.bin']) {
+    const meta = await downloadMeta(env(), 'p', 'o', 'r', { ...facts, path });
+    const target = meta.downloads[0].path.slice('/files/d/'.length);
+    const res = await handleDownload(env(), 'p', target, from, Date.now(), ['O/*']);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('accept-ranges'), 'none');
+    const header = res.headers.get('content-disposition');
+    assert.match(header, /^[\x20-\x7e]+$/);
+    const [ascii, encoded] = header.split("; filename*=UTF-8''");
+    assert.equal(ascii, `attachment; filename="${path.replace(/[^\x20-\x7e]|["\\]/gu, '_')}"`);
+    assert.doesNotMatch(encoded, /['()*]/);
+    assert.equal(decodeURIComponent(encoded), path.replace('\ud800', '\ufffd'));
+  }
   assert.equal((await handleDownload(env(), "p", tok, async () => new Response("", { status: 404 }))).status, 502);
   assert.equal((await handleDownload(env(), "p", tok, from, Date.now() + 16 * 60000)).status, 403);
 });

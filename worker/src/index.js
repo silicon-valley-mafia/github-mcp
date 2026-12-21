@@ -1308,7 +1308,7 @@ async function handleFilesRoute(request, env, path, ctx) {
         body, duplex: "half", signal: AbortSignal.timeout(600000) })));
     }
     return await handleDownload(env, principal, m[2], (o, r, b) => runnerFetch(env, runner, `/files/blob/${o}/${r}/${b}`, {
-      method: "GET", headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(600000) }));
+      method: "GET", headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(600000) }), Date.now(), fc?.profile.repos);
   } catch (e) {
     if (up) return uploadResponse(new Response(null, {status:502}));
     return json({ error: `the runner could not be reached (${(e && e.name) || "error"}); try again` }, 502);
@@ -1812,11 +1812,12 @@ export default {
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        const txt = await request.text();
-        if (txt.length > 65536) return json({ error: "too large" }, 413);
+        const { text: txt, tooLarge } = await readBodyCapped(request, 65536, true);
+        if (tooLarge) return json({ error: "too large" }, 413);
         let b;
         try { b = JSON.parse(txt); } catch { return json({ error: "bad json" }, 400); }
         const r = await saveRunnerStatus(env, b);
+        if (r.deferred) return json(r, 202);
         return r.error ? json({ error: r.error }, r.status) : json(r);
       }
       // #187 connect App: the runner reports installations (no tokens) and pulls the approval list.
@@ -1826,11 +1827,12 @@ export default {
       }
       if (path === "/runner/connect/status" && request.method === "POST") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        const txt = await request.text();
-        if (txt.length > 262144) return json({ error: "too large" }, 413);
+        const { text: txt, tooLarge } = await readBodyCapped(request, 262144, true);
+        if (tooLarge) return json({ error: "too large" }, 413);
         let b;
         try { b = JSON.parse(txt); } catch { return json({ error: "bad json" }, 400); }
         const r = await saveConnectStatus(env, b);
+        if (r.deferred) return json(r, 202);
         return r.error ? json({ error: r.error }, r.status) : json(r);
       }
       if (path === "/wake" && request.method === "POST") {

@@ -1,3 +1,5 @@
+import { tokenStatusGate } from './cron-state.js';
+import { scrubEvent } from './admin-events.js';
 // custom GitHub MCP Worker - extra GitHub tokens, source A (TODO #131).
 // PATs of OTHER accounts (e.g. a friend's PAT for a joint project) added on the admin page. Stored in KV
 // "extra_tokens" encrypted with AES-GCM; the key is derived (HKDF-SHA256) from RUNNER_KEY, so a KV dump alone does
@@ -283,7 +285,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (action === "device_start") { const r = await deviceStart(env, d, t, o); if (r.ok) await saveExtra(env, d); return r; }
     if (action === "device_poll") {
       let r;
-      try { r = await devicePoll(env, d, t, o); } catch (e) { return { status: 400, error: String((e && e.message) || e).slice(0, 200) }; }
+      try { r = await devicePoll(env, d, t, o); } catch (e) { return { status: 400, error: scrubEvent((e && e.message) || e).slice(0, 200) }; }
       if (r.ok) { await saveExtra(env, d); return { ...r, ...publicView(d) }; }
       return r;
     }
@@ -352,7 +354,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
 // POST /runner/tokens/status (runner key checked by the caller): the runner's view of every extra token (admin and
 // secret ones) - enabled / reason / account / repo count / expiry. Never a token: only known short fields are kept.
 export const STATUS_KV = "extra_tokens_status";
-const str = (v, n) => (v === null || v === undefined ? null : String(v).slice(0, n));
+const str = (v, n) => (v === null || v === undefined ? null : scrubEvent(v).slice(0, n));
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
 export async function saveRunnerStatus(env, b, now = () => new Date()) {
   const arr = Array.isArray(b && b.tokens) ? b.tokens.slice(0, 50) : null;
@@ -373,9 +375,15 @@ export async function saveRunnerStatus(env, b, now = () => new Date()) {
           repos: Number.isFinite(Number(x.repos)) && x.repos !== null ? Math.max(0, Math.round(Number(x.repos))) : null,
           approved: !!x.approved, suspended: !!x.suspended })) } : {}),
   }));
-  const env_errors = (Array.isArray(b.env_errors) ? b.env_errors : []).slice(0, 20).map((x) => String(x).slice(0, 160));
-  const d = { at: now().toISOString(), tokens, env_errors };
-  await env.STATE.put(STATUS_KV, JSON.stringify(d));
+  const env_errors = (Array.isArray(b.env_errors) ? b.env_errors : []).slice(0, 20).map((x) => scrubEvent(String(x)).slice(0, 160));
+  const date = now();
+  const gate = await tokenStatusGate(env, JSON.stringify({ tokens, env_errors }), date.getTime());
+  // The runner caches 200/404. A deferred change must be retried on its next poll.
+  if (gate.decision === 'defer') return { ok: true, saved: 0, deferred: true };
+  if (gate.decision === 'write') {
+    await env.STATE.put(STATUS_KV, JSON.stringify({ at: date.toISOString(), tokens, env_errors }));
+    await gate.confirm();
+  }
   return { ok: true, saved: tokens.length };
 }
 export async function loadRunnerStatus(env) {

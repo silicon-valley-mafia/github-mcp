@@ -30,6 +30,15 @@ const SECRET_ENV = ["MCP_GH_PAT", "RESERVE_PAT", "MCP_GH_PAT_B", "RUNNER_KEY", "
 import { PATTERNS } from '../worker/src/secret-patterns.js';
 export { PATTERNS };
 
+// Nested stats survive the original request, regardless of reply redaction mode.
+export function statsError(error, limit = 160) {
+  let text = String(error?.message || error);
+  for (const [kind, pattern] of PATTERNS) text = text.replace(pattern, `[redacted: ${kind}]`);
+  return text.replace(/(["'`])(?:[A-Za-z]:[\\/]|\/|\\\\)[^\r\n]*?\1/g, '[path]')
+    .replace(/(^|[\s(=,:\[])(?:[A-Za-z]:[\\/]|\/|\\\\)[^\s"'`)]*/g, '$1[path]')
+    .slice(0, limit);
+}
+
 export function redactMode(env = process.env) {
   const v = String(env.REDACT_PATTERNS ?? "").trim().toLowerCase();
   return REDACT_MODES.includes(v) ? v : "logs";

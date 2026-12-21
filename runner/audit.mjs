@@ -7,7 +7,7 @@
 
 import { callRisk, extraTokensUsed, callRequests, requestSummary, takeInternalRequests } from "./call-context.mjs";
 import { rollupUpdater, usageSettings } from "./usage-rollup.mjs";
-import { PATTERNS as SECRET_SHAPES } from "./redact.mjs";
+import { PATTERNS as SECRET_SHAPES, statsError } from "./redact.mjs";
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 
 const MAX_BUFFER = 5000; // default; AUDIT_MAX_BUFFER (admin page -> runner settings) changes it
@@ -227,7 +227,7 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
         written += evs.length;
       } catch (e) {
         stats.failures++;
-        stats.last_error = (local ? String(e.message || e) : String(e.message || e).split(m[0]).join("<audit repo>")).slice(0, 200);
+        stats.last_error = statsError(local ? e : String(e?.message || e).split(m[0]).join("<audit repo>"), 200);
         const room = Math.max(0, maxBuffer - buf.length);
         stats.dropped += Math.max(0, evs.length - room);
         buf.unshift(...evs.slice(0, room)); // keep for the next try

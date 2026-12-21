@@ -1,3 +1,4 @@
+import { statsError } from './redact.mjs';
 // custom GitHub MCP - extra GitHub tokens (TODO #131, owner ruling 2026-12-06: "both A and B", "every connection with
 // write access by default", "prefer mine, configurable").
 // An extra token is a PAT of ANOTHER account (e.g. a friend's PAT for a joint project). Each call that names a repository
@@ -422,7 +423,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       }
       workerVersion = d ? d.version : null;
       stats.last_worker_error = null;
-    } catch (e) { stats.worker_errors++; stats.last_worker_error = String(e && e.message || e).slice(0, 160); }
+    } catch (e) { stats.worker_errors++; stats.last_worker_error = statsError(e); }
   }
 
   // Health of every extra token (admin AND secret ones) for the admin page: POST WORKER_URL/runner/tokens/status, only

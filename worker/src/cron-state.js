@@ -4,11 +4,59 @@ async function rpc(env,op,key,value) {
   const ns=env.AUTH_GUARD;
   const target=ns.get(ns.idFromName('cron-state-v1'));
   const r=await target.fetch('https://auth-guard/',{method:'POST',body:JSON.stringify({op,key,value}),
-    ...(key==='runtime_settings'?{signal:AbortSignal.timeout(1500)}:{})});
+    ...((key==='runtime_settings'||/^cron_(token|connect)_/.test(op))?{signal:AbortSignal.timeout(1500)}:{})});
   if(!r.ok) throw Error('cron state unavailable');
   return r.json();
 }
+// Only a content digest and write time cross isolates. Reserve before KV I/O;
+// confirm afterwards so a failed put never suppresses retries indefinitely.
+const localStatus = { token: new WeakMap(), connect: new WeakMap() };
+function statusDecision(prev, digest, at) {
+  if (prev?.confirmed && prev.digest === digest) return 'same';
+  return prev && at - prev.at < 60000 ? 'defer' : 'write';
+}
+export async function tokenStatusGate(env, content, at, kind = 'token') {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
+  const digest = btoa(String.fromCharCode(...new Uint8Array(hash)));
+  if (env.AUTH_GUARD) {
+    // Status throttling is best effort. A guard outage must not lose a report.
+    try {
+      const {decision, stamp} = await rpc(env, `cron_${kind}_claim`, digest);
+      if (decision === 'same' || decision === 'defer') return {decision};
+      if (decision === 'write') return {decision, confirm: async () => {
+        // KV already succeeded; never retry the put on a confirmation error.
+        try { await rpc(env, `cron_${kind}_confirm`, digest, stamp); } catch {}
+      }};
+    } catch {}
+    return {decision: 'write', confirm() {}};
+  }
+  // Single-isolate installs: scope to the binding, not a per-request proxy.
+  const kv = env.__rawState || env.STATE;
+  const decision = statusDecision(localStatus[kind].get(kv), digest, at);
+  const entry = {digest, at};
+  if (decision === 'write') localStatus[kind].set(kv, entry);
+  return {decision, confirm: () => { entry.confirmed = true; }};
+}
+
 export async function cronOperation(state,b) {
+  const statusOp = /^cron_(token|connect)_(claim|confirm)$/.exec(b.op);
+  if (statusOp) {
+    const key = `cron:${statusOp[1]}_status`;
+    const digest = b.key;
+    if (typeof digest !== 'string' || digest.length !== 44) return Response.json({}, {status:400});
+    return state.blockConcurrencyWhile(async () => {
+      const prev = await state.storage.get(key);
+      if (statusOp[2] === 'confirm') {
+        if (prev?.digest === digest && prev.at === b.value)
+          await state.storage.put(key, {...prev, confirmed:true});
+        return Response.json({ok:true});
+      }
+      const stamp = Date.now();
+      const decision = statusDecision(prev, digest, stamp);
+      if (decision === 'write') await state.storage.put(key, {digest, at:stamp});
+      return Response.json({decision, stamp});
+    });
+  }
   if(!['cron_read','cron_write','cron_dirty','cron_ack'].includes(b.op)) return null;
   const store=state.storage;
   if(b.op==='cron_dirty'||b.op==='cron_ack') {
