@@ -370,7 +370,8 @@ export class AuthGuard {
     }
     if (b.op === "doc_put" && DOC_KEYS.includes(b.name)) {
       if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
-      else if (typeof b.text === "string" && b.text.length <= DOC_MAX) await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
+      else if (typeof b.text === "string" && b.text.length <= DOC_MAX &&
+          (b.name !== 'profiles' || b.text.length <= 500000 || new TextEncoder().encode(b.text).length <= DOC_MAX)) await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
       else if (b.name === 'profiles' && typeof b.text === 'string') {
         // Stop/disable must not silently fall back to an older edge copy.
         const required = JSON.parse(b.text)?.updated_at;
@@ -518,7 +519,10 @@ function view(env, raw, locked) {
       };
       if (p === "put") return async (k, v, o) => {
         await t.put(k, v, o);
-        if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
+        if (DOC_KEYS.includes(k)) {
+          const receipt = await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
+          if (k === 'profiles') return {guardSaved:receipt?.ok === true};
+        }
       };
       if (p === "delete") return async (k) => {
         await t.delete(k);

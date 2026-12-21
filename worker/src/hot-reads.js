@@ -15,7 +15,7 @@ function project(data) {
 export function policyChanged(raw, data) {
   policies.delete(raw);
   const value = project(data);
-  if (value) policies.set(raw, {at: Date.now(), value, saved:true});
+  if (value) policies.set(raw, {at: Date.now(), value:structuredClone(value), saved:true});
 }
 // Reuse the existing 120 s guard copy. One doc_get on a policy miss;
 // no new receipt. An unavailable guard cannot extend the lifetime of a hit.
@@ -49,7 +49,7 @@ export async function callPolicy(env, id, load) {
     const saved = old?.guardText === doc.text ? old.guardValue : project(JSON.parse(doc.text));
     if (!saved) throw Error('Invalid guarded profile');
     if (!value || !value.updated_at || saved.updated_at >= value.updated_at) value = saved;
-    if (old?.saved && old.value.updated_at > value.updated_at) throw Error('Profile synchronization pending');
+    if (old?.value?.updated_at && (!value.updated_at || old.value.updated_at > value.updated_at)) throw Error('Profile synchronization pending');
     if (current === old) policies.set(raw,{value,at,guardText:doc.text,guardValue:saved});
   } else {
     if (old?.value?.updated_at && (!value?.updated_at || old.value.updated_at > value.updated_at)) throw Error('Profile synchronization pending');

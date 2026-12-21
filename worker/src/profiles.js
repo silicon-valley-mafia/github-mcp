@@ -965,8 +965,15 @@ export async function policyTxn(env, kind, data) {
   const base = bookBase(data);
   if (base) return bookPut(env,kind,data,text,base,put);
   if (hasWriter(env)) await guardedPut(data,text,put,kind);
-  else await put(text);
-  if (env.AUTH_GUARD && !hasWriter(env)) policyChanged(env.__rawState || env.STATE, { ...data, connections:structuredClone(data.connections), code_guard:structuredClone(data.code_guard) });
+  else {
+    const receipt = await put(text);
+    if (env.AUTH_GUARD) policyChanged(env.__rawState || env.STATE, data);
+    // KV may already be committed. Do not report a confirmed emergency
+    // change if other isolates cannot yet see its guard revision.
+    if (receipt?.guardSaved === false && (kind === 'stop' || kind === 'connection')) {
+      throw Error('Profile written to KV but guard synchronization was not confirmed. Verify before retrying.');
+    }
+  }
   notePolicyPut(env, data, text, kind);
 }
 
