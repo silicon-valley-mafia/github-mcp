@@ -1338,9 +1338,10 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
     if (!res.ok) { await res.text().catch(() => {}); throw new Error(`hosted GitHub MCP: initialize HTTP ${res.status}`); }
     const sid = res.headers.get('mcp-session-id') || null;
     const hello = await readRpc(res, 'init', 'hosted GitHub MCP');
-    if (!hello?.result || hello.error) throw Error('hosted GitHub MCP: initialize refused');
+    if (!hello?.result || typeof hello.result !== 'object' || Array.isArray(hello.result) || hello.error) throw Error('hosted GitHub MCP: initialize refused');
     const n = await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid, credential);
-    await n.text().catch(() => {});
+    const ack = await n.text();
+    if (ack.trim() && n.headers.get('content-type')?.includes('application/json') && JSON.parse(ack)?.error) throw Error('hosted GitHub MCP: initialized notification refused');
     if (!n.ok) throw Error('hosted GitHub MCP: initialized notification refused');
     return sid;
   }
@@ -1522,6 +1523,10 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
     }
     if (method === 'tools/call' && params && remote) {
       const known = await officialTools();
+      if (!state.incomplete && !known.some(t=>t.name===params.name)) {
+        const near=closestNames(params.name,[...known.map(t=>t.name),...custom.keys()]);
+        return {jsonrpc:'2.0',id,error:{code:-32602,message:`unknown tool "${String(params.name).slice(0,128)}"${near.length?`; did you mean ${near.join(', ')}?`:''} (github {find: "words"} searches every tool)`}};
+      }
       if (state.incomplete && !known.some(t=>t.name===params.name)) {
         return {jsonrpc:'2.0', id, result:{isError:true,content:[{type:'text',text:'Tool routing temporarily unavailable; retry after discovery. Nothing was sent.'}]}};
       }

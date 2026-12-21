@@ -37,7 +37,7 @@ import { ambiguousTransport as ambiguous } from './official-outcome.mjs';
 function checked(out) {
   const text = textOf(out);
   if (!out?.result?.isError || out.result._meta?.outcome_unknown) return out;
-  if (/\b(?:HTTP |GitHub API |: )?(?:401|403|404|405|422) (?:Unauthorized|Forbidden|Not Found|Pull Request|Validation Failed|Unprocessable Entity)\b/i.test(text) && !ambiguous.test(text)) return out;
+  if (/\b(?:HTTP |GitHub API |: )?(?:401|403|404|405|422) (?:Unauthorized|Forbidden|Not Found|Pull Request|Validation Failed|Unprocessable Entity|Reference cannot be updated)\b/i.test(text) && !ambiguous.test(text)) return out;
   if (!ambiguous.test(text) && (REF_RACE.test(text) || !/failed to update reference|reference update failed|reference cannot be updated/i.test(text))) return out;
   return { ...out, result: { ...out.result, _meta: {...out.result._meta, outcome_unknown:true},
     content: [{type:'text',text:'OUTCOME_UNKNOWN: check branch history before retrying. ' + text}] } };

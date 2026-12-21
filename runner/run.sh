@@ -323,6 +323,15 @@ log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://
 register_once() {
   # Re-discover locally on recovery, never publish a partial catalog over the last good one.
   if [ "${DROPPED:-0}" = 1 ]; then local_tools || { code=503; return 0; }; fi
+  local pause_catalog
+  for pause_catalog in 1 2 4; do
+    jq -e '.result._meta.catalog_incomplete == true' tools.json >/dev/null 2>&1 || break
+    sleep "$pause_catalog"
+    local_tools || { code=503; return 0; }
+  done
+  if jq -e '.result._meta.catalog_incomplete == true' tools.json >/dev/null 2>&1; then
+    echo '::warning::Incomplete tool discovery; preserving the existing Worker catalog until the next complete registration.'
+  fi
   local retry_id
   retry_id=$(node -p 'require("node:crypto").randomUUID()') || return 1
   if [ "$TRANSPORT" = vpc ]; then

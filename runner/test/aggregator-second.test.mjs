@@ -66,7 +66,7 @@ test('A11/13: preserve page 2 and explicit size; partial page leaves a safety ma
   const run=async(data,perPage)=>autoPage({tool,args:{page:2,perPage,max_items:2,all_pages:true},cfg:{timeMs:1000},maxChars:10000,call:async a=>rpc(1,{content:[{type:'text',text:JSON.stringify(data(a))}]})});
   const r=await run(a=>[a.page,a.perPage],4);assert.deepEqual(JSON.parse(r.result.content[0].text).items,[2,4]);
   const def=await run(a=>[a.page,a.perPage],undefined);assert.deepEqual(JSON.parse(def.result.content[0].text).items,[2,100]);
-  const p=await run(()=>['x'.repeat(4800),'y'.repeat(4800),'z'.repeat(4800)],4);
+  const p=await run(()=>['x'.repeat(4840),'y'.repeat(4840),'z'.repeat(4840)],4);
   assert.ok(p.result.content[0].text.length<=9744);assert.equal(JSON.parse(p.result.content[0].text)._auto_paging.next.page_offset,1);
 });
 test('A12/13: embedded and explicit paging agree, REST partial pages resume without gaps',async()=>{

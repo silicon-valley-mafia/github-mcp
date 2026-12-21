@@ -176,6 +176,14 @@ export function shapeReply(reply, toolName, cfg, stats) {
 // Shape a plain result object of one of our own tools (before it is stringified). Adds _output_trimmed.
 export function shapeObject(out, toolName, cfg, stats) {
   if (!cfg.enabled || SHAPING_EXEMPT.has(toolName) || out === null || typeof out !== "object") return out;
+  // gh may have produced valid JSON below its own 60k limit, but above
+  // the configured MCP limit. Do not splice a marker into its JSON string.
+  if (toolName === 'gh_run' && typeof out.stdout === 'string' && ser(out).length > cfg.maxChars) {
+    try {
+      JSON.parse(out.stdout);
+      out = {...out,stdout:JSON.stringify({truncated:true,hint:'Narrow the output with --jq.'}),stdout_truncated:true};
+    } catch { /* ordinary CLI text */ }
+  }
   const r = fitJson(out, cfg.maxChars);
   if (!r.info) return out;
   if (stats) stats.trimmed++;
