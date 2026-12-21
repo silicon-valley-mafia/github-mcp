@@ -209,3 +209,64 @@ Each attempt can create at most one repository. If the remembered successor is m
 The runner shares a cached view for `STORAGE_VIEW_MIN` minutes (default 10). Positive privacy checks are cached separately by repository and credential client. A write error or rotation invalidates the cache. A runner that cannot reach the coordinator uses its last known view or its startup settings and retries discovery after at most 60 seconds. Keep old destinations writable. A manual switch back takes precedence when the source is removed from the role's history. Housekeeping lists each destination's manifests once per month per call for an unchanged destination set.
 
 GitHub variables are separate writes. The Worker retains the previous view through the update and publishes the grouped switch after read-back. Failed writes trigger compensation; an incomplete rollback leaves a plan for the next check. The normal other-slot handover reloads environment values without cancelling running calls. Existing archive groups finish against their pinned repository. Earlier manifest entries still require their matching ZIP. Local durable journals remain bound to their original destinations.
+
+## Cloudflare Free: daily quotas and background inventory
+
+Account-wide, **00:00 UTC** reset. Admin → Usage → **Cloudflare daily quota** shows used / limit, percentage and projected end of day (ceiling of usage × 86,400 / elapsed UTC seconds at sample time). These are adaptive analytics estimates, not a billing ledger. The existing Status alerts show 50% and 80% levels based on measured use, not projection. The sampler logs threshold crossings. No new alert transport.
+
+| Resource | Free per UTC day | 50% | 80% |
+|---|---:|---:|---:|
+| Worker requests | 100,000 | 50,000 | 80,000 |
+| KV reads | 100,000 | 50,000 | 80,000 |
+| KV writes, deletes and lists, each separately | 1,000 | 500 | 800 |
+| Durable Object requests | 100,000 | 50,000 | 80,000 |
+| Durable Object SQLite rows read | 5,000,000 | 2,500,000 | 4,000,000 |
+| Durable Object SQLite rows written | 100,000 | 50,000 | 80,000 |
+
+### Enable measurement
+
+Set the **custom-github-mcp** deployment environment secret `CF_ANALYTICS_TOKEN` to a separate read-only token with **Account Analytics:Read** on the account selected by `CLOUDFLARE_ACCOUNT_ID`. Deploy binds it and `CF_ANALYTICS_ACCOUNT` to the Worker. Never use the deploy token as the Worker analytics secret. If provisioning directly, set both Worker secrets; removing the Actions secret does not revoke a previously installed binding. Missing access produces an explicit permission message, not usage of zero. This feature does not need a runner to be awake.
+
+`worker/wrangler.toml` has **one** trigger (`*/5 * * * *`). The sampler adds **zero** to the account limit of 5. Deploy reports a read-only account-wide count using the scripts/schedules API or warns if the count cannot be read. Repo configuration alone cannot count unrelated Workers. At :05 and :35 UTC the existing trigger samples today first and backfills the previous 7 complete UTC days using half-open daily windows. The shared 50-subrequest budget takes priority; missing days resume on later ticks. History can be incomplete when retention, permissions or budget prevent access. A 1,000-row result is treated as potentially truncated. The card marks missing measurements with a dash. It requests scriptName for workersInvocationsAdaptive, kvOperationsAdaptiveGroups (by actionType), durableObjectsInvocationsAdaptiveGroups and durableObjectsPeriodicGroups (SQLite). Where the API lacks a script dimension, only the account total is reported. Shared namespace activity is never assigned to a guessed script.
+
+The existing Worker GitHub identity needs Variables read on the deployment repo and Contents read/write on its same-owner private `LOG_KEEP_REPO`. The live pointer is resolved again before writing `usage/cloudflare/YYYY-MM-DD.json` on the default branch. Each file holds at most 8 daily entries, capped at 300,000 bytes. It is updated in place, not appended per call. No KV counters, new cron, or monitoring-only Actions schedule. Admin and saver reads use a 5-minute isolate cache. The existing runner remains responsible for regular tool rollups.
+
+`CF_QUOTA_SAVER=on` (repository variable; deploy to apply, **off by default**) activates only for today's measured Worker requests ≥90,000, with sample age ≤60 minutes. The signal travels on existing authenticated polls. It slows normal replacement checks from 60 to 180 seconds, audit heartbeats from every 5 to every 15 minutes by default, and skips alternate healthy periodic storage checks. Initial checks, explicit checks, pending recovery, warnings, handovers, local supervision, token removals and installation approval polling keep their normal cadence. The runner timer hint expires within 180 seconds or at UTC midnight; the health loop refreshes on its next check. No user tool requests are blocked by saver mode.
+
+### Planning inventory (2026-12-21)
+
+**Reference day, not live totals:** one continuously occupied runner slot, one watched repository, default timings, warm cache, healthy GitHub, no changes or retries. Use 24 runner-hours across handovers. Scheduled events are included conservatively as invocations, separately from HTTP requests. Calendar-dependent jobs, startup and workload deltas below are not in the recurring subtotal. Timer drift and idle shutdown usually reduce the estimates.
+
+| Source and code | Worker HTTP requests/day | KV writes/day |
+|---|---:|---:|
+| `runner/run.sh` authenticated `/health` replacement poll, 60 s | 1,440 (480 at saver cadence) | 0 normally |
+| `server.mjs` → `token-pool.mjs` → `extra-tokens.mjs` GET `/runner/tokens`, 60 s | 1,440 | 0 |
+| `storage-rollover.mjs` `/runner/storage` read, default 10 min view TTL with sustained writes | 144 budgeted | 0 (coordinator DO) |
+| Local `/status` every 20 s, memory tick every 10 s; `live-log.mjs` 288 audit heartbeats and 48 log tails | 0 direct (storage lookups above) | 0 |
+| Existing Worker cron, 288 events/day; admin cleanup, snapshots and event flush, stable state | 0 HTTP | 0 when nothing changes |
+| `rerun-dropped.js` every 10 min, writes check marker even with no reruns | 0 | 144 |
+| `schedule-watch.js` list refresh every 10 min | 0 | 144 |
+| Schedule watch per repo: two markers every 30 min and workflow cache every 6 h | 0 | 96 + 4 per repo |
+| `oauth.js` sweep marker every 6 h | 0 | 4 |
+| `schedule-backstop.js` daily E2E slot, successful first check | 0 | 1 |
+| Quota sampler, 48 opportunities/day inside existing cron; outbound GraphQL/GitHub calls only | **0 additional** | **0** |
+| **Reference subtotal** | **3,024 HTTP + 288 scheduled = 3,312 invocations** | **393 (39.3% of 1,000)** |
+
+At sustained saver cadence the same model gives **2,064 HTTP + 288 scheduled = 2,352**, saving **960 HTTP requests per 24 runner-hours**. This is a rate comparison, not a promise of 24 hours in saver mode. KV remains 393; the two 10-minute markers alone cost 288. The nominal 607 remaining writes are shared across the account. With no runner, subtract its HTTP traffic, not the cron writes.
+
+| Additional or conditional source | Worker requests/day to add | KV writes/day to add |
+|---|---:|---:|
+| Optional Connect App `/runner/connect` approval poll | 1,440 per 24 enabled runner-hours | 0 |
+| **Per accepted POST** `/runner/tokens/status`, `/runner/connect/status` (change-only, including first report) | 1 per report | **1 each** |
+| **Registration** `/runner/register` and `/runner/unregister` | 2 per clean lifecycle plus retries and startup health checks | **2 per registration** with run ID, +1 if tools changed; unregister deletes counted separately |
+| `/runner/storage` watch, first after 2 min then every 360 min | 1 per startup check + up to 4 periodic checks per 24 h, excluding already counted reads | 0 normal; rotation is exceptional |
+| Handover, wake and repair | 3 health polls/min during active handover instead of 1; add retries | waking and last-wake markers, up to 2 per normal wake; 1 per repaired record |
+| Scheduled health `e2e.yml` gate 02:15 UTC daily, default every 7 days | 0 on skipped days; `runner/e2e.sh` 27–46 on test day including 1–20 get_me attempts | 0 direct for warm tools; add wake/registration changes |
+| Weekly platform E2E and housekeeping, monthly storage drill, manual E2E suites | 0 on ordinary days; add actual test RPCs, cleanup batches and retries on run days | 0 per ordinary warm RPC; add lifecycle, admin and grant writes as applicable |
+| Backstops, watched cron slots | 0 direct HTTP to this Worker | +1 per completed watched slot, +2 Monday backstops, housekeeping result and hourly retry markers when due |
+| DO alarms (`tasks.js`, `pc-provider.js`, `pc-inbox-archive.js`) | 0 Worker HTTP; separately 1 task cleanup alarm after 1 h per task, 1,440 provider alarms per continuously active object/day, inbox alarms on demand with 10 min watchdog and retries | 0 KV; object storage is separate |
+| `/runner/task` completion; admin Usage / Status | 1 per callback or page request | 0 normally |
+| **Ordinary warm `tools/call`** with unchanged profile | 1 per client request (not background) | **0 unconditional KV puts**; audit goes to GitHub. First-use profile creation, timed transitions, branch-lock failures and runner repairs can write. |
+| **OAuth token issue and successful refresh** | 1 per request | **1 grant put per issue/rotation**, plus any policy changes. Bearer verification is not a refresh. |
+
+The account totals also include other applications. Compare the card with this model before attributing an increase to an individual tool or script. Outbound GitHub requests and local loopback checks are not additional inbound Worker HTTP calls.
