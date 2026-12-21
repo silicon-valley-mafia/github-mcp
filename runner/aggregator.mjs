@@ -1369,14 +1369,12 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
       };
       const refusal = text => ({jsonrpc:'2.0', id:msg.id, result:{isError:true,content:[{type:'text',text}]}});
       return dispatched(msg, () => send(sentSession), async res => {
-        if (sentSession && (res.status === 404 || res.status === 400)) {
-          const detail = await res.text();
-          if (!/session(?:[ _-]?id)?["' :_-]*(?:is )?(?:not found|expired|invalid|missing|terminated)|(?:invalid|expired|unknown|missing) (?:mcp[- ])?session|^gone$/i.test(detail)) {
-            return refusal(`Hosted GitHub MCP rejected the request (HTTP ${res.status}); check arguments. Nothing was replayed.`);
-          }
+        if (res.status === 404 || res.status === 400) {
+          // Invalidate only the handshake that sent this request. A late
+          // rejection must not evict another call's replacement session.
           if (sessions.get(key) === active) sessions.delete(key);
-          if (isMutation(msg)) return refusal('Hosted session expired; nothing was sent again. Retry to establish a new session.');
-          res = await send(await handshake());
+          res.body?.cancel().catch(()=>{});
+          return refusal(`Hosted HTTP ${res.status}: session expired or request refused; nothing was sent again. Check arguments and retry to establish a new session.`);
         }
         if (res.status === 401 || res.status === 403) {
           await res.text().catch(() => {});

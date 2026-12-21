@@ -25,8 +25,8 @@ test('A07: bounded cursors, backoff and recovery without replacing good routes',
   let now=0,down=true,local=0;const state={};
   const routes=discovery({custom:new Map(),state,now:()=>now,local:async m=>{local++;return m.params.cursor?list(m,['second']):list(m,['one'],'more');},hosted:async m=>down?{id:m.id,error:{code:-1,message:'offline'}}:list(m,['one','remote'])});
   assert.deepEqual((await routes.get()).map(t=>t.name),['one','second']);assert.equal(state.incomplete,true);
-  down=false;now=1100;await routes.get();assert.equal(local,2);assert.equal(state.incomplete,false);assert.ok(state.remoteNames.has('remote'));
-  now+=310000;down=true;await routes.get();assert.equal(state.incomplete,true);assert.ok(state.remoteNames.has('remote'));
+  down=false;now=1100;await routes.get();await routes.idle();assert.equal(local,2);assert.equal(state.incomplete,false);assert.ok(state.remoteNames.has('remote'));
+  now+=310000;down=true;await routes.get();await routes.idle();assert.equal(state.incomplete,true);assert.ok(state.remoteNames.has('remote'));
   await assert.rejects(catalog(m=>list(m,[m.id],'same'),'list'),/cursor/);
 });
 test('A08: concurrent cold calls share discovery independent of STRICT_ARGS',async()=>{

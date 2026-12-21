@@ -1196,11 +1196,32 @@ async function handleMcp(request, env, ctx) {
   if (res.status === 401 || res.status === 403) {
     return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
   }
+  if (res.status>=400 && res.status<500) {
+    res.body?.cancel().catch(()=>{});
+    const reason=({400:'invalid request',405:'method not allowed',413:'request too large'})[res.status] || 'request refused';
+    const message=`Runner HTTP ${res.status}: ${reason}; nothing was sent to GitHub.`;
+    return method==='tools/call'?tt(message,true):rpcError(id,-32603,message);
+  }
+  let writing=false;
+  if(method==='tools/call' && params){
+    try {writing=effectOf(params.name,params.arguments||{})!=='read';} catch {writing=true;}
+  }
+  if(writing && res.status>=500){
+    res.body?.cancel().catch(()=>{});
+    return tt(`OUTCOME_UNKNOWN: runner HTTP ${res.status}. Verify the destination before retrying.`,true);
+  }
+  // No decoding or copying for classic file reads. Keep validation for
+  // mutations, where a cut or mismatched 200 reply changes retry safety.
+  if(!modern && !completion && !resourceUri && !writing && res.ok){
+    return new Response(res.body,{status:res.status,headers:{
+      'content-type':res.headers.get('content-type')||'application/json','cache-control':'no-store'
+    }});
+  }
   let matched;
   try { matched = await readRpc(res, id); }
   catch {
     if (completion) return reply(EMPTY_COMPLETION);
-    if (method === 'tools/call' && params && effectOf(params.name, params.arguments || {}) !== 'read') return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
+    if (writing) return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
     return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);
   }
   if (completion) {

@@ -23,14 +23,17 @@ export function discovery({local,hosted,custom,state,now=Date.now}) {
   let flight;
   async function load(x) {
     if(!x || x.retry>now())return;
+    let timer;
     try {
-      const tools=await catalog(x.send,x.id);
+      const tools=await Promise.race([catalog(x.send,x.id),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('catalog deadline')),3000);
+      })]);
       if(!tools.length)throw Error('empty catalog');
       x.tools=tools;x.retry=now()+300000;x.failures=0;
     } catch {
       x.retry=hosted ? now()+Math.min(60000,1000*2**Math.min(x.failures,6)) : 0;
       x.failures++;
-    }
+    } finally {clearTimeout(timer);}
   }
   function publish() {
     const list=(a.tools||[]).filter(t=>!custom.has(t.name));
@@ -45,11 +48,13 @@ export function discovery({local,hosted,custom,state,now=Date.now}) {
     return available;
   }
   function get() {
-    if(flight)return flight;
+    // A cold caller shares the bounded wait. Warm calls never queue behind it.
+    if(flight)return state.officialTools ? Promise.resolve(state.officialTools) : flight;
     if(state.officialTools && !a.tools && state.incomplete===undefined)return Promise.resolve(state.officialTools);
     if(state.officialTools && a.retry>now() && (!b||b.retry>now()))return Promise.resolve(state.officialTools);
+    const available=state.officialTools;
     flight=Promise.all([load(a),load(b)]).then(publish).finally(()=>{flight=null;});
-    return flight;
+    return available ? Promise.resolve(available) : flight;
   }
   function refresh(localTools) {
     if(!a.tools && !state.officialTools && state.incomplete===undefined)return;
@@ -61,5 +66,5 @@ export function discovery({local,hosted,custom,state,now=Date.now}) {
     }
     a.tools=localTools;a.failures=0;a.retry=now()+300000;publish();
   }
-  return {get,refresh};
+  return {get,refresh,idle:()=>flight};
 }
