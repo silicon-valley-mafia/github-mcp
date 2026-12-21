@@ -5,7 +5,6 @@
 name: admin-browser
 on:
   pull_request:
-    paths: ["worker/**", ".github/workflows/admin-browser.yml"]
   push:
     branches: [main]
     paths: ["worker/**", ".github/workflows/admin-browser.yml"]
@@ -19,6 +18,24 @@ defaults:
   run:
     shell: bash  # = bash -eo pipefail: a failing command inside a pipe fails the step
 jobs:
+  admin-next:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+        with:
+          node-version: 22
+      - name: Test next admin with bundled Worker and in-memory services
+        working-directory: worker
+        run: |
+          npm install --no-save --no-package-lock --no-audit --no-fund playwright@1
+          npx playwright install --with-deps chromium
+          npx esbuild src/index.js --bundle --platform=neutral --format=esm --target=es2022 --keep-names --outfile=/tmp/admin-next-worker.mjs
+          node --test test/admin-next.test.mjs
+          WORKER_MODULE=/tmp/admin-next-worker.mjs node test-browser/admin-next.mjs
   browser:
     runs-on: ubuntu-latest
     timeout-minutes: 15

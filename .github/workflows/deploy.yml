@@ -24,6 +24,12 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
+      - name: Check committed admin assets
+        working-directory: worker
+        run: |
+          npm install --no-package-lock --no-audit --no-fund
+          npm run build:admin-ui
+          git diff --exit-code -- src/admin-next/assets.gen.js
       - name: "Syntax"
         run: |
           node --check worker/src/index.js
