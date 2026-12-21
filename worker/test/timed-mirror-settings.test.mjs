@@ -1,5 +1,5 @@
 // Timed access 3d, review item 1 (gaOA01 2026-12-17): the settings API with the mirror NOT "on" is the API of main
-// 63d99057 - same GET body, same "not a runner setting" / "unknown setting" errors, same POST answer and stored
+// 63d99057 - same GET body, same runner refusal, exact unknown-setting error extended by the three quota keys, same POST answer and stored
 // document. TIMED_SHADOW_RECONCILE_BATCH exists only while the mirror is on, and then its validated value goes
 // save -> KV settings -> the scheduled (cron) reconcile.
 import test from "node:test";
@@ -20,7 +20,8 @@ const BATCH = "TIMED_SHADOW_RECONCILE_BATCH";
 const BASE_NAMES = ["UPLOAD_IDLE_MS", "UPLOAD_MAX_OPEN", "UPLOAD_MAX_TOTAL_MB", "UPLOAD_MIN_FREE_MB", "MEM_REFUSE_PCT", "MAX_MINUTES", "HANDOVER_MINUTES", "TOKEN_RESERVE_SWITCH_AT",
   "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "MEM_RESTART_PCT", "AUDIT_FLUSH_MS", "AUDIT_FLUSH_AT", "AUDIT_MAX_BUFFER", "HEARTBEAT_MIN", "LIVE_LOG_EVERY_MIN", "LIVE_LOG_MAX_KB", "LOG_KEEP_EVERY_MIN",
   "LOG_KEEP_RECENT", "LOG_KEEP_MAX_PER_SWEEP", "STORAGE_EVERY_MIN", "STORAGE_WARN_MB", "STORAGE_FULL_MB", "HEALTH_CHECK_DAYS"];
-const BASE_RULE_NAMES = ["DEFAULT_TIER", "PROFILES", "AUDIT", "TOOL_LISTING", "RUNNER_LAYOUT", "MCP_ALLOWED_ORIGINS", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "OAUTH"];
+const BASE_RULE_NAMES = ["DEFAULT_TIER", "PROFILES", "AUDIT", "TOOL_LISTING", "RUNNER_LAYOUT", "MCP_ALLOWED_ORIGINS", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "OAUTH",
+  "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents"];
 // sha256 of the GET /admin/api/runner-settings body of 63d99057 with no repo variable set (computed from that commit's
 // runner-settings.js with the route's own expression)
 const BASE_GET_SHA256 = "cea0b321da0e8167eae5065010aaa096aec5202fe36a2df0b19f837cef36eeb6";
@@ -99,7 +100,7 @@ test("item 1: the code under test still has exactly main's runner settings and r
   assert.deepEqual(WORKER_SCOPED_SETTINGS, ["MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN"]);
 });
 
-test("item 1: mirror NOT on (missing / 'off' / '1' / 'ON' / 'on' without a binding) = the settings routes of main 63d99057, byte for byte", async () => {
+test("item 1: mirror NOT on (missing / 'off' / '1' / 'ON' / 'on' without a binding) = 63d99057 settings routes with the three quota keys appended to the exact allowed list", async () => {
   const runs = [];
   for (const [label, extra] of [["missing", {}], ["off", { TIMED_SHADOW_MIRROR: "off" }], ["1", { TIMED_SHADOW_MIRROR: "1" }], ["ON", { TIMED_SHADOW_MIRROR: "ON" }], ["on, no binding", { TIMED_SHADOW_MIRROR: "on", noBinding: true }]]) {
     const s = shadow();

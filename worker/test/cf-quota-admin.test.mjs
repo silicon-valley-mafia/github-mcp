@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {quotaSettings, quotaRules, quotaView, quotaStatus} from '../src/cf-quota.js';
-import {applySettings} from '../src/admin.js';
+import {applySettings, SNAPSHOT_KEY, snapshotTick} from '../src/admin.js';
 
 const values = {cf_quota_saver:'on', cf_quota_saver_percent:'75', cf_quota_alert_percents:'40, 70'};
 
@@ -37,17 +37,31 @@ test('custom alerts use measurements; stale samples cannot enable saving', async
   assert.equal(missing.saver,false);
 });
 
-test('quota form writes only settings once and preserves unrelated values', async () => {
-  const writes=[];
-  let doc={values:{AUDIT:'off'}};
-  const env={STATE:{get:async k=>{assert.equal(k,'settings');return doc;},put:async(k,v)=>writes.push([k,JSON.parse(v)])}};
-  const save = v => applySettings(env,v,'admin page',next=>{doc=next;},{quotaOnly:true});
+test('quota saves log an admin event and queue snapshots only for changes', async () => {
+  const writes = [];
+  const store = new Map([['settings',{values:{AUDIT:'off'}}], ['admin',{log:[]}]]);
+  const env = {__stateLocked:true, __afterLock:[], STATE:{
+    async get(k) { return structuredClone(store.get(k) ?? null); },
+    async put(k,v) { writes.push(k); store.set(k, JSON.parse(v)); },
+  }};
+  let primed;
+  const save = v => applySettings(env,v,'admin page',doc=>{primed=doc;},{quotaOnly:true});
   assert.ok((await save({...values,cf_quota_saver_percent:'49'})).error);
-  assert.equal(writes.length,0);
-  assert.ok((await save(values)).ok);
-  assert.deepEqual(writes,[['settings',doc]]);
-  assert.deepEqual(doc.values,{AUDIT:'off',...values});
-  await save({...values,cf_quota_saver:''});
-  assert.ok(!Object.hasOwn(doc.values,'cf_quota_saver'));
-  assert.equal(writes.length,2);
+  assert.deepEqual(writes,[]);
+  assert.equal((await save(values)).snapshot,'queued');
+  assert.deepEqual(writes,['settings','admin',SNAPSHOT_KEY]);
+  assert.deepEqual(store.get('settings'),primed);
+  assert.deepEqual(primed.values,{AUDIT:'off',...values});
+  const log = store.get('admin').log;
+  assert.equal(log.length,1);
+  assert.ok(log[0].what.startsWith('settings applied (admin page):'));
+  for (const [k,v] of Object.entries(values)) assert.ok(log[0].what.includes(k+'='+v));
+  assert.equal(store.get(SNAPSHOT_KEY).reason,'settings (admin page)');
+  assert.deepEqual(env.__afterLock,[snapshotTick]);
+  writes.length=0;
+  assert.equal((await save(values)).snapshot,'unchanged');
+  assert.deepEqual(writes,['settings','admin']);
+  assert.equal((await save({...values,cf_quota_saver:''})).snapshot,'queued');
+  assert.ok(!Object.hasOwn(primed.values,'cf_quota_saver'));
+  assert.equal(primed.values.AUDIT,'off');
 });

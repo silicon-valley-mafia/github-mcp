@@ -291,7 +291,6 @@ async function exportState(env) {
 // the sender did not mention keep their stored value (an older sender, e.g. deploy.yml before TOOL_LISTING existed,
 // must not wipe a newer setting); a key sent as "" is cleared. Only a real change is snapshotted (#91).
 export const SETTING_RULES = {
-  ...quotaRules,
   DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
   PROFILES: (x) => ["", "on", "off"].includes(x),
   AUDIT: (x) => ["", "on", "off"].includes(x),
@@ -302,6 +301,7 @@ export const SETTING_RULES = {
   MCP_MAX_BODY_MB: (x) => !canonicalRunnerSetting("MCP_MAX_BODY_MB", x).error,
   RUNNER_STUCK_MIN: (x) => !canonicalRunnerSetting("RUNNER_STUCK_MIN", x).error, // #194
   OAUTH: (x) => ["", "on", "off"].includes(x), // #76 A1 sign-in for chat apps; "" = off
+  ...quotaRules,
 };
 // opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
 // it released the state lock (the start is a GitHub call).
@@ -338,18 +338,11 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
     out[k] = val;
   }
   // A quota-only save must not overwrite unrelated settings after a failed read.
-  if (opts.quotaOnly) {
-    const current = await env.STATE.get("settings", "json");
-    const values = { ...current?.values, ...out };
-    if (!values.cf_quota_saver) delete values.cf_quota_saver;
-    const doc = { values, updated_at: new Date().toISOString(), source: "admin page" };
-    await env.STATE.put("settings", JSON.stringify(doc));
-    onSettings?.(doc);
-    return { ok: true };
-  }
-  const prev = await env.STATE.get("settings", "json").catch(() => null);
+  const prev = opts.quotaOnly ? await env.STATE.get("settings", "json")
+    : await env.STATE.get("settings", "json").catch(() => null);
   const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
   for (const k of Object.keys(RULES)) if (!(k in out) && k in keep) out[k] = keep[k];
+  if (opts.quotaOnly && out.cf_quota_saver === '') delete out.cf_quota_saver;
   const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
@@ -913,7 +906,7 @@ async function handleAdminLocked(request, env, path, deps) {
     if (!keys.every(k => typeof postBody?.[k] === 'string') || Object.keys(postBody).length !== keys.length)
       return j({error:'Expected saver, saver percent and alert percents.'}, 400);
     const result = await applySettings(env, postBody, 'admin page', deps.onSettings, {quotaOnly:true});
-    return j(result, result.error ? 400 : 200);
+    return result.error ? j({error:result.error},400) : j({ok:true,snapshot:result.snapshot});
   }
 
   if (path === "/admin/api/listed" && request.method === "POST") {
