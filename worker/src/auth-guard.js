@@ -178,13 +178,15 @@ export function metadataReservation(entries, caller, now) {
   return [...active, {caller, at:now}];
 }
 const localMetadata = new WeakMap();
-// Accepted URLs bypass only the fetch budget, never document validation.
+// Only password-approved URLs bypass the fetch budget. Ignore the previous
+// parse-only known list, including during rollout, without resetting limits.
 // Event admission is independent: exempt fetches can also fail.
 export function metadataStep(state, {op,caller,digest}, now) {
-  const known = (state.known || []).filter(x=>x.at > now - 30*86400000);
-  if (op === 'metadata_accept') {
+  delete state.known;
+  const known = (state.approved || []).filter(x=>x.at > now - 30*86400000);
+  if (op === 'metadata_approved') {
     if (!/^[a-f0-9]{64}$/.test(digest || '')) return false;
-    state.known = [{digest,at:now}, ...known.filter(x=>x.digest!==digest)].slice(0,100);
+    state.approved = [{digest,at:now}, ...known.filter(x=>x.digest!==digest)].slice(0,100);
     return true;
   }
   if (op === 'metadata_event') {
@@ -208,17 +210,63 @@ async function metadataOp(env, op, ip, digest) {
   return metadataStep(localMetadata.get(key),msg,Date.now());
 }
 export const reserveMetadata = (env,ip,digest) => metadataOp(env,'metadata_fetch',ip,digest);
-export const acceptMetadata = (env,digest) => metadataOp(env,'metadata_accept',null,digest);
+export const approveMetadata = (env,digest) => metadataOp(env,'metadata_approved',null,digest);
 export const metadataEvent = (env,ip) => metadataOp(env,'metadata_event',ip);
+
+// One bounded page per cron tick, also on the first cold metadata request.
+// Fetch outside the guard lock. Keep grant data in KV; only URL hashes and
+// the listing cursor go into guard storage. A failed page can be retried.
+export async function grantDigestPage(kv, cursor) {
+  const prefix = 'oauth_grant:';
+  const page = await kv.list({prefix,limit:25,...(cursor ? {cursor} : {})});
+  const digests = new Set();
+  for (const {name} of page.keys) {
+    if (!/^oauth_grant:[0-9a-f]{32}$/.test(name)) continue;
+    const grant = await kv.get(name,'json');
+    if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' ||
+        !/^https:\/\//i.test(grant.client_id) || grant.client_id.length > 512 || !grant.refresh_hash) continue;
+    const bytes = new TextEncoder().encode(grant.client_id);
+    digests.add(Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join(''));
+  }
+  return {digests, cursor:page.list_complete ? null : page.cursor};
+}
+export async function seedMetadata(env) {
+  if (env.AUTH_GUARD) return call(env,{op:'metadata_seed'});
+  if (!env.STATE?.list) return;
+  const {digests} = await grantDigestPage(env.STATE);
+  for (const digest of digests) await approveMetadata(env,digest);
+}
 
 export class AuthGuard {
   constructor(state, env) { this.state = state; this.env = env; this.store = memStore(state.storage); this.locks = new Locks(); }
+  async seedPage() {
+    if (!this.env.STATE?.list) return;
+    const seed = await this.store.get('metadata-seed-v1');
+    if (seed?.next > Date.now()) return;
+    const {digests,cursor} = await grantDigestPage(this.env.STATE,seed?.cursor);
+    await this.state.blockConcurrencyWhile(async()=>{
+      const key='metadata-fetch-window';
+      const old=await this.store.get(key);
+      const data=Array.isArray(old)?{entries:old}:old || {};
+      for(const digest of digests) metadataStep(data,{op:'metadata_approved',digest},Date.now());
+      if(digests.size) await this.store.put(key,data);
+      await this.store.put('metadata-seed-v1',{cursor:cursor || null,next:Date.now()+(cursor?60000:86400000)});
+    });
+  }
+  async ensureSeed() {
+    if (!this.seeding) this.seeding=this.seedPage().finally(()=>{this.seeding=null;});
+    return this.seeding;
+  }
   async fetch(request) {
     let b = {};
     try { b = await request.json(); } catch {}
     const now = Date.now();
     const kind = b.kind === "admin" ? "admin" : "oauth";
-    if (['metadata_fetch','metadata_accept','metadata_event'].includes(b.op)) {
+    if (b.op === 'metadata_seed' || b.op === 'metadata_fetch') {
+      await this.ensureSeed().catch(()=>{});
+      if (b.op === 'metadata_seed') return Response.json({ok:true});
+    }
+    if (['metadata_fetch','metadata_approved','metadata_event'].includes(b.op)) {
       let ok = false;
       await this.state.blockConcurrencyWhile(async () => {
         const key = 'metadata-fetch-window';

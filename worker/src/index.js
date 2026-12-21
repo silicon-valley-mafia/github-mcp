@@ -66,7 +66,7 @@ export { PcHub } from './pc-provider.js';
 export { BranchLock } from "./branch-lock.js";
 export { TaskStore } from "./tasks.js";
 export { AuthGuard } from "./auth-guard.js"; // G9-G12 step 1
-import { wrapState, withStateLock } from "./auth-guard.js"; // G9-G12 step 2
+import { wrapState, withStateLock, seedMetadata } from "./auth-guard.js"; // G9-G12 step 2
 // Cloudflare answers these when the origin did not answer in time: the request may have reached the runner.
 const TIMEOUT_STATUSES = new Set([504, 524]);
 const PROTOCOLS = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
@@ -1741,6 +1741,7 @@ export default {
     ctx.waitUntil(snapshotTick(env, net.fetch).catch(() => {}));
     if (policyOn(env)) ctx0.waitUntil(seedPolicy(env, true).catch(() => {})); // independent, one KV read and one internal RPC
     if (mirrorOn(env)) ctx0.waitUntil(timedReconcile(env).catch(() => {})); // 3d: bounded shadow reconcile (off by default; not a counted call)
+    if (oauthOn(env)) ctx0.waitUntil(seedMetadata(env).catch(()=>{}));
     if (hasWriter(env)) ctx0.waitUntil(registerDeferred(env).catch(() => {}));
     const sweep = withStateLock(env, (e) => oauthSweep(e)).catch(() => {});
     ctx.waitUntil(tracking(env) ? sweep.finally(() => flushPolicy(env, ctx0)) : sweep); // rows of ended OAuth sign-ins (at most every 6 h)
