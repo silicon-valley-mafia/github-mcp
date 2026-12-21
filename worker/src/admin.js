@@ -1,5 +1,6 @@
 import {readCron} from './cron-state.js';
-import { quotaStatus, quotaRules, quotaSettings } from './cf-quota.js';
+import { nextPage, nextAsset } from './admin-next/page.js';
+import { cachedQuota, quotaStatus, quotaRules, quotaSettings } from './cf-quota.js';
 import {signingStatus} from './signing-key.js';
 // Admin page for per-connection permissions (TODO #76 Part B). Owner rulings 2026-12-01:
 // - Off by default. Turned on only by the workflow admin-enable.yml and off by admin-disable.yml.
@@ -778,6 +779,14 @@ async function handleAdminLocked(request, env, path, deps) {
   const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
+  if (request.method === 'GET') {
+    if (path.startsWith('/admin/assets/')) return nextAsset(path) || notFound();
+    if (path === '/admin/next' || path.startsWith('/admin/next/')) {
+      if (foreignAdminWrite(request)) return originRefusal();
+      return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16));
+    }
+  }
+
   if (path === "/admin" && request.method === "GET") return page(signingStatus(env), pageBuild(env), loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
   // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
   // 2026-12-15: every page has its own address /admin/<page>
@@ -816,6 +825,7 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
   if (foreignAdminWrite(request)) return originRefusal();
+  if (path === '/admin/next-data/quota' && request.method === 'GET') return j({ cloudflare: cachedQuota(env) });
   // Validate once before handlers with their own catch blocks (including logout).
   let postBody = null;
   if (request.method === 'POST') {
@@ -1614,6 +1624,7 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
+<a href="/admin/next">Try the new page</a>
 <nav class="tabs">${ADMIN_VIEWS.map(([k, t]) => `<a href="/admin${k === "overview" ? "" : "/" + k}"${V === k ? ' aria-current="page"' : ""}>${t}</a>`).join("")}<a href="/admin/all"${V === "all" ? ' aria-current="page"' : ""} title="every section on one long page">All</a></nav>
 <p id="gmsg" role="alert" hidden></p>
 ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
