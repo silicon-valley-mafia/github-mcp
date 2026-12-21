@@ -235,6 +235,14 @@ export const reserveMetadata = (env,ip,digest) => metadataOp(env,'metadata_fetch
 export const approveMetadata = (env,digest) => metadataOp(env,'metadata_approved',null,digest);
 export const metadataEvent = (env,ip) => metadataOp(env,'metadata_event',ip);
 
+// Existing grants store the first 600 characters. Use that same representation
+// for the throttle exemption only; normal client validation still uses the full ID.
+export async function clientIdDigest(id) {
+  const bytes = new TextEncoder().encode(String(id ?? '').slice(0,600));
+  const hash = await crypto.subtle.digest('SHA-256',bytes);
+  return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+}
+
 // One bounded page per cron tick, also on the first cold metadata request.
 // Fetch outside the guard lock. Keep grant data in KV; only client ID hashes and
 // the listing cursor go into guard storage. A failed page can be retried.
@@ -248,9 +256,8 @@ export async function grantDigestPage(kv, cursor) {
     const grant = grants[index];
     if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' || !grant.refresh_hash) continue;
     if (!(/^https:\/\//i.test(grant.client_id) && grant.client_id.length <= 512) &&
-        !(/^gmc\./.test(grant.client_id) && grant.client_id.length <= 600)) continue;
-    const bytes = new TextEncoder().encode(grant.client_id);
-    digests.add(Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join(''));
+        !(/^gmc\./.test(grant.client_id))) continue;
+    digests.add(await clientIdDigest(grant.client_id));
   }
   return {digests, cursor:page.list_complete ? null : page.cursor};
 }
