@@ -1,4 +1,4 @@
-import {reserveMetadata, approveMetadata, metadataEvent, evCall} from './auth-guard.js';
+import {reserveAuthorize, reserveMetadata, approveMetadata, metadataEvent, evCall} from './auth-guard.js';
 import {scrubEvent} from './admin-events.js';
 // custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
 // Claude (claude.ai / Desktop / mobile, Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity only
@@ -328,6 +328,9 @@ function consentPage(q, req, o, error) {
 async function authorizeGet(request, env) {
   const o = originOf(request);
   const p = Object.fromEntries(new URL(request.url).searchParams);
+  // Match the stored grant's client_id bound, including long signed DCR IDs.
+  if (!await reserveAuthorize(env,clientIp(request),await sha256hex((p.client_id || '').slice(0,600))))
+    return htmlPage('Cannot connect','<p class="err">Too many authorization requests. Try again in 10 minutes.</p>',429);
   const client = await resolveClient(env, p.client_id, request);
   if (client.error) return htmlPage("Cannot connect", `<p class="err">${esc(client.error)}</p>`, client.status || 400);
   let ru = p.redirect_uri;
@@ -371,7 +374,7 @@ async function authorizePost(request, env) {
   }
   if (lock.left < FAIL_MAX) await guard.success(env, 'oauth', ip); // a right password clears earlier misses
   // q.c comes from the signed approval request. Never promote a document on GET.
-  if (/^https:\/\//i.test(q.c)) await approveMetadata(env,await sha256hex(q.c));
+  await approveMetadata(env,await sha256hex(q.c.slice(0,600)));
   const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, implicitRedirect: q.implicitRedirect, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
   const approved = redirectWith(q.ru, { code, state: q.st, iss: o });
   // Some browsers apply form-action to redirects too. End the form submission
@@ -395,6 +398,7 @@ async function authClient(request, env, f, existingGrant = false) {
     try {
       const s = atob(basic[1]);
       const i = s.indexOf(":");
+      if (i < 0) return { error: 'bad Basic authorization', status: 401 };
       id = decodeURIComponent(s.slice(0, i));
       secret = decodeURIComponent(s.slice(i + 1));
     } catch { return { error: "bad Basic authorization" }; }
@@ -526,7 +530,7 @@ async function token(request, env) {
     }
     if (!r.ok) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
     // Keep pre-upgrade grants warm without fetching metadata or changing token formats.
-    if (client.kind === 'cimd') await approveMetadata(env,await sha256hex(grant.client_id)).catch(()=>{});
+    await approveMetadata(env,await sha256hex(grant.client_id)).catch(()=>{});
     grantSeen.set(m[1], { ok: true, at: Date.now() });
     const access = await sign(env, "gma", { g: m[1], aud: resourceOf(o), exp: Date.now() + ACCESS_TTL_S * 1000 });
     return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: "mcp" });
