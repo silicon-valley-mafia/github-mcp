@@ -1,7 +1,7 @@
 import { effectOf } from '../worker/src/profiles.js';
 
 // Bare numbers are commonly PR numbers, paths or source lines, not statuses.
-export const ambiguousTransport = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|GitHub API|status(?: code)?)\s*[:=]?\s*(?:5\d\d|408)\b|https?:\/\/\S+: (?:5\d\d|408)\b|\b(?:5\d\d|408) (?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Request Timeout)\b|\bterminated\b|socket hang up|unexpected EOF|ECONNRESET|ECONNABORTED|timed? ?out|reset by peer|transport error|outcome_unknown/i;
+export const ambiguousTransport = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|GitHub API|status(?: code)?)(?:\s+|\s*[:=]\s*)(?:5\d\d|408)\b|https?:\/\/\S+: (?:5\d\d|408)\b|\b(?:5\d\d|408) (?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Request Timeout)\b|\bterminated\b|socket hang up|unexpected EOF|ECONNRESET|ECONNABORTED|timed? ?out|reset by peer|transport error|outcome_unknown/i;
 
 export function isMutation(msg) {
   if (msg?.method !== 'tools/call') return false;

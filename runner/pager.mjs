@@ -165,6 +165,13 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   const nextArgs = complete ? null
     : mode === "page" ? { page: stop === "max_items" || stop === "max_pages" || stop === "time" ? pageNo + 1 : pageNo, [perKey]: per }
       : { after: stop === "max_items" || stop === "max_pages" || stop === "time" ? info && info.endCursor : cursor };
+  // Callers merge next over their previous arguments. Clear the consumed
+  // offset on a new page, but keep it when cursor evidence failed on this one.
+  if (nextArgs && skip) {
+    nextArgs.page_offset = stop === 'error' && mode === 'cursor' && cursor === base.after ? skip : 0;
+    if (perKey) nextArgs[perKey] = per;
+    nextArgs.all_pages = true;
+  }
   const meta = { pages, items: items.length, complete, stopped_by: stop, next: nextArgs, ...(error ? { error } : {}) };
   merged = setAt(merged, lp.path, items);
   if (mode === "cursor" && info) merged = setPageInfo(merged, info);

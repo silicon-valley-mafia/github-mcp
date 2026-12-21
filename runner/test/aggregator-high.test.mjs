@@ -211,6 +211,21 @@ test('first-page overflow: numbered and cursor resumes deliver whole items once,
   }
 });
 
+test('resuming a full source page resets the skip before the following page',async()=>{
+  for(const cursor of [false,true]) {
+    const tool={name:cursor?'list_issues':'list_commits',inputSchema:{properties:{perPage:{},...(cursor?{after:{}}:{page:{}})}}};
+    const start={all_pages:true,max_items:1,perPage:2,page_offset:1,...(cursor?{after:'first'}:{page:4})};
+    const call=async a=>{
+      const first=cursor?a.after==='first':a.page===4;
+      const items=first?[1,2]:[3];
+      return reply(cursor?{items,pageInfo:{hasNextPage:first,endCursor:first?'second':null}}:items);
+    };
+    const get=async args=>parse(await autoPage({tool,args,call,cfg:{timeMs:40000},maxChars:10000}));
+    const v=await get(start);assert.deepEqual(v.items,[2]);assert.equal(v._auto_paging.next.page_offset,0);
+    const last=await get({...start,...v._auto_paging.next});assert.deepEqual(last.items,[3]);assert.equal(last._auto_paging.complete,true);
+  }
+});
+
 test('a single oversized item is not split or skipped',async()=>{
   const tool={name:'list_commits',inputSchema:{properties:{page:{},perPage:{}}}};
   const v=parse(await autoPage({tool,args:{page:5,perPage:3,all_pages:true},cfg:{timeMs:40000},maxChars:10000,call:async()=>reply(['x'.repeat(12000),'small'])}));
