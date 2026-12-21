@@ -129,7 +129,7 @@ export function agentsPage() {
   const id = location.pathname.split("/")[4];
   if (id) page.append(link("Back to agents", "/admin/next/agents"));
   page.append(box);
-  if (id) agentLoad(box, "/admin/api/connection?id=" + encodeURIComponent(decodeURIComponent(id)), row => agentDetail(box, row));
+  if (id) agentLoad(box, "/admin/api/connection?id=" + id.split("&").join("%26"), row => agentDetail(box, row));
   else agentLoad(box, "/admin/api/connection?list=1", data => agentList(box, data.rows));
   return page;
 }
