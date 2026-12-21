@@ -49,6 +49,7 @@ Check: `curl http://127.0.0.1:8080/health` answers `{"ok":true,...,"mode":"local
 | `MCP_HTTP_PORT` | unset = stdio mode | Port for HTTP mode. `0` = any free port (printed at start). |
 | `MCP_KEY` | **required** | Client keys, comma separated, each 16+ characters. Clients send `Authorization: Bearer <key>`. HTTP mode refuses to start without one. One key per client: audit lines show `conn: "http:<11-hex id>"` (the key id is the first 16 hex of the key's SHA-256; the audit log keeps 16 characters of `conn`, so `http:` + its first 11 hex), never the key. |
 | `MCP_HTTP_HOST` | `127.0.0.1` | Address to listen on. Keep the default and let an HTTPS proxy on the same machine forward to it. `0.0.0.0` only inside a container or a private network. |
+| `QUEUE_SHARE_MAX` | `50` | Worker setting under Admin → Runner settings. Integer 1–100% of pending places per connection, rounded up. Only applies with `QUEUE=on`. |
 | `MCP_ALLOWED_ORIGINS` | none | Browser pages allowed to call `/mcp` (a request **with** an `Origin` header is refused otherwise; server-side clients send none). `*` = check off. |
 | `MCP_MAX_BODY_MB` | `8` | Largest call accepted (1..100, or `off`). Bigger ones get HTTP 413 before they are read; send big files with `upload_chunk`. |
 | `RUN_COMMAND_HTTP` | off | `run_command` ([LOCAL.md](LOCAL.md)) is also off in HTTP mode unless this is `on` **and** `RUN_COMMAND=on`: callers may be on other machines. |
@@ -331,6 +332,12 @@ Weekly platform E2E, housekeeping, monthly drill and manual tests add actual cal
 **OAuth compatibility and total KV writes:** Grant storage, idle TTL, bearer checks and refresh follow main. There is no grant migration. Each successful refresh writes the grant to KV, including the new rotating hash. A 3,600-second access lifetime at one refresh per hour gives 24 writes per active connection per UTC day. Budget **5 + 24 × N** writes/day before other conditional work, in both normal and saver modes. One continuously active connection: **29**. Five: **125** (12.5% of 1,000). Count actual refreshes if the client refreshes earlier or retries. Existing grants need no re-sign-in.
 
 ## Bulk requests and queue budgets
+
+With `QUEUE=on`, the runner gives each connection one eligible call per turn. Writes to the same branch keep arrival order. A busy branch does not block unrelated work. With 100 waiting places and the default 50% share, a connection can wait on 50 places in addition to running calls. The next arrival gets `QUEUE_FULL`; changing the share never evicts accepted calls. Existing disconnect and `QUEUE_MAX_WAIT_MS` timeout rules still apply. The Worker sends the setting alongside the trusted connection ID; a runner without an override uses its local setting or 50%.
+
+For load refusals, honor `Retry-After` even on HTTP 200. The last line of the tool error text is JSON, for example `{"retry_after_s":12}`. Wait that many seconds and reduce parallelism. Estimates use queue depth and recent service time, runner wake timing, or the remaining rate window, rounded up and bounded to 1–120 seconds. Profile synchronization still returns HTTP 503 with “retry shortly” and the policy refresh interval in the header and JSON-RPC `error.data.retry_after_s`. A write with `OUTCOME_UNKNOWN` must be checked before retrying.
+
+Detailed health (admin status) and audit events include `in_flight`, the number of active tool requests including waiters in **this Worker isolate**, not a fleet total. The gauge adds no KV writes, reads or Durable Object calls. The two-agent test holds 5 slots, submits 200 calls from A then 5 from B, and checks B’s p95 wait within 2 release rounds and the warm storage budget.
 
 Run `node --test worker/test/bulk-budget.test.mjs` from the repository root. This is an in-memory Worker test, not the live `runner/e2e-load.mjs` upload exercise. The limits below are per scenario, **not measured production throughput**. Each request must have one matching JSON-RPC response; a tool call expected to reach the runner must appear exactly once. No failed forward is retried by the Worker. Verify `OUTCOME_UNKNOWN` writes before retrying.
 

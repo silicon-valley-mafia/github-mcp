@@ -323,7 +323,9 @@ test('bulk: A=200 then B=5; B p95 within two service rounds, no extra KV/DO', {t
   const gates=[], starts=[], waits=[];
   let round=0, draining=false;
   const handle=withQueue(async(req,res)=>{
-    const {id}=JSON.parse((await Array.fromAsync(req)).join(''));
+    let body='';
+    for await (const chunk of req) body+=chunk;
+    const {id}=JSON.parse(body);
     starts.push(id);
     if(id>=200) waits.push(round);
     if(!draining) await new Promise(resolve=>gates.push(resolve));

@@ -19,10 +19,10 @@ const BATCH = "TIMED_SHADOW_RECONCILE_BATCH";
 // ---- what main 63d99057 answers (taken from that commit, not from the code under test) ----
 const BASE_NAMES = ["UPLOAD_IDLE_MS", "UPLOAD_MAX_OPEN", "UPLOAD_MAX_TOTAL_MB", "UPLOAD_MIN_FREE_MB", "MEM_REFUSE_PCT", "MAX_MINUTES", "HANDOVER_MINUTES", "TOKEN_RESERVE_SWITCH_AT",
   "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "MEM_RESTART_PCT", "AUDIT_FLUSH_MS", "AUDIT_FLUSH_AT", "AUDIT_MAX_BUFFER", "HEARTBEAT_MIN", "LIVE_LOG_EVERY_MIN", "LIVE_LOG_MAX_KB", "LOG_KEEP_EVERY_MIN",
-  "LOG_KEEP_RECENT", "LOG_KEEP_MAX_PER_SWEEP", "STORAGE_EVERY_MIN", "STORAGE_WARN_MB", "STORAGE_FULL_MB", "HEALTH_CHECK_DAYS"];
+  "LOG_KEEP_RECENT", "LOG_KEEP_MAX_PER_SWEEP", "STORAGE_EVERY_MIN", "STORAGE_WARN_MB", "STORAGE_FULL_MB", "HEALTH_CHECK_DAYS", "QUEUE_SHARE_MAX"];
 const BASE_RULE_NAMES = ["DEFAULT_TIER", "PROFILES", "AUDIT", "TOOL_LISTING", "RUNNER_LAYOUT", "MCP_ALLOWED_ORIGINS", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "OAUTH",
   "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents",
-  "admin_stop_commands", "admin_stop_code", "admin_session_minutes"];
+  "admin_stop_commands", "admin_stop_code", "admin_session_minutes", "QUEUE_SHARE_MAX"];
 // sha256 of the GET /admin/api/runner-settings body of 63d99057 with no repo variable set (computed from that commit's
 // runner-settings.js with the route's own expression)
 const BASE_GET_SHA256 = "cea0b321da0e8167eae5065010aaa096aec5202fe36a2df0b19f837cef36eeb6";
@@ -98,7 +98,7 @@ async function settingsFlow(env) {
 test("item 1: the code under test still has exactly main's runner settings and rules (no timed row in the shared tables)", () => {
   assert.deepEqual(RUNNER_SETTING_NAMES, BASE_NAMES);
   assert.equal(Object.hasOwn(RUNNER_SETTINGS, BATCH), false);
-  assert.deepEqual(WORKER_SCOPED_SETTINGS, ["MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN"]);
+  assert.deepEqual(WORKER_SCOPED_SETTINGS, ["MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "QUEUE_SHARE_MAX"]);
 });
 
 test("item 1: mirror NOT on (missing / 'off' / '1' / 'ON' / 'on' without a binding) = 63d99057 settings routes with the three quota keys appended to the exact allowed list", async () => {

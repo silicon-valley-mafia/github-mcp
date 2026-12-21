@@ -308,6 +308,7 @@ export const SETTING_RULES = {
   admin_stop_commands: x => ['on','off'].includes(x),
   admin_stop_code: x => ['on','off'].includes(x),
   admin_session_minutes: x => /^\d+$/.test(x) && +x >= 5 && +x <= 480,
+  QUEUE_SHARE_MAX: x => !canonicalRunnerSetting('QUEUE_SHARE_MAX', x).error,
 };
 // opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
 // it released the state lock (the start is a GitHub call).
