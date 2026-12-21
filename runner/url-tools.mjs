@@ -12,6 +12,7 @@
 // for JOB_TTL_MS (60 min) - after that (or when the runner stops) a saved download is read from the repository.
 // Every hop must be https and never a local / private address (redirects are followed by hand, at most 5).
 // Loaded by runner/server.mjs. Checks ALLOWED_OWNERS and the write-path rules for every file it writes.
+import {writeAll,exactRange,verifyStage} from './file-integrity.mjs';
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -163,7 +164,7 @@ export function splitPlan(target, size, splitOver, partBytes) {
   return { split: true, files, sha_file: `${target}.parts.sha256` };
 }
 
-export function makeUrlTools({ gh, fetchImpl = guardedFetch, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
+export function makeUrlTools({ gh, io=fs, fetchImpl = guardedFetch, liveStorage, lookup = (h) => dns.promises.lookup(h, { all: true }), commit = commitChanges, kindOf = pathKind, dir = path.join(os.tmpdir(), "mcp-fetch-url"), now = () => Date.now(), env = process.env }) {
   const jobs = new Map(); // id -> job
   const stats = { calls: 0, jobs: 0, bytes: 0, saved_files: 0, failed: 0 };
 
@@ -214,24 +215,23 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, liveStorage, lookup
           job.got += value.length;
           if (job.got > job.maxBytes) { try { await reader.cancel(); } catch {} throw new Error(`download is over max_bytes ${job.maxBytes}`); }
           h.update(value);
-          fs.writeSync(fd, value);
+          writeAll(fd,value,io);
         }
       } else {
         const b = Buffer.from(await res.arrayBuffer());
         if (b.length > job.maxBytes) throw new Error(`download is over max_bytes ${job.maxBytes}`);
-        job.got = b.length; h.update(b); fs.writeSync(fd, b);
+        job.got = b.length; h.update(b); writeAll(fd,b,io);
       }
     } finally { fs.closeSync(fd); }
     job.size = job.got;
     job.sha256 = h.digest("hex");
+    if (res.headers.get('content-length')!=null && !res.headers.get('content-encoding') && len!==job.size) throw Error('unexpected EOF or incorrect Content-Length');
+    verifyStage(job.file,job.size,job.sha256,io);
     stats.bytes += job.size;
   }
 
   function readRange(job, offset, length) {
-    const buf = Buffer.alloc(length);
-    const fd = fs.openSync(job.file, "r");
-    try { let o = 0; while (o < length) { const n = fs.readSync(fd, buf, o, length - o, offset + o); if (!n) break; o += n; } } finally { fs.closeSync(fd); }
-    return buf;
+    return exactRange(job.file,offset,length,io);
   }
 
   async function save(job) {
@@ -250,44 +250,45 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, liveStorage, lookup
     job.plan = plan;
     job.saved = { owner: t.owner, repo: t.repo, branch: t.branch, path: t.path, split: plan.split, files: [], commits: [] };
     const base = job.message || `fetch_url ${safeUrl(job.final_url || job.url)}`.slice(0, 300); // G24: no secrets in git history
-    // One commit per part keeps memory at one part (<= 99 MB) however big the download is.
-    for (let i = 0; i < plan.files.length; i++) {
-      const f = plan.files[i];
-      const last = i === plan.files.length - 1;
-      job.step = plan.split ? `saving part ${i + 1} of ${plan.files.length}` : "saving";
-      const bytes = readRange(job, f.offset, f.length);
-      const files = [{ path: f.path, bytes }];
-      const lastFiles = last && plan.split && job.overwrite; // stale higher parts of an older, bigger download break `cat part??`
-      if (last && plan.sha_file) files.push({ path: plan.sha_file, bytes: Buffer.from(`${job.sha256}  ${t.path.split("/").pop()}\n`) });
-      const r = await commit(gh, {
-        owner: t.owner, repo: t.repo, branch: t.branch,
-        message: plan.split ? `${base} (part ${i + 1}/${plan.files.length})` : base,
-        build: async (head) => {
-          if (!job.overwrite) {
-            for (const x of files) {
-              if ((await kindOf(gh, t.owner, t.repo, x.path, head)) !== "none") throw new Error(`${x.path} already exists in ${t.owner}/${t.repo} (pass overwrite: true)`);
-            }
+    // Build stable descriptors once. Recheck destination state on every branch
+    // retry, but publish only after every part and the checksum have staged.
+    const digest=crypto.createHash('sha256');
+    const hash=bytes=>crypto.createHash('sha256').update(bytes).digest('hex');
+    const files=plan.files.map(f=>{
+      const bytes=readRange(job,f.offset,f.length);
+      digest.update(bytes);
+      if(!plan.split) return {path:f.path,bytes};
+      return {path:f.path,length:f.length,sha256:hash(bytes),loadBytes:()=>readRange(job,f.offset,f.length)};
+    });
+    if(digest.digest('hex')!==job.sha256) throw Error('staged digest mismatch before publication');
+    if(plan.sha_file) files.push({path:plan.sha_file,bytes:Buffer.from(`${job.sha256}  ${t.path.split('/').pop()}\n`)});
+    job.step='saving';
+    const r=await commit(gh,{owner:t.owner,repo:t.repo,branch:t.branch,message:base,
+      build:async head=>{
+        const stale=[];
+        if(!job.overwrite) {
+          for(const x of files) if(await kindOf(gh,t.owner,t.repo,x.path,head)!=='none')
+            throw Error(`${x.path} already exists in ${t.owner}/${t.repo} (pass overwrite: true)`);
+        } else if(plan.split) {
+          for(let k=plan.files.length+1;k<=LIMITS.maxParts;k++) {
+            const p=`${t.path}.part${String(k).padStart(2,'0')}`;
+            if(await kindOf(gh,t.owner,t.repo,p,head)==='none') break;
+            stale.push({path:p,delete:true});
           }
-          if (!lastFiles) return files;
-          const stale = [];
-          for (let k = plan.files.length + 1; k <= LIMITS.maxParts; k++) {
-            const sp = `${t.path}.part${String(k).padStart(2, "0")}`;
-            if ((await kindOf(gh, t.owner, t.repo, sp, head)) === "none") break;
-            stale.push({ path: sp, delete: true });
-          }
-          job.removed_stale_parts = stale.map((x) => x.path);
-          return [...files, ...stale];
-        },
-      });
-      job.saved.commits.push(r.commit);
-      if (job.removed_stale_parts && job.removed_stale_parts.length) job.saved.removed_stale_parts = job.removed_stale_parts;
-      for (const x of files) {
-        const info = (r.files && r.files[x.path]) || {};
-        job.saved.files.push({ path: x.path, bytes: x.bytes.length, git_blob_sha: info.blob_sha || null,
-          sha256: crypto.createHash("sha256").update(x.bytes).digest("hex"),
-          html_url: `https://github.com/${t.owner}/${t.repo}/blob/${encPath(t.branch)}/${encPath(x.path)}` });
-        stats.saved_files++;
-      }
+        }
+        job.removed_stale_parts=stale.map(x=>x.path);
+        return [...files,...stale];
+      }});
+    if(r.failed || r.refused || !r.commit) {
+      if(r.partly_saved) job.partial=r.partly_saved;
+      throw Object.assign(Error(r.error || 'save not confirmed'),{outcome_unknown:r.outcome_unknown});
+    }
+    job.saved.commits.push(r.commit);
+    if(job.removed_stale_parts?.length) job.saved.removed_stale_parts=job.removed_stale_parts;
+    for(const x of files) {
+      job.saved.files.push({path:x.path,bytes:x.length??x.bytes.length,git_blob_sha:r.files?.[x.path]?.blob_sha||null,
+        sha256:x.sha256??hash(x.bytes),html_url:`https://github.com/${t.owner}/${t.repo}/blob/${encPath(r.commit)}/${encPath(x.path)}`});
+      stats.saved_files++;
     }
     job.saved.rebuild = plan.split ? `cat ${t.path.split("/").pop()}.part?? > ${t.path.split("/").pop()} && sha256sum -c ${plan.sha_file.split("/").pop()}` : null;
   }
@@ -300,12 +301,14 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, liveStorage, lookup
       if (job.mode !== "send") {
         try { await save(job); }
         catch(e) {
-          if(job.followStorage) await liveStorage.failed(`${job.target.owner}/${job.target.repo}`,e);
+          if(job.followStorage && !e.outcome_unknown) await liveStorage.failed(`${job.target.owner}/${job.target.repo}`,e).catch(()=>{});
           throw e;
         }
       }
       job.state = "done"; job.step = "done";
     } catch (e) {
+      if(e?.outcome_unknown) {job.unknown=true;job.candidate=e.commit;}
+      if(e?.partly_saved) job.partial=e.partly_saved;
       job.state = "failed"; job.error = String((e && e.message) || e).slice(0, 500); stats.failed++;
     } finally {
       job.touched = now();
@@ -323,7 +326,9 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, liveStorage, lookup
       return { ...out, step: job.step, bytes_so_far: job.got, ...(job.expected ? { bytes_expected: job.expected } : {}),
         how_to_use: `still working: call fetch_url again with download_id ${job.id} (nothing else needed)` };
     }
-    if (job.state === "failed") return { ...out, error: job.error, ...(job.saved && job.saved.files.length ? { partly_saved: job.saved } : {}) };
+    if (job.state === 'failed') return { ...out, failed:true, error:job.error,
+      ...(job.unknown?{outcome_unknown:true,candidate_commit:job.candidate}:{}),
+      ...(job.partial||job.saved?.commits.length?{partly_saved:job.partial||job.saved}:{}) };
     Object.assign(out, { bytes: job.size, sha256: job.sha256 });
     if (job.saved) out.saved = job.saved;
     if (job.mode === "save") { out.how_to_use = job.saved.split ? `saved in ${job.saved.files.length - 1} parts; ${job.saved.rebuild}` : "saved"; return out; }

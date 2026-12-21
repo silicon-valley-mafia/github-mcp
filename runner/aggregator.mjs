@@ -500,6 +500,7 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, s
   let lastErr;
   // Big files go through git (big-blobs.mjs): pushed once per call to a throwaway ref, which is deleted at the end.
   const carried = new Set(); // git blob shas already on GitHub through a carrier ref
+  const staged = new Map(); // verified disk-backed blobs, scoped to this commit and its retries
   const carriers = [];
   const viaGit = async (bufs) => {
     const p = bigBlobPusher();
@@ -536,6 +537,25 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, s
     const blobs = {};
     const deleted = [];
     const notFound = [];
+    // Disk-backed downloads: stage one part at a time. Never hold the full
+    // split file in memory or allow an unverified blob into the tree.
+    for (const f of files) {
+      if (!f.loadBytes || staged.has(f)) continue;
+      checkWritePath(f.path,owner,repo);
+      const bytes=f.loadBytes();
+      if(bytes.length>MAX_FILE || bytes.length!==f.length || sha256(bytes)!==f.sha256) throw Error(`staged part mismatch: ${f.path}`);
+      const want=gitBlobSha(bytes);
+      if(!carried.has(want)) {
+        if(bigBlobPusher() && bytes.length>=GIT_BLOB_MIN_BYTES) await viaGit([bytes]);
+        else {
+          let result;
+          try {result=await gh('POST',`/repos/${owner}/${repo}/git/blobs`,{content:bytes.toString('base64'),encoding:'base64'});}
+          catch(e) {if(!isTooLarge(e)||!bigBlobPusher()) throw e; await viaGit([bytes]);}
+          if(!carried.has(want) && result?.data?.sha!==want) throw Error(`${f.path}: blob sha mismatch after upload`);
+        }
+      }
+      staged.set(f,{blob_sha:want,bytes:f.length,sha256:f.sha256});
+    }
     // Which blobs go through git (big-blobs.mjs): every file >= GIT_BLOB_MIN_BYTES, and ALL pending files when together
     // they are >= GIT_BATCH_MIN_BYTES (#79 part 7, live: 30 files / 409 MB one by one through REST took over the
     // Worker's 110 s window). One git push carries them as one pack.
@@ -569,6 +589,11 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, s
         if (kind === "none") { notFound.push(f.path); continue; }
         tree.push({ path: f.path, mode: "100644", type: "blob", sha: null });
         deleted.push(f.path);
+        continue;
+      }
+      if(staged.has(f)) {
+        blobs[f.path]=staged.get(f);
+        tree.push({path:f.path,mode:'100644',type:'blob',sha:blobs[f.path].blob_sha});
         continue;
       }
       if (f.bytes.length > MAX_FILE) throw new Error(`${f.path}: ${f.bytes.length} bytes is over GitHub's 100 MB file limit`);
