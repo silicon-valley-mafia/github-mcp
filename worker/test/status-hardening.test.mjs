@@ -49,3 +49,35 @@ test('scrub runner text before length limits, including connect reasons', async 
     assert.doesNotMatch(value, /ghp_/);
   }
 });
+
+test('connect status skips unchanged content and limits changed KV puts independently', async () => {
+  const STATE = sink();
+  const send = (ms, account) => saveConnectStatus({ STATE }, { installations: [{ id: 22, account }] }, () => new Date(ms));
+  await send(0, 'Alice');
+  await send(1, 'alice');
+  assert.equal((await send(59999, 'bob')).deferred, true);
+  assert.equal(STATE.puts.length, 1);
+  await send(60000, 'bob');
+  await send(120000, 'bob');
+  assert.equal(STATE.puts.length, 2);
+  assert.deepEqual(STATE.puts.map(x => x.installations[0].account), ['alice', 'bob']);
+});
+
+test('guard failure on claim or confirmation still saves each report exactly once', async () => {
+  for (const fail of ['claim', 'confirm']) {
+    const STATE = sink(), calls = [];
+    const AUTH_GUARD = { idFromName: x => x, get: () => ({ async fetch(_, init) {
+      const {op} = JSON.parse(init.body);
+      calls.push(op);
+      if (op.endsWith(fail)) throw Error('guard offline');
+      return Response.json({decision:'write', stamp:123});
+    } }) };
+    const env = { STATE, AUTH_GUARD };
+    assert.equal((await saveRunnerStatus(env, { tokens: [{name:'friend'}] })).saved, 1);
+    assert.equal((await saveConnectStatus(env, { installations: [{id:22, account:'alice'}] })).saved, 1);
+    assert.equal(STATE.puts.length, 2);
+    assert.equal(STATE.puts[0].tokens[0].name, 'friend');
+    assert.equal(STATE.puts[1].installations[0].account, 'alice');
+    assert.deepEqual(calls.filter(op => op.endsWith(fail)), [`cron_token_${fail}`, `cron_connect_${fail}`]);
+  }
+});
