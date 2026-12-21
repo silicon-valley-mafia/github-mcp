@@ -1,3 +1,4 @@
+import {quotaRecord} from './cron-state.js';
 import {inspectDO} from './cf-schema.js';
 // No KV, no caller-supplied endpoints, no raw upstream errors in reports.
 export const limits = Object.freeze({workers:100000, reads:100000, writes:1000, deletes:1000, lists:1000, objects:100000, rowsRead:5000000, rowsWritten:100000});
@@ -56,7 +57,8 @@ async function query(env,send,kind,start,end,byScript,shape) {
   return data?.viewer?.accounts?.[0]?.sample;
 }
 async function graph(env,send,query,variables={}) {
-  const r=await send('https://api.cloudflare.com/client/v4/graphql',{method:'POST',redirect:'error',signal:AbortSignal.timeout(6000),headers:{authorization:'Bearer '+env.CF_ANALYTICS_TOKEN,'content-type':'application/json'},body:JSON.stringify({query,variables})});
+  const r=await send('https://api.cloudflare.com/client/v4/graphql',{method:'POST',redirect:'manual',signal:AbortSignal.timeout(6000),headers:{authorization:'Bearer '+env.CF_ANALYTICS_TOKEN,'content-type':'application/json'},body:JSON.stringify({query,variables})});
+  if(r.status>=300 && r.status<400){await r.body?.cancel();throw Error(unavailable);}
   if([401,403].includes(r.status)) throw Error(permission);
   const result=await r.json();
   if(result?.errors?.some(x=>/forbidden|not authori[sz]ed|permission|access denied|does not have access/i.test(x.message))) throw Error(permission);
@@ -113,7 +115,7 @@ const cache=new Map();
 const configured=env=>!!(env.CF_ANALYTICS_TOKEN && env.CF_ANALYTICS_ACCOUNT);
 async function file(env,send,now) {
   const headers={authorization:'Bearer '+env.MCP_GH_PAT,'user-agent':'github-mcp-quota',accept:'application/vnd.github+json','content-type':'application/json'};
-  const gh=(path,init={})=>send('https://api.github.com/repos/'+path,{headers,redirect:'error',signal:AbortSignal.timeout(5000),...init});
+  const gh=(path,init={})=>send('https://api.github.com/repos/'+path,{headers,redirect:'manual',signal:AbortSignal.timeout(5000),...init});
   if(!env.MCP_GH_PAT||!/^[-\w.]+\/[-\w.]+$/.test(env.GH_REPO)) throw Error(storage);
   // Resolve the live log pointer on every cache miss, including after rollover.
   const variable=await gh(env.GH_REPO+'/actions/variables/LOG_KEEP_REPO');
@@ -143,7 +145,18 @@ function remember(env,now,data) {
   if(cache.size>=8) cache.delete(cache.keys().next().value);
   cache.set(cacheKey(env,now),{until:now+300000,data});
 }
+const attempts=new Map();
+const scope=env=>JSON.stringify([env.GH_REPO,env.CF_ANALYTICS_ACCOUNT]);
+async function latest(env){
+  const local=attempts.get(scope(env));
+  const stored=await quotaRecord(env).catch(()=>null);
+  return (stored?.lastAttempt||0)>(local?.lastAttempt||0)?stored:local;
+}
 export async function quotaStatus(env,now=Date.now(),send=fetch) {
+  const [view,record]=await Promise.all([snapshotStatus(env,now,send),configured(env)?latest(env):null]);
+  return {...view,...record};
+}
+async function snapshotStatus(env,now,send) {
   if(!configured(env)) return quotaView({error:setup},false,now);
   const cached=cache.get(cacheKey(env,now));
   let data=cached?.data;
@@ -158,25 +171,40 @@ export async function saverOn(env) {
   if(env.CF_QUOTA_SAVER!=='on') return false;
   // Never hold up registration recovery or authorization polling during a GitHub outage.
   let timer;
-  try {return await Promise.race([quotaStatus(env).then(q=>q.saver),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),1200);})]);}
+  try {return await Promise.race([snapshotStatus(env,Date.now(),fetch).then(q=>q.saver),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),1200);})]);}
   finally {clearTimeout(timer);}
 }
 export async function quotaTick(env,net,now=Date.now()) {
-  if(!configured(env)||net.left()<14) return;
+  const previous=await latest(env);
+  const record=async(outcome,error=null)=>{
+    const next={lastAttempt:now,lastSuccess:outcome==='published'?now:previous?.lastSuccess??null,outcome,attemptError:error};
+    if(attempts.size>=8)attempts.delete(attempts.keys().next().value);
+    attempts.set(scope(env),next);
+    await quotaRecord(env,next).catch(()=>console.warn('Quota diagnostics temporarily unavailable.'));
+    if(error)console.warn('Cloudflare quota: '+error);
+    return error && error!==previous?.attemptError ? error : null;
+  };
+  if(!configured(env))return record('skipped',setup);
+  if(!(net.left()>=14))return record('skipped',budgetError);
+  try {return await sample(env,net,now,record);}
+  catch {await record('failed',storage);throw Error(storage);}
+}
+const budgetError='Cron request budget is unknown or too low to publish.';
+async function sample(env,net,now,record) {
   // Finish within the cron's shared subrequest allowance, leaving a PUT and room for events.
   const send=(url,init)=>{if(net.left()<=5) throw Error('budget'); return net.fetch(url,init);};
   const start=Math.floor(now/DAY)*DAY;
-  if(now-start<1000) return;
+  if(now-start<1000) return record('skipped','UTC day has just started.');
   const target=await file(env,net.fetch,now);
   const prior=target.data?.days||[];
-  if(prior[0]?.at>=now-600000) return;
+  if(prior[0]?.at>=now-600000) return record('recent');
   const schema=await discover(env,send);
   const current=await collectDay(env,send,start,now,schema);
   if(current.error && prior[0]?.date===current.date && Object.keys(current.used).length===0) {
     const failed={days:prior,error:current.error};
     remember(env,now,failed); console.warn(current.error);
     if(target.data?.error!==current.error && net.left()>4) await target.save(failed);
-    return;
+    return record('failed',current.error);
   }
   const days=[current];
   const missing=Array.from({length:7},(_,i)=>date(start-(i+1)*DAY)).some(d=>!prior.some(p=>p.date===d));
@@ -188,7 +216,7 @@ export async function quotaTick(env,net,now=Date.now()) {
     historical.attempts=(old?.attempts||0)+1;
     days.push(historical);
   }
-  if(!(net.left()>4)) return;
+  if(!(net.left()>4)) return record('failed',current.error||budgetError);
   const data={days};
   if(current.error) console.warn(current.error);
   await target.save(data);
@@ -197,4 +225,5 @@ export async function quotaTick(env,net,now=Date.now()) {
   for(const alert of quotaView(data,false,now).alerts) {
     if(!previous.alerts.some(a=>a.text.split(' (')[0]===alert.text.split(' (')[0])) console.warn(alert.text);
   }
+  return current.error?record(Object.keys(current.used).length?'partial':'failed',current.error):record('published');
 }

@@ -690,6 +690,12 @@ async function eventsFlushRequest(request, path) {
   if (cl !== null && !(Number(cl) > 0 && Number(cl) <= 2000)) return false; // a flush request is a few bytes
   try { const t = await readCapped(request.clone().body,2000); if (t === null) return false; const b = JSON.parse(t); return !!b && b.action === "flush"; } catch { return false; }
 }
+// Offer a scrubbed receipt directly; do not save the admin KV document.
+export function quotaEvent(env,reason){
+  const s={log:[]};
+  logEvent(s,'Cloudflare quota: '+reason);
+  queueEvents(env,s);
+}
 export async function logLocked(env, text) {
   await withStateLock(env, async (e) => {
     const s2 = await e.STATE.get("admin", "json");
@@ -1727,7 +1733,9 @@ function showQuota(q){
     const line=(label,counts)=>'<tr><td>'+esc(label)+'</td>'+q.rows.map(r=>'<td>'+fmt(counts?.[r.key])+'</td>').join('')+'</tr>';
     return line(day.date+' · account',day.used)+(day.scripts||[]).map(x=>line(x.name,x.used)).join('');
   }).join('');
-  box.innerHTML='<p>'+esc(stamp+' · '+state)+'</p>'+(q.error?'<p class="err">'+esc(q.error)+'</p>':'')+'<table><tr><th>Resource</th><th>Used</th><th>Used / limit</th><th>Projected by midnight</th></tr>'+rows+'</table><details><summary>Today and previous 7 UTC days by script</summary><p>— means unavailable or not attributed by Cloudflare. Account totals include script usage.</p><div class="quota-scroll"><table><tr><th>UTC day / script</th>'+q.rows.map(r=>'<th>'+esc(r.label)+'</th>').join('')+'</tr>'+history+'</table></div></details>';
+  const when=t=>Number.isFinite(t)?new Date(t).toISOString():'not recorded';
+  const status='Last attempt: '+when(q.lastAttempt)+' · Last success: '+when(q.lastSuccess)+' · Outcome: '+(q.outcome||'unknown')+' · Error: '+(q.attemptError||'none recorded');
+  box.innerHTML='<p>'+esc(status)+'</p><p>'+esc(stamp+' · '+state)+'</p>'+(q.error?'<p class="err">'+esc(q.error)+'</p>':'')+'<table><tr><th>Resource</th><th>Used</th><th>Used / limit</th><th>Projected by midnight</th></tr>'+rows+'</table><details><summary>Today and previous 7 UTC days by script</summary><p>— means unavailable or not attributed by Cloudflare. Account totals include script usage.</p><div class="quota-scroll"><table><tr><th>UTC day / script</th>'+q.rows.map(r=>'<th>'+esc(r.label)+'</th>').join('')+'</tr>'+history+'</table></div></details>';
 }
 async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;showQuota(d.cloudflare);
 $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.level==="warn"?"err":"muted")+'">'+esc(a.text)+"</li>").join("")+"</ul>":'<p class="ok">No alerts.</p>';

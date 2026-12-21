@@ -19,11 +19,17 @@ export async function cronOperation(state,b) {
     });
     return Response.json({ok:true});
   }
-  if(typeof b.key!=='string'||b.key.length>512||! /^(?:deferred$|rerun_dropped$|schedule_watch:)/.test(b.key)) return Response.json({}, {status:400});
+  if(typeof b.key!=='string'||b.key.length>512||! /^(?:quota_status$|deferred$|rerun_dropped$|schedule_watch:)/.test(b.key)) return Response.json({}, {status:400});
   const key='cron:'+b.key;
   if(b.op==='cron_read') return Response.json({value:await store.get(key)??null});
   await store.put(key,b.value);
   return Response.json({ok:true});
+}
+// This key has no legacy KV data and must never be mirrored to KV.
+export async function quotaRecord(env,value) {
+  if(!env.AUTH_GUARD)return null;
+  if(value)return rpc(env,'cron_write','quota_status',value);
+  return (await rpc(env,'cron_read','quota_status')).value;
 }
 export async function readCron(env,key) {
   if(env.AUTH_GUARD) {

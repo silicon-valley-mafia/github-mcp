@@ -92,7 +92,7 @@ test('App status uses scoped Contents grant, checks private branch, caches by su
   const calls=[];let now=0,grant='write';
   const fake=async(url,init)=>{
     calls.push(url);
-    assert.equal(init.redirect,'error');
+    assert.equal(init.redirect,'manual'); // No forwarding credentials on workerd.
     if(url.endsWith('/installation'))return url.includes('/next/')?Response.json({},{status:404}):Response.json({id:42});
     if(url.endsWith('/access_tokens')) {
       assert.deepEqual(JSON.parse(init.body),{repositories:['current'],permissions:{contents:'write'}});
