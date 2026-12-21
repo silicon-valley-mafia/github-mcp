@@ -1610,7 +1610,7 @@ function page(signing, buildId, mode, view = "overview", preview = false, copy =
   const hid = (x) => (V === x || (V === "all" && x !== "usage") ? "" : " hidden");
   const nonce = randomHex(16);
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>github-mcp ${U ? "usage" : "admin"}</title><style nonce="${nonce}">.quota-scroll{overflow:auto;max-width:100%}${preview ? '#rulesWarning{background:#fff3bf;color:#332800;border:1px solid #d6a400;padding:1rem}#rulesWarning pre{color:inherit;background:transparent;white-space:pre-wrap}' : ''}
+<meta name="robots" content="noindex"><title>github-mcp ${U ? "usage" : "admin"}</title><style nonce="${nonce}">#cf-settings,#cfquota,.quota-card{min-width:0;max-width:100%;box-sizing:border-box;overflow-wrap:anywhere}#cf-settings :is(input,select){max-width:100%;box-sizing:border-box}.quota-scroll{overflow:auto;max-width:100%;min-width:0}.quota-scroll table{width:max-content;min-width:100%;white-space:nowrap}.quota-scroll progress{width:6em;vertical-align:middle}${preview ? '#rulesWarning{background:#fff3bf;color:#332800;border:1px solid #d6a400;padding:1rem}#rulesWarning pre{color:inherit;background:transparent;white-space:pre-wrap}' : ''}
 ${showInbox?inboxStyle:''}body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
@@ -1633,7 +1633,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 </section>
 <section id="vusage" data-v="usage"${hid("usage")}>
-<article class="card"><h2>Cloudflare daily quota</h2><p class="muted">Free account · resets at 00:00 UTC. Estimates include all scripts. End-of-day projections assume the same pace.</p><div id="cfquota">No sample loaded. Check the deploy log for Account Analytics:Read on the selected account. A dedicated read-only token is optional and safer.</div></article>
+<article class="card quota-card"><h2>Cloudflare daily quota</h2><a href="/admin/server#cf-settings">Edit quota settings</a><p class="muted">Free account · resets at 00:00 UTC. Estimates include all scripts. End-of-day projections assume the same pace.</p><div id="cfquota">No sample loaded. Check the deploy log for Account Analytics:Read on the selected account. A dedicated read-only token is optional and safer.</div></article>
 <h2>Usage statistics</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Opening this page loads the last 7 days once; after that only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
 <p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <select id="uconn" title="one agent (connection) only"><option value="">all agents</option></select> <label title="the same number of days just before (periods up to 92 days)"><input type="checkbox" id="ucmp" checked> compare with the days before</label> <label title="reloads while this tab is open and visible (today is re-read at most once a minute)"><input type="checkbox" id="uauto"> refresh every minute</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <button id="ujson" disabled title="everything on this page, as loaded">Download all (JSON)</button> <button id="uwake" hidden>Wake runner and load</button> <span id="umsg"></span> <span id="uat" class="muted"></span></p>
 <div id="uout"></div>
@@ -1691,6 +1691,14 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <h2>Runner settings</h2><p class="muted">Repo variables the runner reads when it <b>starts</b> (a running runner keeps its values until it stops after 15 idle minutes or is restarted). Empty = default (the variable is deleted); <code>off</code> = no limit. An LLM can change the same variables (e.g. <code>gh variable set UPLOAD_MAX_OPEN --body 500</code>).</p>
 <table><thead><tr><th>variable</th><th>value</th><th>default</th><th>allowed</th><th>meaning</th></tr></thead><tbody id="rsrows"></tbody></table>
 <p><button id="rssave">Save runner settings</button> <span id="rsmsg"></span></p>
+<fieldset id="cf-settings" disabled>
+<legend>Cloudflare quota settings</legend>
+<p>Use the deployed CF_QUOTA_SAVER value (default off) or override it here. Changes need no deploy.</p>
+<p><label>Saver <select id="cf_quota_saver"><option value="">Use repository variable</option><option value="off">Off</option><option value="on">On</option></select></label></p>
+<p><label>Worker requests to start saving (50–99%) <input id="cf_quota_saver_percent" type="number" min="50" max="99" required></label></p>
+<p><label>Info, warning (%): two increasing integers from 1 to 100 <input id="cf_quota_alert_percents" size="9" placeholder="50,80" required></label></p>
+<button type="button" id="cfSave">Save quota settings</button> <span role="status" id="cfResult"></span>
+</fieldset>
 </section><section data-v="maintenance"${hid("maintenance")}>
 <h2>Auto-off timer</h2><p>Turn the admin page off after <input id="mins" type="number" min="1" class="s7" placeholder="minutes"> minutes <button id="tset">Set</button> <button id="tclr">No timer</button> <span id="tmsg"></span></p>
 <h2>Login mode</h2><p><select id="mode"><option>both</option><option>either</option><option value="default">default (ADMIN_LOGIN_MODE)</option></select>
@@ -1743,11 +1751,48 @@ ${assessChange.toString()}
 ${usageView.toString()}
 $("rwno").onclick=()=>{pend=null;$("rwarn").style.display="none"};
 $("rwyes").onclick=()=>{const t=pend;pend=null;$("rwarn").style.display="none";if(t){t.tr.dataset.ok=t.k;t.tr.querySelector('[data-a="save"]').click()}};
+function fillQuotaSettings(config){
+  const fields=$('cf-settings');
+  if(!config || !fields.disabled)return;
+  $('cf_quota_saver').value=config.override;
+  $('cf_quota_saver_percent').value=config.saverPercent;
+  $('cf_quota_alert_percents').value=config.alertPercents.join(',');
+  fields.disabled=false;
+}
+$('cfSave').onclick=async()=>{
+  const values={};
+  for(const field of $('cf-settings').querySelectorAll('input,select')){
+    if(!field.reportValidity())return;
+    values[field.id]=field.value;
+  }
+  $('cfSave').disabled=true;
+  try {
+    const {s,d}=await api('/admin/api/quota-settings',values);
+    $('cfResult').textContent=s===200?'Quota settings saved.':d.error||'Could not save quota settings.';
+    if(s===200)await sLoad();
+  } finally { $('cfSave').disabled=false; }
+};
+function quotaTrend(q){
+  const start=Date.parse(q.today+'T00:00:00Z');
+  const dates=Array.from({length:8},(_,i)=>new Date(start-i*86400000).toISOString().slice(0,10));
+  const heads=dates.map(date=>'<th scope="col">'+date+'</th>').join('');
+  const rows=q.rows.map(r=>{
+    const cells=dates.map(date=>{
+      const day=q.days.find(d=>d.date===date), n=day?.used?.[r.key];
+      if(day?.unsupported?.includes(r.key))return '<td>unsupported</td>';
+      if(!Number.isFinite(n)||n<0)return '<td>—</td>';
+      const pct=n*100/r.limit;
+      return '<td><progress aria-hidden="true" max="100" value="'+Math.min(100,pct)+'"></progress> '+pct.toFixed(2)+'%</td>';
+    }).join('');
+    return '<tr><th scope="row">'+esc(r.label)+'</th>'+cells+'</tr>';
+  }).join('');
+  return '<h3>Last 8 UTC days · % of daily limit</h3><p>— means no measurement.</p><div class="quota-scroll" tabindex="0" role="region" aria-label="Daily quota history"><table id="cfTrend"><thead><tr><th>Resource</th>'+heads+'</tr></thead><tbody>'+rows+'</tbody></table></div>';
+}
 function showQuota(q){
   const box=$('cfquota');if(!box||!Array.isArray(q?.rows)||!Array.isArray(q.days))return;
   const fmt=n=>Number.isFinite(n)?n.toLocaleString('en-US'):'—';
   const stamp=q.at?'Measured '+new Date(q.at).toISOString():'No measurement yet';
-  const state=q.saver?'Saver active':q.enabled?'Saver armed at 90% of Worker requests':'Saver off';
+  const state=(q.saver?'Saver active':q.enabled?'Saver armed':'Saver off')+' · Worker threshold '+q.saverPercent+'% · Alerts '+q.alertPercents.join('%, ')+'%';
   const rows=q.rows.map(r=>'<tr><td>'+esc(r.label)+'</td><td><progress max="100" value="'+Math.min(100,r.percent||0)+'"></progress> '+(r.percent==null?(r.state==='unsupported'?'unsupported':'unknown'):r.percent.toFixed(2)+'%')+'</td><td>'+fmt(r.used)+' / '+fmt(r.limit)+'</td><td>'+fmt(r.projected)+'</td></tr>').join('');
   const history=q.days.map(day=>{
     const line=(label,counts)=>'<tr><td>'+esc(label)+'</td>'+q.rows.map(r=>'<td>'+fmt(counts?.[r.key])+'</td>').join('')+'</tr>';
@@ -1755,9 +1800,9 @@ function showQuota(q){
   }).join('');
   const when=t=>Number.isFinite(t)?new Date(t).toISOString():'not recorded';
   const status='Last attempt: '+when(q.lastAttempt)+' · Last success: '+when(q.lastSuccess)+' · Outcome: '+(q.outcome||'unknown')+' · Error: '+(q.attemptError||'none recorded');
-  box.innerHTML='<p>'+esc(status)+'</p><p>'+esc(stamp+' · '+state)+'</p>'+(q.error?'<p class="err">'+esc(q.error)+'</p>':'')+'<table><tr><th>Resource</th><th>Used</th><th>Used / limit</th><th>Projected by midnight</th></tr>'+rows+'</table><details><summary>Today and previous 7 UTC days by script</summary><p>— means unavailable or not attributed by Cloudflare. Account totals include script usage.</p><div class="quota-scroll"><table><tr><th>UTC day / script</th>'+q.rows.map(r=>'<th>'+esc(r.label)+'</th>').join('')+'</tr>'+history+'</table></div></details>';
+  box.innerHTML='<p>'+esc(status)+'</p><p>'+esc(stamp+' · '+state)+'</p>'+(q.error?'<p class="err">'+esc(q.error)+'</p>':'')+'<div class="quota-scroll"><table><tr><th>Resource</th><th>Used</th><th>Used / limit</th><th>Projected by midnight</th></tr>'+rows+'</table></div>'+quotaTrend(q)+'<details><summary>Today and previous 7 UTC days by script</summary><p>— means unavailable or not attributed by Cloudflare. Account totals include script usage.</p><div class="quota-scroll"><table><tr><th>UTC day / script</th>'+q.rows.map(r=>'<th>'+esc(r.label)+'</th>').join('')+'</tr>'+history+'</table></div></details>';
 }
-async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;showQuota(d.cloudflare);
+async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;showQuota(d.cloudflare);fillQuotaSettings(d.quotaSettings);
 $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.level==="warn"?"err":"muted")+'">'+esc(a.text)+"</li>").join("")+"</ul>":'<p class="ok">No alerts.</p>';
 $("st").textContent=["Worker "+x.worker_version,"runner "+x.runner+(x.runner_version?" "+x.runner_version:""),x.runner_transport?"via "+x.runner_transport:"",x.runner_run_id?"run "+x.runner_run_id:"",x.runner_since?"up since "+x.runner_since:"",x.runner==="up"&&x.runner_minutes_left!==null?"time limit in about "+x.runner_minutes_left+" min (it hands over before that)":"",x.requests!==null?x.requests+" calls served":"",x.in_flight!==null?x.in_flight+" in flight":"",x.idle_seconds!==null?"idle "+x.idle_seconds+" s":"",d.last_handover?"last manual hand-over "+d.last_handover.at:"","checked "+d.at].filter(Boolean).join(" \u00b7 ");
 $("stop").textContent=paused?"Resume ("+paused.ids.length+" stopped connections)":"Emergency stop";cguard=d.code_guard;
