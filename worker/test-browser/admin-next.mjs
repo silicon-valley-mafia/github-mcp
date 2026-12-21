@@ -18,7 +18,7 @@ async function scan(page) {
   const problems = await page.evaluate(() => {
     const errors = [];
     if (document.documentElement.scrollWidth > innerWidth) errors.push('horizontal overflow');
-    for (const target of document.querySelectorAll('button,input,select,textarea,nav a,dialog a')) {
+    for (const target of document.querySelectorAll('button,input,select,textarea,nav a,dialog a,main section a')) {
       if (!target.getClientRects().length) continue;
       const {width,height} = target.getBoundingClientRect();
       if (width < 44 || height < 44) errors.push(`small target: ${target.tagName} ${width}x${height}`);
@@ -138,9 +138,19 @@ async function exercise(browser, width, height, colorScheme) {
     assert.ok(await page.evaluate(() => window.phase6bMarker));
     for (const [id, label, classic] of [...routes(), ['more/components','Components',null]]) {
       const current = root + '/' + id;
+      const usagePattern = '**/admin/api/usage?**';
+      const usageIds = [];
+      if (id === 'agents') {
+        await page.route(usagePattern, route => {
+          const conn = new URL(route.request().url()).searchParams.get('conn');
+          usageIds.push(conn);
+          return route.fulfill({json:{enabled:true,filter:{conn},totals:{calls:17,refused:2},series:{points:[{t:'2026-12-20',calls:17}]}}});
+        });
+      }
       await page.goto(current);
       assert.equal(await page.locator('h1').textContent(), label);
       if (id === 'home') await page.locator('.metric strong >> nth=0').waitFor();
+      if (id === 'agents') await page.locator('input[name=agents]').waitFor();
       await inventory();
       await tabWalk();
       await themes();
@@ -269,7 +279,65 @@ async function exercise(browser, width, height, colorScheme) {
         await scan(page);
         await screenshot('components');
       }
-      if (classic && id !== 'home') {
+      if (id === 'agents') {
+        const search = page.locator('input[name=agents]');
+        const rows = page.locator('main .card a');
+        await search.waitFor();
+        await click(search);
+        await search.fill('no-such-agent-76021');
+        await page.getByText('No matching agents').waitFor();
+        await search.fill('');
+        for (const filter of ['On','Off','Stopped','Timed','All']) {
+          await click(button(filter));
+          assert.equal(await button(filter).getAttribute('aria-pressed'),'true');
+          for (const card of await page.locator('main .card:visible').all()) {
+            if (filter === 'Timed') assert.match(await card.textContent(), /expires in/);
+            else if (filter !== 'All') assert.equal(await card.locator('.pill').textContent(),filter);
+          }
+          await scan(page);
+        }
+        const links = await rows.evaluateAll(nodes => nodes.map(node => node.pathname));
+        assert.ok(links.length);
+        await screenshot('agents');
+        for (const [index,path] of links.entries()) {
+          const conn = decodeURIComponent(path.split('/').at(-1));
+          await search.fill(conn);
+          assert.equal(await page.locator('main .card:visible').count(),1);
+          await click(page.locator(`main a[href="${path}"]`));
+          await page.waitForURL(server.base + path);
+          await page.locator('main dl').waitFor();
+          assert.equal(usageIds.length,index);
+          for (const control of await page.locator('main section').first().locator(controls).all()) seen.add(await control.evaluate(key));
+          await scan(page);
+          await click(button('Activity'));
+          await page.getByText('Calls: 17',{exact:true}).waitFor();
+          await page.getByText('Refused calls: 2',{exact:true}).waitFor();
+          assert.equal(usageIds[index],conn);
+          await scan(page);
+          await click(button('History'));
+          await page.locator('main h3:text-is("History")').waitFor();
+          await scan(page);
+          await click(button('Settings'));
+          assert.equal(await page.locator('main dt').count(),19);
+          const edit = page.getByText('Edit on the classic page',{exact:true});
+          assert.equal(await edit.getAttribute('href'),'/admin/connections#:~:text=' + encodeURIComponent(conn));
+          await click(edit);
+          await page.waitForURL(url => url.pathname === '/admin/connections');
+          await page.locator(`tr[data-id="${conn}"]`).waitFor();
+          await page.goto(server.base + path);
+          await click(page.getByText('Back to agents',{exact:true}));
+          await page.waitForURL(current);
+          await search.waitFor();
+        }
+        await page.unroute(usagePattern);
+        await page.route('**/admin/api/connection?list=1', r => r.fulfill({status:503,body:''}), {times:1});
+        await page.reload();
+        await button('Retry').waitFor();
+        await inventory();
+        await click(button('Retry'));
+        await search.waitFor();
+      }
+      if (classic && id !== 'home' && id !== 'agents') {
         await click('main a');
         await page.waitForURL(server.base + classic);
         await page.goto(current);

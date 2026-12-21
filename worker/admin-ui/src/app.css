@@ -44,6 +44,11 @@ dialog a,.card button+button { margin-left:8px }
 [aria-checked=true]::before { content:"● " }
 .choices { display:flex; gap:4px; margin:24px 0 }
 .choices button { text-transform:capitalize; padding-inline:8px }
+main section .choices { flex-wrap:wrap }
+main section a { max-width:100% }
+main section dt { font-weight:600 }
+main section small { font-size:13px; font-weight:400 }
+main section dd { margin:4px 0 16px }
 [aria-pressed=true],[aria-current] { background:var(--tint); box-shadow:inset 0 -4px var(--accent) }
 .toast { position:fixed; right:12px; top:80px; background:var(--panel); border:1px solid var(--line); padding:8px; border-radius:8px; pointer-events:none }
 .chip-row { display:flex; flex-wrap:wrap; gap:8px; padding:0; list-style:none }

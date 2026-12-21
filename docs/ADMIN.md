@@ -10,6 +10,7 @@ Select **Try the new page** in classic admin or open `/admin/next` while admin i
 
 **Session** shows time remaining. Edit session length and Save length to change the default 60 minutes (5–480 whole minutes) for future logins and renewals. Stay logged in renews from now, never beyond admin auto-off. Log out ends this login on both pages; Log out everywhere ends all admin logins, not MCP or OAuth sessions. `/admin/api/session` supports GET and POST actions `length`, `stay` and `everywhere`.
 
+**Agents** (`/admin/next/agents`): search by name, connection ID, level or repository. Choose All, On, Off, Stopped (remembered by emergency stop) or Timed (future profile expiry). The countdown shows minutes to expiry, not a shadow grant. Open an agent by name or press Tab then Enter. **Settings** shows the profile, including routing names, never token values. **Activity** alone requests the last 7 days of usage, including refused calls. Last used comes from sign-in data or the latest usage bucket with calls. **History** shows earlier profiles, newest first. **Edit on the classic page** uses a browser text fragment to find the connection ID; if unsupported, find that ID in Connections. No edits or restores here.
 The unlisted `/admin/next/more/components` gallery shows example inputs, chips, a review sheet, and Undo. Gallery interactions are local demos and never change server settings.
 
 > Last reviewed: 2026-12-12 (full re-check against the live system).
@@ -868,6 +869,8 @@ GitHub instead:
 
 | Endpoint | Does |
 |---|---|
+| `GET /admin/api/connection?list=1` | read-only agent summaries without first-run seeding |
+| `GET /admin/api/connection?id=ID` | one agent with normalized settings and history; unknown ID returns 404 |
 | `GET /admin/api/state` | connections (each row with `history`: earlier versions, newest first), login mode, listed tools, events |
 | `POST /admin/api/quota-settings` | Save `cf_quota_saver` (empty inherits), `cf_quota_saver_percent`, `cf_quota_alert_percents` together as strings. |
 | `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
