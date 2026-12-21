@@ -1,6 +1,6 @@
 // No credentials, grant records, admin state or authorization decisions here.
-// A new entry object is a generation fence: a get racing a save cannot
-// repopulate the slot after invalidation. Never share pending I/O across requests.
+import {readFlights} from './read-flight.js';
+const profileReads = readFlights(), toolReads = readFlights();
 export const POLICY_MS = 5000;
 const CATALOG_MS = 30000;
 let policies = new WeakMap(), catalogs = new WeakMap();
@@ -11,7 +11,7 @@ function observe(raw, revision) {
   if (revision && revision > (revisions.get(raw) || '')) revisions.set(raw, revision);
 }
 const binding = env => env.__rawState || env.STATE;
-export function resetHotReads() { revisions = new WeakMap(); lastWarning = -Infinity; policies = new WeakMap(); catalogs = new WeakMap(); }
+export function resetHotReads() { profileReads.reset(); toolReads.reset(); revisions = new WeakMap(); lastWarning = -Infinity; policies = new WeakMap(); catalogs = new WeakMap(); }
 const fresh = (slot, ttl) => slot && Date.now() >= slot.at && Date.now() - slot.at < ttl;
 function project(data) {
   if (!data?.seeded || !data.connections) return null;
@@ -19,6 +19,7 @@ function project(data) {
   return {seeded, connections, code_guard, updated_at, version, paused:!!data.paused};
 }
 export function policyChanged(raw, data) {
+  profileReads.invalidate(raw);
   observe(raw, data?.updated_at);
   policies.delete(raw);
   const value = project(data);
@@ -50,9 +51,21 @@ export async function callPolicy(env, id, load) {
   const usable = slot => fresh(slot, POLICY_MS) && (id == null || Object.hasOwn(slot.value.connections,id))
     && (!revisions.has(raw) || slot.value.updated_at >= revisions.get(raw));
   if (usable(old)) return old.value;
-  const at = Date.now();
-  const [snapshot, doc] = await Promise.all([load(), recentProfile(env)]).catch(() => { throw new ProfilePending(); });
-  const current = policies.get(raw);
+  try {
+    return await profileReads.read(env, POLICY_MS, async seal => {
+      // Start KV after the guard check so an outage never hands a late
+      // joiner a snapshot taken before it arrived. Do not memoize fallback.
+      const doc = await recentProfile(env);
+      if (!doc) seal();
+      return {snapshot:await load(), doc};
+    }, ({snapshot,doc},at) => resolvePolicy(raw,old,snapshot,doc,at),
+    () => callPolicy(env,id,load), revisions.get(raw));
+  } catch (error) {
+    if (error instanceof ProfilePending) throw error;
+    throw new ProfilePending();
+  }
+}
+function resolvePolicy(raw, old, snapshot, doc, at) {
   let value = project(snapshot.data), saved;
   if (!doc) {
     const now = Date.now();
@@ -61,11 +74,10 @@ export async function callPolicy(env, id, load) {
       console.warn('AuthGuard unavailable on profile refresh; checking fresh KV without caching.');
     }
     // A miss for a new ID can happen while other IDs are still warm.
-    policies.delete(raw);
+    if (policies.get(raw) === old) policies.delete(raw);
   } else {
     if (typeof doc.has !== 'boolean' || doc.gone || Date.now()-at >= POLICY_MS) throw new ProfilePending();
     observe(raw, doc.required);
-    if (current !== old && current?.saved && usable(current)) return current.value;
     if (doc.has && doc.text !== snapshot.text) {
       if (typeof doc.text !== 'string') throw new ProfilePending();
       try { saved = old?.guardText === doc.text ? old.guardValue : project(JSON.parse(doc.text)); }
@@ -77,7 +89,7 @@ export async function callPolicy(env, id, load) {
   const floor = revisions.get(raw);
   if (floor && (!value?.updated_at || value.updated_at < floor)) throw new ProfilePending('Profile synchronization pending');
   observe(raw, value?.updated_at);
-  if (doc && value && current === old) {
+  if (doc && value) {
     policies.set(raw, saved ? {value,at,guardText:doc.text,guardValue:saved} : {value,at});
   }
   return value || snapshot.data;
@@ -85,25 +97,21 @@ export async function callPolicy(env, id, load) {
 
 export function catalogChanged(env, value) {
   const raw = binding(env);
+  toolReads.invalidate(raw);
   catalogs.delete(raw);
   if (value?.hash && Array.isArray(value.tools)) catalogs.set(raw, {at: Date.now(), value});
 }
 export async function callCatalog(env) {
   const raw = binding(env);
-  if (!env.AUTH_GUARD) return env.STATE.get('tools','json');
   const old = catalogs.get(raw);
-  if (fresh(old,CATALOG_MS)) return old.value;
-  const entry = {};
-  catalogs.set(raw, entry);
-  const at = Date.now();
+  if (env.AUTH_GUARD && fresh(old,CATALOG_MS)) return old.value;
   // Only metadata, never a caller-filtered list. KV edge caching is not a
   // substitute for skipping get(): it still incurs a read on every invocation.
-  const result = await env.STATE.get('tools',{type:'json',cacheTtl:30});
-  const value = typeof result === 'string' ? JSON.parse(result) : result;
-  if (catalogs.get(raw) !== entry) {
-    const current = catalogs.get(raw);
-    return fresh(current,CATALOG_MS) ? current.value : value;
-  }
-  if (value?.hash && Array.isArray(value.tools)) Object.assign(entry, {value, at});
-  return value;
+  return toolReads.read(env, CATALOG_MS,
+    () => env.STATE.get('tools',env.AUTH_GUARD ? {type:'json',cacheTtl:30} : 'json'),
+    (result,at) => {
+      const value = typeof result === 'string' ? JSON.parse(result) : result;
+      if (env.AUTH_GUARD && value?.hash && Array.isArray(value.tools)) catalogs.set(raw, {value, at});
+      return value;
+    }, () => callCatalog(env), !!env.AUTH_GUARD);
 }

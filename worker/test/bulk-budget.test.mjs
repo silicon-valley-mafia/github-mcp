@@ -3,7 +3,11 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import worker,{_resetMemory,_getRunner,WakeLock,wake,healthDetail,_auditQueue} from '../src/index.js';
 import {keyId,_resetRate} from '../src/profiles.js';
-import {catalogChanged} from '../src/hot-reads.js';
+import {catalogChanged,callCatalog,ProfilePending} from '../src/hot-reads.js';
+import {readFlights,readOwner} from '../src/read-flight.js';
+import {_primeSettings} from '../src/index.js';
+import {saveProfiles,loadProfilesForCall} from '../src/profiles.js';
+import {wrapState} from '../src/auth-guard.js';
 
 const budget=JSON.parse(readFileSync(new URL('./bulk-budget.json',import.meta.url)));
 const generation=gen=>({gen,run_id:gen,at:Date.now(),url:`https://quiet-marble-${gen}.trycloudflare.com`});
@@ -131,6 +135,154 @@ async function fixture(t,scenario) {
 }
 
 const table={};
+function barrier() {
+  let release;
+  const wait=new Promise(resolve=>{release=resolve;});
+  return {wait,release};
+}
+
+test('bulk: 100 cold requests share one get per hot key and one check per guard',async t=>{
+  const f=await fixture(t,'single-flight');
+  _resetMemory();
+  const keys=[], get=f.env.STATE.get;
+  f.env.STATE.get=async(k,o)=>{
+    keys.push(k);
+    await new Promise(resolve=>setImmediate(resolve));
+    return get(k,o);
+  };
+  const results=await Promise.all(Array.from({length:100},(_,i)=>f.rpc(i,i%2?'list':'get_me')));
+  for(const [i,r] of results.entries()) {
+    assert.ok(!r.isError);
+    if(i%2)assert.ok(r.tools.some(x=>x.name==='get_me'));
+  }
+  await f.drain();
+  assert.deepEqual(keys.sort(),['profiles','runner','settings','tools']);
+  assert.equal(f.counts.do,2);
+  assert.equal(f.counts.put,0);
+  assert.equal(f.forwarded.length,50);
+});
+
+test('bulk: a real profile save fences a pending burst and all later calls',async t=>{
+  const f=await fixture(t,'save'), held=barrier(), entered=barrier();
+  const env=wrapState(f.env), id=await keyId(f.env.MCP_KEY);
+  const get=f.env.STATE.get;
+  f.advance(5000);
+  f.env.STATE.get=async(k,o)=>{
+    const snapshot=await get(k,o);
+    if(k==='profiles'){entered.release();await held.wait;}
+    return snapshot;
+  };
+  const read=()=>loadProfilesForCall(env,id);
+  const early=Array.from({length:50},read);
+  await entered.wait;
+  try {
+    const doc=JSON.parse(f.db.get('profiles'));
+    doc.connections[id].enabled=false;
+    await saveProfiles(env,doc);
+    const later=await Promise.all(Array.from({length:50},(_,i)=>f.rpc(i)));
+    assert.ok(later.every(r=>r.isError));
+    assert.equal(f.forwarded.length,0);
+  } finally { held.release(); }
+  for (const doc of await Promise.all(early)) assert.equal(doc.connections[id].enabled,false);
+  assert.equal((await read()).connections[id].enabled,false);
+  assert.equal(f.counts.get,1);
+});
+
+test('bulk: silent guard reads fresh KV for the burst, refuses rollback and retries',async t=>{
+  const f=await fixture(t,'silent'), env=wrapState(f.env), id=await keyId(f.env.MCP_KEY);
+  const deadline=new AbortController();
+  const timer=t.mock.method(AbortSignal,'timeout',()=>deadline.signal);
+  const guard=f.env.AUTH_GUARD.get;
+  let probes=0;
+  f.env.AUTH_GUARD.get=()=>({fetch:()=>{probes++;return new Promise(()=>{});}});
+  const old=f.db.get('profiles');
+  f.advance(5000);
+  const read=()=>loadProfilesForCall(env,id);
+  const pending=Array.from({length:100},read);
+  assert.equal(probes,1);
+  assert.deepEqual(timer.mock.calls[0].arguments,[1500]);
+  const next=JSON.parse(old);
+  next.updated_at=new Date(Date.now()).toISOString();
+  next.connections[id].enabled=false;
+  f.db.set('profiles',JSON.stringify(next));
+  deadline.abort();
+  for(const doc of await Promise.all(pending))assert.equal(doc.connections[id].enabled,false);
+  assert.equal(f.counts.get,1);
+  timer.mock.restore();
+  f.env.AUTH_GUARD.get=guard;
+  f.db.set('profiles',old);
+  await assert.rejects(read(),ProfilePending);
+  assert.equal(f.counts.get,2);
+});
+
+test('bulk: catalog and settings saves win against earlier completions',async t=>{
+  const f=await fixture(t,'invalidate'), held=barrier(), entered=barrier();
+  const get=f.env.STATE.get;
+  _resetMemory();
+  f.env.STATE.get=async(k,o)=>{
+    const value=await get(k,o);
+    if(k==='settings'||k==='tools'){if(k==='settings')entered.release();await held.wait;}
+    return value;
+  };
+  const catalog=callCatalog(f.env), listing=f.rpc(1,'list');
+  await entered.wait;
+  catalogChanged(f.env,{hash:'replacement',tools:[{name:'get_commit'}]});
+  _primeSettings({values:{TOOL_LISTING:'prefix'}},f.env.STATE);
+  held.release();
+  assert.equal((await catalog).hash,'replacement');
+  assert.ok((await listing).tools.some(x=>x.name==='github' && x.description.includes('get_commit')));
+  assert.equal(f.counts.get,3);
+});
+
+test('bulk: shared errors clear and an older flight cannot clear a newer generation',async()=>{
+  const env={STATE:{},AUTH_GUARD:{get(){throw Error('offline');}}};
+  const held=barrier(), started=barrier(), next=barrier();
+  let calls=0;
+  const read=()=>callCatalog(env);
+  env.STATE.get=async()=>{
+    calls++;
+    if(calls===1){started.release();await held.wait;return {hash:'old',tools:[]};}
+    if(calls===2){await next.wait;throw Error('read failed');}
+    return {hash:'new',tools:[]};
+  };
+  const old=read();
+  await started.wait;
+  catalogChanged(env,null);
+  const peers=Array.from({length:10},read);
+  held.release();
+  await new Promise(resolve=>setImmediate(resolve));
+  peers.push(read());
+  assert.equal(calls,2);
+  next.release();
+  const errors=await Promise.allSettled([old,...peers]);
+  assert.ok(errors.every(x=>x.status==='rejected'&&x.reason===errors[0].reason));
+  assert.equal((await read()).hash,'new');
+  assert.equal(calls,3);
+});
+
+test('bulk: leader abort retains one bounded read for other callers',async()=>{
+  const held=barrier(), controller=new AbortController(), retained=[];
+  let calls=0;
+  const env={STATE:{async get(){calls++;await held.wait;return {hash:'one',tools:[]};}},AUTH_GUARD:{}};
+  const leader=callCatalog({...env,[readOwner]:{signal:controller.signal,ctx:{waitUntil:p=>retained.push(p)}}});
+  const peer=callCatalog(env);
+  controller.abort();
+  held.release();
+  assert.equal((await peer).hash,'one');
+  await Promise.all([leader,...retained]);
+  assert.equal(retained.length,1);
+  assert.equal(calls,1);
+});
+
+test('bulk: hung read times out, next call retries and late completion cannot publish',async()=>{
+  const reads=readFlights(),env={STATE:{}},held=barrier(),published=[];
+  const run=load=>reads.read(env,20,load,x=>published.push(x),()=>assert.fail());
+  await assert.rejects(run(()=>held.wait),/timed out/);
+  await run(async()=>'fresh');
+  held.release('late');
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(published,['fresh']);
+});
 for(const scenario of Object.keys(budget.limits)){
   test('bulk: '+scenario,{timeout:20000},async t=>{
     const f=await fixture(t,scenario);

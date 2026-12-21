@@ -23,6 +23,8 @@ function hinted(response, seconds) {
 import {resetBursts, waitShared, claimOnce, incident, listSlot, listResponse} from './burst.js';
 import {recentSettings, runnerQuotaSettings} from './cron-state.js';
 import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
+import {readFlights, readOwner, bounded} from './read-flight.js';
+const settingsReads = readFlights(), runnerReads = {a:readFlights(), b:readFlights()};
 import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
@@ -118,7 +120,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { wakeSamples = {}; serviceMs = 1000; resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { wakeSamples = {}; serviceMs = 1000; resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; _resetSettings(); runnerReads.a.reset(); runnerReads.b.reset(); }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -297,6 +299,17 @@ async function getRunner(env, fresh = false, role = "a") {
   const m = mems[role];
   const binding = env.__rawState || env.STATE;
   if (!fresh && m.kv === binding && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
+  // Forced probes and handover checks never join an ordinary memo refill.
+  const publish = (r,at=Date.now()) => {
+    if (mems[role] !== m) return fresh || mems[role].kv !== binding ? r : mems[role].runner;
+    if (r && !sameRunner(m.runner, r)) observeWake(role, r.at);
+    mems[role] = { kv: binding, runner: r || null, at };
+    return mems[role].runner;
+  };
+  if (fresh) return publish(await readRunner(env,role));
+  return runnerReads[role].read(env,MEM_TTL_MS,()=>readRunner(env,role),publish,()=>getRunner(env,false,role),m);
+}
+async function readRunner(env,role) {
   let r = await env.STATE.get(KEYS[role].runner, "json");
   // M4 (PR #402 review 2): KV has no compare-and-delete, so a delete racing a registration can still lose a live
   // runner's KV record. The lock (atomic, written first on register) is the backstop: no runner in KV -> ask it once
@@ -308,10 +321,7 @@ async function getRunner(env, fresh = false, role = "a") {
       try { await env.STATE.put(KEYS[role].runner, JSON.stringify(r)); } catch {}
     }
   }
-  if (mems[role] !== m) return fresh || mems[role].kv !== binding ? r : mems[role].runner;
-  if (r && !sameRunner(m.runner, r)) observeWake(role, r.at);
-  mems[role] = { kv: env.__rawState || env.STATE, runner: r || null, at: Date.now() };
-  return mems[role].runner;
+  return r;
 }
 
 // TODO 376b M4 (agent review, 2026-12-14): every registration carries a random generation id (gen). Two runners are
@@ -1542,7 +1552,7 @@ async function handleRegister(request, env) {
     if (!old || (old.hash !== hash && (!Array.isArray(old.tools) || canonicalCatalog(old.tools) !== canonicalCatalog(b.tools)))) {
       const catalog = { hash, tools: b.tools, at: Date.now() };
       await env.STATE.put("tools", JSON.stringify(catalog));
-      if (env.AUTH_GUARD) catalogChanged(env,catalog);
+      catalogChanged(env,catalog);
       toolsSaved = true;
     }
   }
@@ -1798,8 +1808,11 @@ async function healthBody(env, detailed) {
 export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_session_minutes", "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN", "QUEUE_SHARE_MAX"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
-export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
-export function _primeSettings(v, kv = settingsMem.kv) { settingsMem = { kv, v: v || null, at: Date.now() }; }
+export function _resetSettings() { settingsReads.reset(); settingsMem = { v: undefined, at: 0 }; }
+export function _primeSettings(v, kv = settingsMem.kv) {
+  if (kv) settingsReads.invalidate(kv);
+  settingsMem = { kv, v: v || null, at: Date.now() };
+}
 // 3d: one bounded reconcile pass of the timed-access shadow (only while TIMED_SHADOW_MIRROR is "on")
 const TIMED_OAUTH_SETTLE_MS = 10 * 60 * 1000; // as the sign-in sweep (oauth.js): never judge a sign-in in its first minutes
 async function timedReconcile(env, now = Date.now()) {
@@ -1838,21 +1851,23 @@ async function runTimedReconcile(env, now) {
 export { timedReconcile as _timedReconcile }; // tests
 
 const independentPoll = Symbol('settings-independent runner poll');
+async function runtimeSettings(env) {
+  const before = settingsMem, kv = env.STATE;
+  if (before.kv === kv && before.v !== undefined && Date.now()-before.at < SETTINGS_TTL_MS) return before.v;
+  return settingsReads.read(env,SETTINGS_TTL_MS,()=>Promise.allSettled([
+    Promise.resolve().then(()=>kv.get('settings','json')),
+    bounded(recentSettings(env),1500),
+  ]), ([stored,recent],at) => {
+    const doc = stored.value, guard = recent.value;
+    const v = guard && (!doc?.updated_at || guard.updated_at >= doc.updated_at) ? guard : doc;
+    if (stored.status === 'fulfilled' && recent.status === 'fulfilled' && settingsMem === before)
+      settingsMem = {kv, v:v || null, at};
+    return v || null;
+  }, () => runtimeSettings(env), !!env.AUTH_GUARD).catch(()=>null);
+}
 async function withSettings(env) {
   if (!env.STATE || env[independentPoll]) return env;
-  let local = settingsMem;
-  if (local.kv !== env.STATE || local.v === undefined || Date.now() - local.at >= SETTINGS_TTL_MS) {
-    const before = local, started = Date.now();
-    const [stored, recent] = await Promise.all([
-      Promise.resolve().then(()=>env.STATE.get('settings','json')).catch(()=>before.kv===env.STATE ? before.v : null),
-      recentSettings(env).catch(()=>null),
-    ]);
-    const v = recent && (!stored?.updated_at || recent.updated_at >= stored.updated_at) ? recent : stored;
-    local = { kv:env.STATE, v:v || null, at:started };
-    if (settingsMem === before) settingsMem = local;
-    else if (settingsMem.kv === env.STATE) local = settingsMem; // save won the race
-  }
-  const s = local.v;
+  const s = await runtimeSettings(env);
   if (!s || !s.values) return env;
   const out = Object.create(env); // bindings and secrets stay on the prototype
   for (const k of SETTING_KEYS) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
@@ -1876,7 +1891,7 @@ export default {
       if (inboxOn(rawEnv) && [401,403].includes(response.status)) await unauthenticated(rawEnv,request,ctx,'pc_connect');
       return response;
     }
-    rawEnv = policyScope(rawEnv);
+    rawEnv = Object.assign(Object.create(policyScope(rawEnv)),{[readOwner]:{signal:request.signal,ctx}});
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
     // These routes use deployment bindings and their own fresh documents,
