@@ -19,7 +19,7 @@ test('event and admin text: remove MCP credentials and tunnel hosts, preserve or
 
 test('upload: successful bytes only; errors and redirects cannot supply caller text or response headers',async()=>{
   const body='{"test":"<b>private detail</b>"}\n';
-  const reasons={302:'unavailable',400:'bad_size',404:'bad_id',409:'conflict',410:'expired',413:'too_large',500:'unavailable'};
+  const reasons={302:'unavailable',400:'bad_request',404:'bad_id',409:'conflict',410:'expired',413:'too_large',500:'unavailable'};
   for (const status of [200,201,...Object.keys(reasons).map(Number)]) {
     const result=uploadResponse(new Response(body,{status,headers:{'content-type':'text/html',location:'https://test.invalid/'}}));
     assert.equal(result.headers.get('content-type'),'application/json');

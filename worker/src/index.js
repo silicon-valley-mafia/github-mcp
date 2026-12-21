@@ -1265,7 +1265,7 @@ export function uploadResponse(r) {
   // 304 cannot carry JSON. Never relay a redirect or its Location header.
   const status = r.status >= 400 && r.status <= 599 ? r.status : 502;
   // Status only: never copy runner error fields or infer identity from text.
-  const reason = ({400:'bad_size',401:'unauthorized',403:'forbidden',404:'bad_id',409:'conflict',410:'expired',413:'too_large',429:'rate_limited'})[r.status]
+  const reason = ({400:'bad_request',401:'unauthorized',403:'forbidden',404:'bad_id',409:'conflict',410:'expired',413:'too_large',429:'rate_limited'})[r.status]
     || (status >= 500 ? 'unavailable' : 'refused');
   return new Response(JSON.stringify({error,status,reason}), {status,headers});
 }
