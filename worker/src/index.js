@@ -1808,9 +1808,15 @@ async function healthBody(env, detailed) {
 export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_session_minutes", "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN", "QUEUE_SHARE_MAX"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
-export function _resetSettings() { settingsReads.reset(); settingsMem = { v: undefined, at: 0 }; }
+// A failed refresh never renews the memo. Keep the last successful document
+// separately, including a KV success while the settings guard was unavailable.
+let knownSettings = new WeakMap();
+export function _resetSettings() { settingsReads.reset(); knownSettings = new WeakMap(); settingsMem = { v: undefined, at: 0 }; }
 export function _primeSettings(v, kv = settingsMem.kv) {
-  if (kv) settingsReads.invalidate(kv);
+  if (kv) {
+    settingsReads.invalidate(kv);
+    knownSettings.set(kv,v || null);
+  }
   settingsMem = { kv, v: v || null, at: Date.now() };
 }
 // 3d: one bounded reconcile pass of the timed-access shadow (only while TIMED_SHADOW_MIRROR is "on")
@@ -1854,16 +1860,19 @@ const independentPoll = Symbol('settings-independent runner poll');
 async function runtimeSettings(env) {
   const before = settingsMem, kv = env.STATE;
   if (before.kv === kv && before.v !== undefined && Date.now()-before.at < SETTINGS_TTL_MS) return before.v;
+  const fallback = () => knownSettings.has(kv) ? knownSettings.get(kv) : before.kv === kv ? before.v : null;
   return settingsReads.read(env,SETTINGS_TTL_MS,()=>Promise.allSettled([
     Promise.resolve().then(()=>kv.get('settings','json')),
     bounded(recentSettings(env),1500),
   ]), ([stored,recent],at) => {
-    const doc = stored.value, guard = recent.value;
+    const doc = stored.status === 'fulfilled' ? stored.value : fallback();
+    const guard = recent.value;
     const v = guard && (!doc?.updated_at || guard.updated_at >= doc.updated_at) ? guard : doc;
+    if (stored.status === 'fulfilled' || guard) knownSettings.set(kv,v || null);
     if (stored.status === 'fulfilled' && recent.status === 'fulfilled' && settingsMem === before)
       settingsMem = {kv, v:v || null, at};
     return v || null;
-  }, () => runtimeSettings(env), !!env.AUTH_GUARD).catch(()=>null);
+  }, () => runtimeSettings(env), !!env.AUTH_GUARD).catch(fallback);
 }
 async function withSettings(env) {
   if (!env.STATE || env[independentPoll]) return env;
@@ -1891,7 +1900,9 @@ export default {
       if (inboxOn(rawEnv) && [401,403].includes(response.status)) await unauthenticated(rawEnv,request,ctx,'pc_connect');
       return response;
     }
-    rawEnv = Object.assign(Object.create(policyScope(rawEnv)),{[readOwner]:{signal:request.signal,ctx}});
+    rawEnv = policyScope(rawEnv);
+    // Unguarded deployments retain their request-local reads and lifetime.
+    if (rawEnv.AUTH_GUARD) rawEnv = Object.assign(Object.create(rawEnv),{[readOwner]:{ctx}});
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
     // These routes use deployment bindings and their own fresh documents,

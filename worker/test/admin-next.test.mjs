@@ -46,7 +46,7 @@ test('next HTML, CSP and immutable asset budgets', async () => {
     assert.ok(Buffer.byteLength(html) <= (signed ? 3000 : 4000));
     for (const asset of assets) {
       const url = '/admin/assets/' + asset.name.replace('.', `.${asset.hash}.`);
-      assert.ok(html.includes(url));
+      assert.equal(html.includes(url), signed || ['app.js','app.css'].includes(asset.name));
       const res = nextAsset(url);
       assert.match(res.headers.get('cache-control'), /immutable/);
       assert.equal(res.headers.get('x-content-type-options'), 'nosniff');
@@ -57,6 +57,6 @@ test('next HTML, CSP and immutable asset budgets', async () => {
   for (const { name, body } of assets) {
     const gz = gzipSync(body).length;
     console.log(name, Buffer.byteLength(body), 'bytes;', gz, 'gzip bytes');
-    assert.ok(name === 'app.js' ? gz <= 15000 && Buffer.byteLength(body) <= 45000 : Buffer.byteLength(body) <= 10000);
+    assert.ok(name.endsWith('.js') ? gz <= 15000 && Buffer.byteLength(body) <= 45000 : Buffer.byteLength(body) <= 10000, name);
   }
 });

@@ -53,11 +53,15 @@ export async function callPolicy(env, id, load) {
   if (usable(old)) return old.value;
   try {
     return await profileReads.read(env, POLICY_MS, async seal => {
-      // Start KV after the guard check so an outage never hands a late
-      // joiner a snapshot taken before it arrived. Do not memoize fallback.
+      // Observe rejection immediately even if the guard hangs. A solo read
+      // started after its caller arrived; a joined outage needs a new get
+      // after closing admission so every waiter has a fresh snapshot.
+      const first = load().then(snapshot => ({snapshot}), error => ({error}));
       const doc = await recentProfile(env);
-      if (!doc) seal();
-      return {snapshot:await load(), doc};
+      if (!doc && seal()) return {snapshot:await load(), doc};
+      const result = await first;
+      if ('error' in result) throw result.error;
+      return {snapshot:result.snapshot, doc};
     }, ({snapshot,doc},at) => resolvePolicy(raw,old,snapshot,doc,at),
     () => callPolicy(env,id,load), revisions.get(raw));
   } catch (error) {

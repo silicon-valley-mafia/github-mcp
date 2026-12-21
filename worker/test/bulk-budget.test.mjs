@@ -140,6 +140,61 @@ function barrier() {
   const wait=new Promise(resolve=>{release=resolve;});
   return {wait,release};
 }
+const owned=env=>({...env,[readOwner]:{ctx:{waitUntil(){}}}});
+
+for(const failure of ['throws','times out']) test(`bulk: last known settings survive when settings KV ${failure}`,async t=>{
+  const f=await fixture(t,'settings-fallback');
+  f.env.PROFILES='off';
+  f.db.set('settings',JSON.stringify({values:{PROFILES:'on',TOOL_LISTING:'prefix'}}));
+  _resetMemory();
+  const denied=async id=>assert.match((await f.rpc(id,'delete_branch',{owner:'o',repo:'r',branch:'b'})).content[0].text,/PERMISSION_DENIED/);
+  await denied(1);
+  f.advance(30000);
+  const get=f.env.STATE.get, timeout=globalThis.setTimeout;
+  let attempts=0;
+  f.env.STATE.get=async(k,o)=>{
+    if(k!=='settings')return get(k,o);
+    attempts++;
+    if(failure==='throws')throw Error('daily read limit');
+    return new Promise(()=>{});
+  };
+  if(failure==='times out')t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>timeout(fn,ms===30000?1:ms,...args));
+  await denied(2);
+  await denied(3);
+  assert.equal(attempts,2);
+  assert.equal(f.forwarded.length,0);
+});
+
+test('bulk: silent leader retained immediately, replaced after 2 seconds without abort',async t=>{
+  let now=10000, calls=0;
+  t.mock.method(Date,'now',()=>now);
+  const held=barrier(), jobs=[];
+  const env={AUTH_GUARD:{},STATE:{async get(){
+    if(++calls===1){await held.wait;return {hash:'late',tools:[]};}
+    return {hash:'fresh',tools:[]};
+  }},[readOwner]:{ctx:{waitUntil:p=>jobs.push(p)}}};
+  const leader=callCatalog(env);
+  try {
+    assert.equal(jobs.length,1);
+    now+=2000;
+    assert.equal((await callCatalog(owned(env))).hash,'fresh');
+    assert.equal(calls,2);
+  } finally { held.release(); }
+  await Promise.all(jobs);
+  assert.equal((await leader).hash,'fresh');
+  assert.equal((await callCatalog(env)).hash,'fresh');
+});
+
+test('bulk: normal profile KV starts before guard resolves and reads once',async t=>{
+  const f=await fixture(t,'parallel'), gate=barrier();
+  f.advance(5000);
+  f.env.AUTH_GUARD.get=()=>({fetch:async()=>{await gate.wait;return Response.json({has:false});}});
+  const id=await keyId(f.env.MCP_KEY), env=wrapState(owned(f.env));
+  const calls=Array.from({length:10},()=>loadProfilesForCall(env,id));
+  try { assert.equal(f.counts.get,1); } finally { gate.release(); }
+  await Promise.all(calls);
+  assert.equal(f.counts.get,1);
+});
 
 test('bulk: 100 cold requests share one get per hot key and one check per guard',async t=>{
   const f=await fixture(t,'single-flight');
@@ -164,7 +219,7 @@ test('bulk: 100 cold requests share one get per hot key and one check per guard'
 
 test('bulk: a real profile save fences a pending burst and all later calls',async t=>{
   const f=await fixture(t,'save'), held=barrier(), entered=barrier();
-  const env=wrapState(f.env), id=await keyId(f.env.MCP_KEY);
+  const env=wrapState(owned(f.env)), id=await keyId(f.env.MCP_KEY);
   const get=f.env.STATE.get;
   f.advance(5000);
   f.env.STATE.get=async(k,o)=>{
@@ -189,7 +244,7 @@ test('bulk: a real profile save fences a pending burst and all later calls',asyn
 });
 
 test('bulk: silent guard reads fresh KV for the burst, refuses rollback and retries',async t=>{
-  const f=await fixture(t,'silent'), env=wrapState(f.env), id=await keyId(f.env.MCP_KEY);
+  const f=await fixture(t,'silent'), env=wrapState(owned(f.env)), id=await keyId(f.env.MCP_KEY);
   const deadline=new AbortController();
   const timer=t.mock.method(AbortSignal,'timeout',()=>deadline.signal);
   const guard=f.env.AUTH_GUARD.get;
@@ -207,12 +262,12 @@ test('bulk: silent guard reads fresh KV for the burst, refuses rollback and retr
   f.db.set('profiles',JSON.stringify(next));
   deadline.abort();
   for(const doc of await Promise.all(pending))assert.equal(doc.connections[id].enabled,false);
-  assert.equal(f.counts.get,1);
+  assert.equal(f.counts.get,2); // speculative get plus one post-seal get
   timer.mock.restore();
   f.env.AUTH_GUARD.get=guard;
   f.db.set('profiles',old);
   await assert.rejects(read(),ProfilePending);
-  assert.equal(f.counts.get,2);
+  assert.equal(f.counts.get,3);
 });
 
 test('bulk: catalog and settings saves win against earlier completions',async t=>{
@@ -235,7 +290,7 @@ test('bulk: catalog and settings saves win against earlier completions',async t=
 });
 
 test('bulk: shared errors clear and an older flight cannot clear a newer generation',async()=>{
-  const env={STATE:{},AUTH_GUARD:{get(){throw Error('offline');}}};
+  const env=owned({STATE:{},AUTH_GUARD:{get(){throw Error('offline');}}});
   const held=barrier(), started=barrier(), next=barrier();
   let calls=0;
   const read=()=>callCatalog(env);
@@ -265,7 +320,7 @@ test('bulk: leader abort retains one bounded read for other callers',async()=>{
   let calls=0;
   const env={STATE:{async get(){calls++;await held.wait;return {hash:'one',tools:[]};}},AUTH_GUARD:{}};
   const leader=callCatalog({...env,[readOwner]:{signal:controller.signal,ctx:{waitUntil:p=>retained.push(p)}}});
-  const peer=callCatalog(env);
+  const peer=callCatalog(owned(env));
   controller.abort();
   held.release();
   assert.equal((await peer).hash,'one');
@@ -275,7 +330,7 @@ test('bulk: leader abort retains one bounded read for other callers',async()=>{
 });
 
 test('bulk: hung read times out, next call retries and late completion cannot publish',async()=>{
-  const reads=readFlights(),env={STATE:{}},held=barrier(),published=[];
+  const reads=readFlights(),env=owned({STATE:{}}),held=barrier(),published=[];
   const run=load=>reads.read(env,20,load,x=>published.push(x),()=>assert.fail());
   await assert.rejects(run(()=>held.wait),/timed out/);
   await run(async()=>'fresh');

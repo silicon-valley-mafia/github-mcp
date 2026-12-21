@@ -16,7 +16,10 @@ export function nextAsset(path) {
 
 export function nextPage(signedIn, mode, nonce, build = '') {
   const safeBuild = String(build).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll("'", '&#39;');
-  const [js, css] = assets;
+  const js = assets.find(asset => asset.name === 'app.js');
+  const css = assets.find(asset => asset.name === 'app.css');
+  const chunks = signedIn ? assets.filter(asset => asset.type === 'text/javascript' && asset !== js)
+    .map(asset => `data-${asset.name.split('.')[0]}="${url(asset)}"`).join(' ') : '';
   const required = mode === 'both' ? 'required' : '';
   const login = `<main class="login"><h1>Sign in to github-mcp</h1>
     <form method="post" class="card">
@@ -29,7 +32,7 @@ export function nextPage(signedIn, mode, nonce, build = '') {
     <meta name="robots" content="noindex"><title>github-mcp admin</title>
     <script nonce="${nonce}">try{const mode=localStorage.getItem("admin-theme");if(mode==="dark"||mode==="light")document.documentElement.dataset.theme=mode}catch{}</script>
     <link nonce="${nonce}" rel="stylesheet" href="${url(css)}">
-    <script nonce="${nonce}" type="module" src="${url(js)}"></script></head>
+    <script nonce="${nonce}" type="module" src="${url(js)}" ${chunks}></script></head>
     <body data-build="${signedIn ? safeBuild : ''}">${signedIn ? '<svg aria-hidden="true" width="0" height="0" hidden></svg><main></main>' : login}
     <noscript>Enable JavaScript to use this page.</noscript></body></html>`;
   return new Response(html, { headers: {
