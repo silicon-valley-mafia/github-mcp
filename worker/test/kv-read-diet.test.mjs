@@ -208,11 +208,11 @@ test('KV: unchanged text parses once across refills; 10 requests spaced 1 s apar
   assert.equal(f.objects.filter(x=>x==='doc_get').length,2);
 });
 
-test('KV: admin saver controls both runner hints without a settings KV read',async t=>{
+test('KV: both runner hints honor admin settings; missing cron record bootstraps from KV once',async t=>{
   const f=await rig(t);
   const {quotaStatus}=await import('../src/cf-quota.js');
   const {recentSettings}=await import('../src/cron-state.js');
-  const now=Date.parse('2026-12-21T12:00:00Z');
+  let now=Date.parse('2026-12-21T12:00:00Z');
   t.mock.method(Date,'now',()=>now);
   Object.assign(f.env,{CF_ANALYTICS_TOKEN:'fixture',MCP_GH_PAT:'fixture'});
   const headers={'x-runner-key':f.env.RUNNER_KEY};
@@ -238,6 +238,29 @@ test('KV: admin saver controls both runner hints without a settings KV read',asy
     assert.equal(tokens.headers.get('x-cf-quota-saver'),mode==='on'?'on':null);
     assert.deepEqual(f.reads,['extra_tokens']);
   }
+
+  // Reuse the 95% sample, but simulate a new isolate/binding with no DO record.
+  const cold={...f.env,STATE:{...f.env.STATE}};
+  f.storage.delete('cron:runtime_settings');
+  f.db.set('settings',JSON.stringify({values:{cf_quota_saver:'off'},updated_at:'2025-01-01T00:00:00Z'}));
+  const poll=async()=>{
+    const r=await worker.fetch(new Request('https://test.workers.dev/health',{
+      headers:{...headers,'x-runner-poll':'runner'}
+    }),cold,{waitUntil(){}});
+    assert.equal(r.status,200);return (await r.json()).cf_quota_saver;
+  };
+  f.reads.length=0;f.objects.length=0;
+  assert.equal(await poll(),undefined);
+  assert.deepEqual(f.reads,['runner','settings']);
+  assert.equal(await poll(),undefined);
+  assert.deepEqual(f.objects,['cron_read']);
+  now+=30000;
+  assert.equal(await poll(),undefined);
+  assert.deepEqual(f.reads,['runner','settings','runner','runner']);
+  await recentSettings(cold,{updated_at:new Date(now).toISOString(),values:{cf_quota_saver:'on'}});
+  now+=30000;
+  assert.equal(await poll(),true);
+  assert.equal(f.reads.filter(k=>k==='settings').length,1);
 });
 
 test('KV: a hanging guard that ignores cancellation falls back at the 1500 ms deadline',async t=>{

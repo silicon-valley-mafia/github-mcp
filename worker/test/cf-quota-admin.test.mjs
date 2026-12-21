@@ -67,3 +67,18 @@ test('quota saves log an admin event and queue snapshots only for changes', asyn
   assert.ok(!Object.hasOwn(primed.values,'cf_quota_saver'));
   assert.equal(primed.values.AUDIT,'off');
 });
+
+test('quota publication failure is logged and reported after KV save',async t=>{
+  const log=t.mock.method(console,'error',()=>{});
+  const store=new Map();
+  const env={__stateLocked:true,__afterLock:[],STATE:{
+    async get(k){return store.get(k)??null;},
+    async put(k,v){store.set(k,JSON.parse(v));},
+  },AUTH_GUARD:{idFromName:k=>k,get:()=>({fetch:async()=>new Response(null,{status:503})})}};
+  const result=await applySettings(env,values,'admin page',null,{quotaOnly:true,defer:true});
+  assert.equal(result.saved,true);
+  assert.match(result.error,/Settings saved to KV, but publishing runtime settings failed/);
+  assert.deepEqual(store.get('settings').values,values);
+  assert.equal(result.snapshot,'pending');
+  assert.deepEqual(log.mock.calls[0].arguments,[result.error]);
+});
