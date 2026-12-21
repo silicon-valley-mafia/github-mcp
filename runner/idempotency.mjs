@@ -16,7 +16,7 @@ export const ARG_SCHEMA = {
   type: "string",
   description:
     "Optional. Any unique string (e.g. a UUID) for this exact write. If you repeat the call with the same key and the " +
-    "same arguments (for example after a timeout), the first result is returned and nothing is written twice.",
+    "same arguments, protection is process-local (default 24 hours, 2,000 entries). Handover, restart, expiry or eviction loses it; check the destination before retrying.",
 };
 
 // Canonical JSON (sorted keys) so the same arguments always hash the same.
@@ -34,7 +34,7 @@ export function isWriteTool(name) {
 // Adds the optional idempotency_key property to every write tool's input schema (reads are unchanged).
 export function addKeyToSchemas(tools) {
   return (tools || []).map((t) => {
-    if (!t || !isWriteTool(t.name) || !t.inputSchema || t.inputSchema.type !== "object") return t;
+    if (!t || (!isWriteTool(t.name) && t.name !== 'download_folder') || !t.inputSchema || t.inputSchema.type !== "object") return t;
     const props = t.inputSchema.properties || {};
     if (props[ARG]) return t;
     return { ...t, inputSchema: { ...t.inputSchema, properties: { ...props, [ARG]: ARG_SCHEMA } } };

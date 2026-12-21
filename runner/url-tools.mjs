@@ -272,8 +272,8 @@ export function makeUrlTools({ gh, fetchImpl = guardedFetch, io = fs, inventory 
       if(!plan.split) return {path:f.path,bytes};
       return {path:f.path,length:f.length,git:partIdentity(bytes),sha256:hash(bytes),loadBytes:()=>readRange(job,f.offset,f.length)};
     });
+    if(digest.digest('hex')!==job.sha256) throw Error('staged digest mismatch before publication');
     if (plan.sha_file) files.push({path:plan.sha_file, bytes:checksum(t.path.split('/').pop(),job.sha256,files)});
-    if(plan.sha_file) files.push({path:plan.sha_file,bytes:Buffer.from(`${job.sha256}  ${t.path.split('/').pop()}\n`)});
     job.step='saving';
     const r=await commit(withModePreserve(gh),{owner:t.owner,repo:t.repo,branch:t.branch,message:base,
       build:async head=>{

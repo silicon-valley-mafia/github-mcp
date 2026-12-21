@@ -231,12 +231,12 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const t = now();
     for (const [k, v] of cache) if (t - v.at >= CACHE_TTL_MS) cache.delete(k);
     if ((result.total || 0) > CACHE_MAX_BYTES) return; // too big to keep: the next slice reads it again
+    cache.set(key, { at: t, result });
     trimCache();
   }
   const cacheBytes = () => [...cache.values()].reduce((n,v)=>n+(v.result.total||0)+(v.result.zip?.length||0),0);
   function trimCache() {
     while (cache.size > CACHE_MAX || cacheBytes() > CACHE_MAX_BYTES) cache.delete(cache.keys().next().value);
-    while (cache.size > CACHE_MAX || (cache.size > 1 && bytes() > CACHE_MAX_BYTES)) cache.delete(cache.keys().next().value);
   }
   async function collect(a, commit, folder) {
     for (const [k, v] of cache) if (now() - v.at >= CACHE_TTL_MS) cache.delete(k); // G20
