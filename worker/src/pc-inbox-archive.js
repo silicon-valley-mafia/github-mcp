@@ -132,12 +132,12 @@ function client(fetchImpl) {
     requireOk(++requests<=40,archiveCodes.request_budget);
     const response=await fetchImpl('https://api.github.com'+path,{
       method:body ? (path.startsWith('/app/') || path.endsWith('/git/blobs')?'POST':'PUT') : 'GET',
-      redirect:'error',signal:AbortSignal.timeout(10000),
+      redirect:'manual',signal:AbortSignal.timeout(10000),
       headers:{authorization:`Bearer ${token}`,'user-agent':'pc-inbox-archive',
         accept:'application/vnd.github+json','content-type':'application/json'},
       body:body ? JSON.stringify(body) : undefined
     });
-    if (allow.includes(response.status)) { await response.body?.cancel(); return null; }
+    if (!(response.status>=300 && response.status<400) && allow.includes(response.status)) { await response.body?.cancel(); return null; }
     if (!response.ok) {
       await response.body?.cancel();
       const seconds=Number(response.headers.get('retry-after'));
