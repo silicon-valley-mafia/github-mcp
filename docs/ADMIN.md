@@ -119,6 +119,10 @@ when an agent misbehaves and you are not sure which key it uses.
 
 ## Usage
 
+**Cloudflare daily quota** on `/admin/usage` shows saver state (off, armed or active), the Worker request threshold and both alert levels. The 8 UTC days (today plus the previous 7) show each counter as a percentage of its daily limit, independent of the runner date filter. Scroll tables sideways on phones; expand the script breakdown for counts. A dash means missing data, not zero. Without analytics, check the Account Analytics:Read setup hint.
+
+Follow **Edit quota settings** to `/admin/server#cf-settings`. Choose **On**, **Off** or **Use repository variable** (`CF_QUOTA_SAVER`, default off). Explicit choices override the deployment. Set the Worker threshold (50–99%, default 90%) and info, warning levels (two increasing whole percentages from 1 to 100, default `50,80`). **Save quota settings** updates the existing settings document without changing repository variables or requiring a deploy.
+
 **Own page since Worker 0.35.0:** `/admin/usage` (tab **Usage statistics** at the top of the admin page; same login,
 so a logged-in browser goes straight in). Opening it loads the last 7 days once; the settings page no longer shows usage.
 
@@ -852,6 +856,7 @@ GitHub instead:
 | Endpoint | Does |
 |---|---|
 | `GET /admin/api/state` | connections (each row with `history`: earlier versions, newest first), login mode, listed tools, events |
+| `POST /admin/api/quota-settings` | Save `cf_quota_saver` (empty inherits), `cf_quota_saver_percent`, `cf_quota_alert_percents` together as strings. |
 | `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
 | `GET /admin/api/suggest` | choices for the list fields: `repos` (+ `repos_error`), `workflows`, `tokens`, `tools`, `branches`, `paths`, `api`; reads only (one GitHub call per 5 min) |
 | `POST /admin/api/test` | `{id, tool, args:{owner, repo, branch, path}, profile?}` -> `{allowed, effect, code, reason}`; writes nothing |
