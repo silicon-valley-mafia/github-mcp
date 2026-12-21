@@ -43,7 +43,8 @@ async function scan(page) {
 async function exercise(browser, width, height, colorScheme) {
   const server = await startAdmin();
   await seedQuota(server.env);
-  const page = await browser.newPage({ viewport: {width,height}, colorScheme });
+  const context = await browser.newContext({ viewport: {width,height}, colorScheme });
+  const page = await context.newPage();
   page.setDefaultTimeout(8000);
   const errors = [], seen = new Set(), clicked = new Set();
   const key = el => `${location.pathname}${document.querySelector('form') ? ':login' : ''} :: ${el.getAttribute('href') || el.name || el.textContent.trim()}`;
@@ -436,6 +437,7 @@ async function exercise(browser, width, height, colorScheme) {
         // Capture the real classic serialization without letting it change the fixture.
         const classicPage = await page.context().newPage();
         classicPage.setDefaultTimeout(8000);
+        classicPage.on('dialog', dialog => dialog.accept());
         const saveURL = server.base + '/admin/api/connection';
         const isSave = req => req.url() === saveURL && req.method() === 'POST';
         let classicBytes;
@@ -520,7 +522,7 @@ async function exercise(browser, width, height, colorScheme) {
     throw error;
   } finally {
     await writeFile(join(out,'report.json'),JSON.stringify(report,null,2));
-    await page.close();
+    await context.close();
     server.close();
   }
 }
