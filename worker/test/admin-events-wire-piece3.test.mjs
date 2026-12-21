@@ -138,7 +138,8 @@ const addDown = (env) => blockObj(env, (b) => b.op === "ev" && b.args && b.args.
 const control = (env, body) => worker.fetch(new Request("https://x.workers.dev/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY }, body: JSON.stringify(body) }), env, ctx);
 const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
 // Approval-only metadata exemptions and bounded, read-only grant seeding. Keep the whole guard pinned.
-const AUTH_GUARD_SHA256 = '77cb863cc3cbd463615cb575d8a2ceb990e0d005893324c2e2c6ce882dfd90c6';
+// S4c-05: authorize GET window and seeding approved DCR IDs alongside URL clients.
+const AUTH_GUARD_SHA256 = '8c2f2d755edd0fb4fefa9e3996d912bfd23655a536ef982b74442e9ded4da6e0';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 

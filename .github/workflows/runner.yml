@@ -55,6 +55,7 @@ jobs:
       RUNNER_ROLE: ${{ inputs.role == 'b' && 'b' || 'a' }}
       # Repositories the custom tools may touch: repository variable ALLOWED_OWNERS, else this repo's owner.
       ALLOWED_OWNERS: ${{ vars.ALLOWED_OWNERS || github.repository_owner }}
+      RUNNER_MCP_MAX_BYTES: ${{ vars.RUNNER_MCP_MAX_BYTES }}
       # Call queue (TODO #77): off unless QUEUE=on. Numbers are provisional (TODO #84); unset = built-in defaults.
       QUEUE: ${{ inputs.queue || vars.QUEUE || 'off' }}
       QUEUE_CONCURRENCY: ${{ vars.QUEUE_CONCURRENCY }}

@@ -1,5 +1,6 @@
 # Authentication
 
+**Authorization page limits.** GET `/oauth/authorize` allows 60 requests for unapproved clients per caller address (IPv6 /64) in a rolling 10 minutes, then returns 429. This light in-memory guard holds 2,048 address windows per guard instance; eviction or restart resets a window. Known approved URL and registered clients bypass this check without consuming slots. The guard keeps the latest 100 approved client digests for 30 days, including grant seeding and successful refresh. Metadata fetch and password limits remain independent. Basic credentials must contain a colon between client ID and secret; otherwise token and revoke return 401.
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 What this file is for: how clients prove who they are (API key header or OAuth sign-in), which secrets exist, and

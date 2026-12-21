@@ -55,7 +55,7 @@ async function run(sid, args) {
   return j;
 }
 const infra=[];
-const note=message=>{infra.push(message);console.warn(message);};
+const note=message=>{infra.push(message);console.warn(`::warning title=Git E2E setup::${message}`);};
 const setupTool=(name,args)=>setupCall(name,()=>tool(name,args),{note});
 const api=async args=>json(await setupTool('github_api',args));
 async function createTemporary(name) {

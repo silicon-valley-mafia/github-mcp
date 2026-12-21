@@ -386,6 +386,13 @@ test("presets API: save / replace / delete, kept with the profiles across admin 
   const env = setup();
   let cookie = await loggedIn(env);
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "x", fields: {} } })).r.status, 401, "needs a session");
+  for (const name of ['__proto__','constructor','prototype','toString','valueOf','hasOwnProperty']) {
+    for (const action of ['save','delete']) {
+      const result = await call(env,'/admin/api/presets',{body:{action,name,fields:{}},cookie});
+      assert.equal(result.r.status,400,name);
+      assert.equal(result.d.error,'reserved preset name');
+    }
+  }
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "", fields: {} }, cookie })).r.status, 400);
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "a<b", fields: {} }, cookie })).r.status, 400);
   assert.equal((await call(env, "/admin/api/presets", { body: { action: "save", name: "Risk 5: Full access", fields: {} }, cookie })).r.status, 400, "built-in name");
