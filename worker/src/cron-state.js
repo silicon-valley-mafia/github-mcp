@@ -8,7 +8,46 @@ async function rpc(env,op,key,value) {
   if(!r.ok) throw Error('cron state unavailable');
   return r.json();
 }
+// Only a content digest and write time cross isolates. Reserve before KV I/O;
+// confirm afterwards so a failed put never suppresses retries indefinitely.
+const localStatus = new WeakMap();
+function statusDecision(prev, digest, at) {
+  if (prev?.confirmed && prev.digest === digest) return 'same';
+  return prev && at - prev.at < 60000 ? 'defer' : 'write';
+}
+export async function tokenStatusGate(env, content, at) {
+  const hash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(content));
+  const digest = btoa(String.fromCharCode(...new Uint8Array(hash)));
+  if (env.AUTH_GUARD) {
+    const {decision, stamp} = await rpc(env, 'cron_token_claim', digest);
+    return {decision, confirm: () => rpc(env, 'cron_token_confirm', digest, stamp)};
+  }
+  // Single-isolate installs: scope to the binding, not a per-request proxy.
+  const kv = env.__rawState || env.STATE;
+  const decision = statusDecision(localStatus.get(kv), digest, at);
+  const entry = {digest, at};
+  if (decision === 'write') localStatus.set(kv, entry);
+  return {decision, confirm: () => { entry.confirmed = true; }};
+}
+
 export async function cronOperation(state,b) {
+  if (b.op === 'cron_token_claim' || b.op === 'cron_token_confirm') {
+    const key = 'cron:token_status';
+    const digest = b.key;
+    if (typeof digest !== 'string' || digest.length !== 44) return Response.json({}, {status:400});
+    return state.blockConcurrencyWhile(async () => {
+      const prev = await state.storage.get(key);
+      if (b.op === 'cron_token_confirm') {
+        if (prev?.digest === digest && prev.at === b.value)
+          await state.storage.put(key, {...prev, confirmed:true});
+        return Response.json({ok:true});
+      }
+      const stamp = Date.now();
+      const decision = statusDecision(prev, digest, stamp);
+      if (decision === 'write') await state.storage.put(key, {digest, at:stamp});
+      return Response.json({decision, stamp});
+    });
+  }
   if(!['cron_read','cron_write','cron_dirty','cron_ack'].includes(b.op)) return null;
   const store=state.storage;
   if(b.op==='cron_dirty'||b.op==='cron_ack') {

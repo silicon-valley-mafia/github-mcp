@@ -1817,6 +1817,7 @@ export default {
         let b;
         try { b = JSON.parse(txt); } catch { return json({ error: "bad json" }, 400); }
         const r = await saveRunnerStatus(env, b);
+        if (r.deferred) return json(r, 202);
         return r.error ? json({ error: r.error }, r.status) : json(r);
       }
       // #187 connect App: the runner reports installations (no tokens) and pulls the approval list.
