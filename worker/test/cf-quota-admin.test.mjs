@@ -39,6 +39,8 @@ test('custom alerts use measurements; stale samples cannot enable saving', async
 
 test('quota saves log an admin event and queue snapshots only for changes', async () => {
   const writes = [];
+  // Background event archiving is independent of the settings transaction.
+  const saveWrites = () => writes.filter(k => ['settings','admin',SNAPSHOT_KEY].includes(k));
   const store = new Map([['settings',{values:{AUDIT:'off'}}], ['admin',{log:[]}]]);
   const env = {__stateLocked:true, __afterLock:[], STATE:{
     async get(k) { return structuredClone(store.get(k) ?? null); },
@@ -49,7 +51,7 @@ test('quota saves log an admin event and queue snapshots only for changes', asyn
   assert.ok((await save({...values,cf_quota_saver_percent:'49'})).error);
   assert.deepEqual(writes,[]);
   assert.equal((await save(values)).snapshot,'queued');
-  assert.deepEqual(writes,['settings','admin',SNAPSHOT_KEY]);
+  assert.deepEqual(saveWrites(),['settings','admin',SNAPSHOT_KEY]);
   assert.deepEqual(store.get('settings'),primed);
   assert.deepEqual(primed.values,{AUDIT:'off',...values});
   const log = store.get('admin').log;
@@ -60,7 +62,7 @@ test('quota saves log an admin event and queue snapshots only for changes', asyn
   assert.deepEqual(env.__afterLock,[snapshotTick]);
   writes.length=0;
   assert.equal((await save(values)).snapshot,'unchanged');
-  assert.deepEqual(writes,['settings','admin']);
+  assert.deepEqual(saveWrites(),['settings','admin']);
   assert.equal((await save({...values,cf_quota_saver:''})).snapshot,'queued');
   assert.ok(!Object.hasOwn(primed.values,'cf_quota_saver'));
   assert.equal(primed.values.AUDIT,'off');
