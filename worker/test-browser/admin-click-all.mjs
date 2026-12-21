@@ -279,10 +279,31 @@ const openLogged = async (path, retry = true) => {
     if (!ok) { if (!retry) return false; await restart("could not open " + path + " logged in"); return openLogged(path, false); }
   }
   loggedIn = true;
+  if (path === '/admin/usage' || path === '/admin/all') {
+    await page.locator('#cfTrend').waitFor({state:'visible', timeout:8000});
+    const filled = await page.locator('#cfquota').evaluate(card => {
+      const rows = [...card.querySelectorAll('.quota-scroll:first-of-type table tr')];
+      const has = (label, value) => rows.some(row => row.cells[0]?.innerText.trim() === label && row.cells[1]?.innerText.trim() === value);
+      return has('Worker requests', '85.00%') && has('SQLite rows written', 'unsupported') &&
+        /Saver (armed|active|off) · Worker threshold [0-9]+%/.test(card.innerText);
+    });
+    if (!filled) throw Error('Missing quota measurement, unsupported counter or saver state on '+path);
+    const trend = page.locator('#cfTrend');
+    const text = await trend.textContent();
+    if (await trend.locator('tbody td').count() !== 64 || !text.includes('85.00%') || !text.includes('unsupported'))
+      throw Error('Expected 8 UTC days for each quota counter, including high and unsupported usage');
+    const summary = page.locator('#cfquota summary');
+    await summary.click();
+    if (!(await page.locator('#cfquota details table').textContent()).includes('fixture-worker')) throw Error('Missing quota script history');
+    if (await page.locator('.quota-card').evaluate(el => el.scrollWidth > el.clientWidth + 1)) throw Error('Quota card overflow');
+    await summary.click();
+  }
   await settle(3000);
   return true;
 };
 const valueFor = (c) => {
+  if (c.id === 'cf_quota_saver_percent') return '88';
+  if (c.id === 'cf_quota_alert_percents') return '45,75';
   const hint = `${c.id} ${c.name} ${c.placeholder} ${c.label} ${c.aria_label}`.toLowerCase();
   if (c.type !== "password" && /rule/.test(`${c.id} ${c.name}`.toLowerCase())) return "me/site = main";
   if (c.type !== "password" && /group/.test(`${c.id} ${c.name}`.toLowerCase())) return "team = main, reserve";
@@ -578,6 +599,7 @@ async function viewPass() {
       views.push(v);
       try {
         v.opened = await openLogged(p);
+        if (!v.opened && (p === '/admin/all' || p === '/admin/usage')) throw Error('Could not open quota view');
         if (!v.opened) { v.error = "could not open the page logged in"; continue; }
         where = `${p} (${vp.name}, ${theme})`;
         Object.assign(v, await page.evaluate(measure, { maxWide: 8, maxContrast: 12, maxNodes: 4000 }));
@@ -585,7 +607,10 @@ async function viewPass() {
         const file = `${p.replace(/^\//, "").replace(/\//g, "-")}-${vp.name}-${theme}.jpg`;
         const okShot = await safeShot(file, { fullPage: true, type: "jpeg", quality: 60 });
         v.screenshot = okShot ? "shots/" + file : "(withheld: a made-up secret was visible)";
-      } catch (e) { v.error = String(e.message).split("\n")[0].slice(0, 200); }
+      } catch (e) {
+        if (!v.opened && (p === '/admin/all' || p === '/admin/usage')) throw Error(p+' '+vp.name+' '+theme+': '+e.message);
+        v.error = String(e.message).split("\n")[0].slice(0, 200);
+      }
     }
   }
   await page.setViewportSize({ width: 1400, height: 900 }); await page.emulateMedia({ colorScheme: null });

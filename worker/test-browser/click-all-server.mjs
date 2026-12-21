@@ -49,7 +49,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const kv = { async get(k, t) { const v = m.get(k); return v === undefined ? null : t === "json" ? JSON.parse(v) : v; },
     async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };
   W._resetMemory(); W._resetSettings();
-  const env = { MCP_KEY: KEYS.join(","), RUNNER_KEY: CANARY.runner_key, GH_REPO: "o/github-mcp", MCP_GH_PAT: CANARY.main_pat,
+  const env = { MCP_KEY: KEYS.join(","), CF_ANALYTICS_TOKEN: 'stub', CF_ANALYTICS_ACCOUNT: 'fixture', CF_QUOTA_SAVER: 'on', RUNNER_KEY: CANARY.runner_key, GH_REPO: "o/github-mcp", MCP_GH_PAT: CANARY.main_pat,
     ADMIN_MASTER_PASSWORD: CANARY.master_password, AUDIT: "off", PROFILE_SNAPSHOTS: "off", STATE: kv };
   const ctx = { waitUntil(p) { Promise.resolve(p).catch(() => {}); } };
 
@@ -154,6 +154,21 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
   const evFiles = new Map([["events/2026/W01.jsonl", Array.from({ length: 120 }, (_, i) => JSON.stringify({ at: new Date(Date.UTC(2026, 0, 1, 0, i)).toISOString(), text: "old event " + i, seq: i + 1 })).join("\n") + "\n"]]);
   const J = (code, obj, headers = {}) => new Response(JSON.stringify(obj), { status: code, headers: { "content-type": "application/json", ...headers } });
   const stub = async (u, init) => {
+    // Feed the real quotaStatus reader, never Cloudflare or a live log repository.
+    if ((init?.method || 'GET') === 'GET') {
+      if (u === 'https://api.github.com/repos/o/github-mcp/actions/variables/LOG_KEEP_REPO') return J(200,{value:'o/quota-fixture'});
+      if (u === 'https://api.github.com/repos/o/quota-fixture') return J(200,{private:true,visibility:'private',full_name:'o/quota-fixture'});
+      if (u.startsWith('https://api.github.com/repos/o/quota-fixture/contents/usage/cloudflare/')) {
+        const now = Date.now();
+        const days = Array.from({length:8}, (_,i) => {
+          const at = now - i * 86400000;
+          const used = {workers:85000-i*5000,reads:40000,writes:200,deletes:0,lists:1,objects:123,rowsRead:456};
+          return {date:new Date(at).toISOString().slice(0,10),at,used,unsupported:['rowsWritten'],scripts:[{name:'fixture-worker',used}]};
+        });
+        const json = JSON.stringify({days});
+        return J(200,{type:'file',sha:'a'.repeat(40),size:json.length,content:btoa(json)});
+      }
+    }
     const method = (init && init.method) || "GET";
     const hdr = (n) => { const h = init && init.headers; if (!h) return ""; return String((typeof h.get === "function" ? h.get(n) : h[n] || h[n.toLowerCase()] || h[n[0].toUpperCase() + n.slice(1)]) || ""); };
     if (u.includes("/actions/workflows/") && u.includes("/runs")) return J(200, { workflow_runs: [] });

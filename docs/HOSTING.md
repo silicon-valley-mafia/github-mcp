@@ -218,7 +218,7 @@ GitHub variables are separate writes. The Worker retains the previous view throu
 
 ## Cloudflare Free: daily quotas and background inventory
 
-Account-wide, **00:00 UTC** reset. Admin → Usage → **Cloudflare daily quota** shows used / limit, percentage and projected end of day (ceiling of usage × 86,400 / elapsed UTC seconds at sample time). These are adaptive analytics estimates, not a billing ledger. The existing Status alerts show 50% and 80% levels based on measured use, not projection. The sampler logs threshold crossings. No new alert transport.
+Account-wide, **00:00 UTC** reset. Admin → Usage → **Cloudflare daily quota** shows used / limit, percentage and projected end of day (ceiling of usage × 86,400 / elapsed UTC seconds at sample time). These are adaptive analytics estimates, not a billing ledger. The existing Status alerts show 50% and 80% levels by default (table below) based on measured use, not projection. The sampler logs threshold crossings. No new alert transport.
 
 | Resource | Free per UTC day | 50% | 80% |
 |---|---:|---:|---:|
@@ -239,7 +239,9 @@ Before installing either Worker binding, deploy checks **Account Analytics:Read*
 
 The existing Worker GitHub identity needs Variables read on the deployment repo and Contents read/write on its same-owner private `LOG_KEEP_REPO`. The live pointer is resolved again before writing `usage/cloudflare/YYYY-MM-DD.json` on the default branch. Each file holds at most 8 daily entries, capped at 300,000 bytes. It is updated in place, not appended per call. No KV counters, new cron, or monitoring-only Actions schedule. Admin and saver reads use a 5-minute isolate cache. The existing runner remains responsible for regular tool rollups.
 
-`CF_QUOTA_SAVER=on` (repository variable; deploy to apply, **off by default**) activates only for today's measured Worker requests ≥90,000, with sample age ≤60 minutes. The signal travels on existing authenticated polls. It slows normal replacement checks from 60 to 180 seconds, audit heartbeats from every 5 to every 15 minutes by default, and skips alternate healthy periodic storage checks. Initial checks, explicit checks, pending recovery, warnings, handovers, local supervision, token removals and installation approval polling keep their normal cadence. The runner timer hint expires within 180 seconds or at UTC midnight; the health loop refreshes on its next check. No user tool requests are blocked by saver mode.
+Under **Server → Cloudflare quota settings**, save `cf_quota_saver` (on/off), `cf_quota_saver_percent` (50–99, default 90) and `cf_quota_alert_percents` (two increasing integer percentages from 1 to 100, default `50,80`). The admin switch wins, including explicit off. Choose **Use repository variable** to inherit `CF_QUOTA_SAVER` (deploy variable changes to apply; **off by default**). Saving writes the existing settings document once, without a deploy. Usage shows 8 UTC days from the cron snapshot, not an extra GraphQL query.
+
+When enabled, the saver activates only when today's measured Worker requests reach the configured threshold (default 90,000), with sample age ≤60 minutes. The signal travels on existing authenticated polls. It slows normal replacement checks from 60 to 180 seconds, audit heartbeats from every 5 to every 15 minutes by default, and skips alternate healthy periodic storage checks. Initial checks, explicit checks, pending recovery, warnings, handovers, local supervision, token removals and installation approval polling keep their normal cadence. The runner timer hint expires within 180 seconds or at UTC midnight; the health loop refreshes on its next check. No user tool requests are blocked by saver mode.
 
 ### Planning inventory (2026-12-21)
 
