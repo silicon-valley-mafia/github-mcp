@@ -159,7 +159,10 @@ test("withTokenChoice auto: blocked owner token -> user-scoped call refused befo
   assert.equal(seen.length, 0, "nothing sent");
   const m = JSON.parse(r1.body);
   assert.equal(m.result.isError, true);
-  assert.match(m.result.content[0].text, /RATE_LIMITED: get_me .* Nothing was read or changed\.$/);
+  const [message, hint] = m.result.content[0].text.split('\n');
+  assert.match(message, /RATE_LIMITED: get_me .* Nothing was read or changed\.$/);
+  const seconds = JSON.parse(hint).retry_after_s;
+  assert.ok(Number.isInteger(seconds) && seconds >= 1 && seconds <= 120);
   assert.equal(stats.refused, 1);
   await call("list_commits", { owner: "alice", repo: "r" });
   assert.equal(seen.length, 1, "a normal call still goes through");

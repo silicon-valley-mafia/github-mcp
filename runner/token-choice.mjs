@@ -1,3 +1,4 @@
+import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
 // custom GitHub MCP - per-call token choice (TODO #152).
 // Every tool that talks to GitHub accepts an optional `token` argument:
 //   auto    (default) the server picks: the main token (MCP_GH_PAT) until it runs low, then the reserve (#103).
@@ -111,10 +112,10 @@ export function withTokenChoice(httpHandler, pool = null, stats = { user: 0, res
     const given = args && Object.prototype.hasOwnProperty.call(args, TOKEN_ARG) ? args[TOKEN_ARG] : undefined;
     if (!p) return httpHandler(replay(raw), res);
     const tool = String(p.name || "");
-    const toolErr = (text) => {
+    const toolErr = (text, seconds) => {
       stats.refused++;
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id ?? null, result: { isError: true, content: [{ type: "text", text }] } }));
+      res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', ...retryHeaders(seconds) });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id ?? null, result: { isError: true, content: [{ type: 'text', text: retryText(text, seconds) }] } }));
     };
     const r = resolveChoice(given, pin);
     if (r.error) return toolErr(`${tool}: ${r.error}. Nothing was read or changed.`);
@@ -128,7 +129,11 @@ export function withTokenChoice(httpHandler, pool = null, stats = { user: 0, res
     }
     if (!NO_TOKEN_TOOLS.has(tool)) {
       const prob = choiceProblem(r.choice, tool, args || {}, pool);
-      if (prob) return toolErr(`${prob} Nothing was read or changed.`);
+      if (prob) {
+        const reset = Date.parse(/until (\d{4}-[\dT:.-]+Z)/.exec(prob)?.[1]);
+        const seconds = prob.startsWith('RATE_LIMITED:') ? retrySeconds(Number.isFinite(reset) ? reset - Date.now() : 3600000) : undefined;
+        return toolErr(`${prob} Nothing was read or changed.`, seconds);
+      }
       if (r.choice !== "auto") stats[r.choice]++;
     }
     let body = raw;
