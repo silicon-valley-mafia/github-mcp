@@ -148,3 +148,72 @@ test('A-06: wait_s=0 retains in-flight work through save cleanup, including fail
     assert.deepEqual(fs.readdirSync(dir),[]);assert.equal((await api.tools.fetch_url({download_id:r.download_id})).status,fail?'failed':'done');
   }
 });
+
+test('PR 547, line 500 and path 599 are not HTTP statuses; ref conflicts still retry', async () => {
+  const run = text => makeCallOfficial(async()=>Response.json(reply(text,true)))('local','fixture',msg('merge_pull_request'));
+  for(const text of ['PUT https://api.github.com/repos/o/r/pulls/547/merge: 405 Pull Request is not mergeable',
+    '422 Validation Failed at line 500','GET https://api.github.com/repos/o/r/contents/599: 404 Not Found',
+    'Reference cannot be updated: 422 Validation Failed at line 547']) {
+    const r=await run(text); assert.equal(r.result.isError,true);assert.equal(r.result._meta?.outcome_unknown,undefined);
+    const ref=await callWithRefRetry(async()=>reply(text,true),msg('push_files'));
+    assert.equal(ref.result._meta?.outcome_unknown,undefined);
+  }
+  for(const text of ['HTTP 503','GitHub API 500','502 Bad Gateway','PUT https://api.github.com/repos/o/r: 504 Upstream failed']) {
+    assert.equal((await run(text)).result._meta.outcome_unknown,true);
+  }
+  let calls=0;
+  const result=await callWithRefRetry(async()=>++calls===1?reply('refs/heads/pr-547: Update is not a fast forward',true):reply('done'),msg('push_files'),{tries:2,sleep:async()=>{},stats:{retried:0,recovered:0}});
+  assert.equal(calls,2);assert.equal(result.result.isError,false);
+});
+
+test('hosted writes: expire without replay, renew on explicit same-key retry; 401/403 are definite',async()=>{
+  for(const status of [400,404,401,403]) {
+    const sent=[];let handshakes=0;
+    const remote=makeRemote({token:'fixture',fetchImpl:async(url,init)=>{
+      const m=JSON.parse(init.body);
+      if(m.method==='initialize')return Response.json({jsonrpc:'2.0',id:m.id,result:{}},{headers:{'mcp-session-id':'s'+(++handshakes)}});
+      if(m.method==='notifications/initialized')return new Response(null,{status:202});
+      sent.push(init.headers['mcp-session-id']);
+      if(sent.length===1)return new Response(status===400?'Invalid session ID':'Session not found',{status});
+      return Response.json(reply('posted'));
+    }});
+    const call=keyed({remote},'add_issue_comment');
+    const r=await call();assert.equal(r.isError,true);assert.equal(r._meta?.outcome_unknown,undefined);
+    const expired=status===400||status===404;
+    assert.match(r.content[0].text,expired?/session expired.*nothing was sent again.*retry/i:new RegExp('refused the token.*'+status));
+    assert.deepEqual(sent,['s1']);assert.equal(handshakes,1);
+    assert.equal((await call()).isError,false);assert.deepEqual(sent,['s1',expired?'s2':'s1']);
+  }
+});
+
+test('first-page overflow: numbered and cursor resumes deliver whole items once, no exploratory fetch',async()=>{
+  for(const cursor of [false,true]) {
+    const tool={name:cursor?'list_issues':'list_commits',inputSchema:{properties:{perPage:{},...(cursor?{after:{}}:{page:{}})}}};
+    const rows=Array.from({length:5},(_,id)=>({id,body:'x'.repeat(4300)}));
+    const start=cursor?{after:'before'}:{page:3};let calls=0;
+    const call=async a=>{
+      calls++;assert.equal(a.page_offset,undefined);assert.equal(a.perPage,6);
+      assert.equal(cursor?a.after:a.page,cursor?'before':3);
+      const v=cursor?{issues:rows,pageInfo:{hasNextPage:false,endCursor:'last'}}:rows;
+      return {...reply(v),result:{...reply(v).result,structuredContent:v}};
+    };
+    const seen=[];let args={...start,all_pages:true,perPage:6};
+    for(const n of [2,2,1]){
+      const r=await autoPage({tool,args,call,cfg:{timeMs:40000},maxChars:10000});
+      assert.ok(r.result.content[0].text.length<=10000);
+      const v=parse(r);assert.deepEqual(v,r.result.structuredContent);
+      const meta=v._auto_paging;assert.equal(meta.items,n);seen.push(...(cursor?v.issues:v.items));
+      assert.equal(meta.complete,seen.length===5);
+      if(meta.complete)assert.equal(meta.next,null);
+      else {args=meta.next;assert.equal(args.page_offset,seen.length);assert.equal(args.all_pages,true);}
+    }
+    assert.deepEqual(seen,rows);assert.equal(calls,3);
+  }
+});
+
+test('a single oversized item is not split or skipped',async()=>{
+  const tool={name:'list_commits',inputSchema:{properties:{page:{},perPage:{}}}};
+  const v=parse(await autoPage({tool,args:{page:5,perPage:3,all_pages:true},cfg:{timeMs:40000},maxChars:10000,call:async()=>reply(['x'.repeat(12000),'small'])}));
+  assert.deepEqual(v.items,[]);assert.match(v._auto_paging.error,/single item/i);
+  assert.equal(v._auto_paging.next.page,5);assert.equal(v._auto_paging.next.page_offset,0);
+});
