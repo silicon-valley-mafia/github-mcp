@@ -1583,7 +1583,7 @@ function page(signing, buildId, mode, view = "overview", preview = false, copy =
   const hid = (x) => (V === x || (V === "all" && x !== "usage") ? "" : " hidden");
   const nonce = randomHex(16);
   const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<meta name="robots" content="noindex"><title>github-mcp ${U ? "usage" : "admin"}</title><style nonce="${nonce}">${preview ? '#rulesWarning{background:#fff3bf;color:#332800;border:1px solid #d6a400;padding:1rem}#rulesWarning pre{color:inherit;background:transparent;white-space:pre-wrap}' : ''}
+<meta name="robots" content="noindex"><title>github-mcp ${U ? "usage" : "admin"}</title><style nonce="${nonce}">.quota-scroll{overflow:auto;max-width:100%}${preview ? '#rulesWarning{background:#fff3bf;color:#332800;border:1px solid #d6a400;padding:1rem}#rulesWarning pre{color:inherit;background:transparent;white-space:pre-wrap}' : ''}
 ${showInbox?inboxStyle:''}body{font:14px system-ui,sans-serif;margin:1.5rem;max-width:1200px;color:#1f2328}h1{font-size:1.3rem}h2{font-size:1.05rem;margin-top:1.6rem}
 input,select,button{font:inherit;padding:.25rem .4rem}table{border-collapse:collapse;width:100%}td,th{border:1px solid #d0d7de;padding:.3rem;vertical-align:top;text-align:left}
 th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
@@ -1726,7 +1726,7 @@ function showQuota(q){
     const line=(label,counts)=>'<tr><td>'+esc(label)+'</td>'+q.rows.map(r=>'<td>'+fmt(counts?.[r.key])+'</td>').join('')+'</tr>';
     return line(day.date+' · account',day.used)+(day.scripts||[]).map(x=>line(x.name,x.used)).join('');
   }).join('');
-  box.innerHTML='<p>'+esc(stamp+' · '+state)+'</p>'+(q.error?'<p class="err">'+esc(q.error)+'</p>':'')+'<table><tr><th>Resource</th><th>Used</th><th>Used / limit</th><th>Projected by midnight</th></tr>'+rows+'</table><details><summary>Today and previous 7 UTC days by script</summary><p>— means unavailable or not attributed by Cloudflare. Account totals include script usage.</p><div style="overflow:auto"><table><tr><th>UTC day / script</th>'+q.rows.map(r=>'<th>'+esc(r.label)+'</th>').join('')+'</tr>'+history+'</table></div></details>';
+  box.innerHTML='<p>'+esc(stamp+' · '+state)+'</p>'+(q.error?'<p class="err">'+esc(q.error)+'</p>':'')+'<table><tr><th>Resource</th><th>Used</th><th>Used / limit</th><th>Projected by midnight</th></tr>'+rows+'</table><details><summary>Today and previous 7 UTC days by script</summary><p>— means unavailable or not attributed by Cloudflare. Account totals include script usage.</p><div class="quota-scroll"><table><tr><th>UTC day / script</th>'+q.rows.map(r=>'<th>'+esc(r.label)+'</th>').join('')+'</tr>'+history+'</table></div></details>';
 }
 async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;showQuota(d.cloudflare);
 $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.level==="warn"?"err":"muted")+'">'+esc(a.text)+"</li>").join("")+"</ul>":'<p class="ok">No alerts.</p>';
