@@ -207,6 +207,7 @@ async function metadataOp(env, op, ip, digest) {
   if (env.AUTH_GUARD) return (await call(env,msg))?.ok === true;
   const key = env.__rawState || env.STATE || env;
   if (!localMetadata.has(key)) localMetadata.set(key,{});
+  if (op === 'metadata_fetch') await seedMetadata(env).catch(()=>{});
   return metadataStep(localMetadata.get(key),msg,Date.now());
 }
 export const reserveMetadata = (env,ip,digest) => metadataOp(env,'metadata_fetch',ip,digest);
@@ -220,9 +221,10 @@ export async function grantDigestPage(kv, cursor) {
   const prefix = 'oauth_grant:';
   const page = await kv.list({prefix,limit:25,...(cursor ? {cursor} : {})});
   const digests = new Set();
-  for (const {name} of page.keys) {
-    if (!/^oauth_grant:[0-9a-f]{32}$/.test(name)) continue;
-    const grant = await kv.get(name,'json');
+  const keys = page.keys.filter(({name})=>/^oauth_grant:[0-9a-f]{32}$/.test(name));
+  const grants = await Promise.all(keys.map(({name})=>kv.get(name,'json')));
+  for (const [index,{name}] of keys.entries()) {
+    const grant = grants[index];
     if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' ||
         !/^https:\/\//i.test(grant.client_id) || grant.client_id.length > 512 || !grant.refresh_hash) continue;
     const bytes = new TextEncoder().encode(grant.client_id);
@@ -230,19 +232,31 @@ export async function grantDigestPage(kv, cursor) {
   }
   return {digests, cursor:page.list_complete ? null : page.cursor};
 }
+const localSeeds = new WeakMap();
 export async function seedMetadata(env) {
   if (env.AUTH_GUARD) return call(env,{op:'metadata_seed'});
   if (!env.STATE?.list) return;
-  const {digests} = await grantDigestPage(env.STATE);
-  for (const digest of digests) await approveMetadata(env,digest);
+  const key = env.__rawState || env.STATE;
+  const seed = localSeeds.get(key) || {};
+  if (seed.pending) return seed.pending;
+  if (seed.next > Date.now()) return;
+  localSeeds.set(key,seed);
+  seed.next = Date.now()+60000;
+  seed.pending = grantDigestPage(key,seed.cursor).then(async ({digests,cursor})=>{
+    for (const digest of digests) await approveMetadata(env,digest);
+    seed.cursor = cursor;
+    if (!cursor) seed.next = Date.now()+86400000;
+  }).finally(()=>{delete seed.pending;});
+  return seed.pending;
 }
 
 export class AuthGuard {
   constructor(state, env) { this.state = state; this.env = env; this.store = memStore(state.storage); this.locks = new Locks(); }
   async seedPage() {
-    if (!this.env.STATE?.list) return;
+    if (!this.env.STATE?.list || this.nextSeed > Date.now()) return;
     const seed = await this.store.get('metadata-seed-v1');
     if (seed?.next > Date.now()) return;
+    this.nextSeed = Date.now()+60000; // throttle cold retries even when KV fails
     const {digests,cursor} = await grantDigestPage(this.env.STATE,seed?.cursor);
     await this.state.blockConcurrencyWhile(async()=>{
       const key='metadata-fetch-window';
