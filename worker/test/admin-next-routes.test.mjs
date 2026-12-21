@@ -13,7 +13,10 @@ test('admin-next Worker HTTP contract and in-memory quota expiry', async t => {
   const send = (path, init) => server.handle(new Request(server.base + path, init));
   const enabled = server.m.get('admin');
   assert.ok(enabled);
+  const agents = '/admin/api/connection';
+  const detail = agents + '?id=unknown';
   server.m.delete('admin');
+  assert.equal((await send(detail)).status, 404);
   for (const path of [page, page + '/home', data, ...paths]) assert.equal((await send(path)).status, 404, path);
   server.m.set('admin', enabled);
 
@@ -21,6 +24,7 @@ test('admin-next Worker HTTP contract and in-memory quota expiry', async t => {
   assert.equal(login.status, 200);
   assert.match(await login.text(), /<form method="post"/);
   assert.equal((await send(data)).status, 401);
+  assert.equal((await send(detail)).status, 401);
   assert.equal((await send('/admin/assets/app.unknown.js')).status, 404);
   for (const path of paths) {
     const res = await send(path);
@@ -40,6 +44,28 @@ test('admin-next Worker HTTP contract and in-memory quota expiry', async t => {
   assert.doesNotMatch(await shell.text(), /<form/);
   assert.equal(cachedQuota({}), null);
   const requests = server.outbound.length;
+  const original = server.m.get('profiles');
+  const list = await send(agents + '?list=1', {headers});
+  assert.equal(list.status, 200);
+  const {rows} = await list.json();
+  assert.ok(rows.length);
+  assert.doesNotMatch(JSON.stringify(rows), /CANARY/);
+  assert.equal((await send(detail, {headers})).status, 404);
+  assert.equal(server.m.get('profiles'), original);
+  const id = rows[0].id;
+  const profile = {...rows[0].profile, token:'CANARY', secret:'CANARY'};
+  const seeded = JSON.stringify({connections:{[id]:profile},history:{[id]:[{profile,token:'CANARY',reason:'before save'}]}});
+  server.m.set('profiles', seeded);
+  const result = await send(agents + '?id=' + encodeURIComponent(id), {headers});
+  assert.equal(result.status, 200);
+  const agent = await result.json();
+  assert.equal(agent.id, id);
+  assert.equal(agent.history.length, 1);
+  assert.doesNotMatch(JSON.stringify(agent), /CANARY/);
+  assert.equal(server.m.get('profiles'), seeded);
+  assert.equal(server.outbound.length, requests);
+  if (original === undefined) server.m.delete('profiles');
+  else server.m.set('profiles', original);
   assert.deepEqual(await (await send(data, {headers})).json(), {cloudflare:null});
   assert.equal(server.outbound.length, requests);
   let now = Date.now();
