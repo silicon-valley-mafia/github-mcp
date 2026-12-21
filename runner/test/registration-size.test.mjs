@@ -17,7 +17,7 @@ test('run.sh registration with complete snapshot and runner schemas stays below 
     annotations:{title:x.title,readOnlyHint:x.read_only,destructiveHint:x.destructive},
     inputSchema:{type:'object',properties:x.properties,required:x.required}}));
   const runnerKey = 'registration-size-fixture';
-  const handler = createHandler({runnerKey, tools:{}, callOfficialImpl:async () => ({result:{tools:official}})});
+  const handler = createHandler({runnerKey, tools:{}, callOfficialImpl:async (_url,_token,msg) => ({jsonrpc:'2.0',id:msg.id,result:{tools:official}})});
   const req = Object.assign(Readable.from([Buffer.from(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}}))]),
     {url:'/mcp',method:'POST',headers:{'x-runner-key':runnerKey}});
   let response;

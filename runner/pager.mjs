@@ -83,18 +83,28 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   if (!all_pages || !mode) return call(base);
   const want = Math.min(MAX_ITEMS_CAP, Math.max(1, Number(max_items) || MAX_ITEMS_DEFAULT));
   const perKey = mode === "page" ? (tool.inputSchema.properties.perPage ? "perPage" : "per_page") : (tool.inputSchema.properties.perPage ? "perPage" : null);
-  const per = Math.min(100, Number(base[perKey]) || want);
+  const per = Math.min(100, Math.max(1, Number(base[perKey]) || (mode === 'page' && Number(base.page)>1 ? 100 : want)));
   if (tool.name === 'pull_request_read') {
     if (mode === 'page') delete base.after; else delete base.page;
   }
-  const deadline = now() + cfg.timeMs;
+  const deadline = now() + Math.min(cfg.timeMs ?? 40000,105000);
   const limitChars = maxChars ? maxChars - 2000 : Infinity;
 
   let pageNo = mode === "page" ? Math.max(1, Number(base.page) || 1) : null;
   let cursor = mode === "cursor" ? base.after : undefined;
   const pageArgs = () => ({ ...base, ...(perKey ? { [perKey]: per } : {}), ...(mode === "page" ? { page: pageNo } : cursor ? { after: cursor } : {}) });
 
-  const first = await call(pageArgs());
+  // Bound the caller's wait even when a later upstream body stalls.
+  const fetchPage = async () => {
+    const left = Math.max(1,deadline-now());
+    let timer;
+    try {
+      return await Promise.race([call(pageArgs()),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('Page deadline exceeded')),left);
+      })]);
+    } finally {clearTimeout(timer);}
+  };
+  const first = await fetchPage();
   const v0 = parse(first);
   if (isErr(first) || v0 === undefined) return first; // errors and non-JSON replies pass through unchanged
   const lp = listPath(v0);
@@ -105,6 +115,7 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   let merged = setAt(v0, lp.path, items);
   // Keep the original upstream page boundaries. A cursor names the start of
   // the source page, NOT its end: the latter would skip undelivered rows.
+  const partialLimit = maxChars - Math.min(256, Math.floor(maxChars / 20));
   if (maxChars && items.length && ser(merged).length > maxChars - 500) {
     const partial = n => {
       const next = {all_pages:true, ...(mode === 'page' ? {page:pageNo} : cursor ? {after:cursor} : {}),
@@ -115,15 +126,16 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
       let body = Array.isArray(v0) ? {items:prefix} : setAt(v0,lp.path,prefix);
       if (mode === 'cursor') body = setPageInfo(body,{hasNextPage:true,endCursor:null});
       const out = {...body,_auto_paging:meta};
-      if (ser(out).length <= maxChars) return out;
+      if (ser(out).length <= partialLimit) return out;
       // Large sibling metadata must not crowd out otherwise deliverable rows.
       return {...setAt({},lp.path.length ? lp.path : ['items'],prefix),_auto_paging:meta};
     };
     let lo = 0, hi = items.length;
     while (lo < hi) {
       const mid = Math.ceil((lo+hi)/2);
-      if (ser(partial(mid)).length <= maxChars) lo=mid; else hi=mid-1;
+      if (ser(partial(mid)).length <= partialLimit) lo=mid; else hi=mid-1;
     }
+    if (!lo && ser(partial(1)).length <= maxChars) lo=1; // do not strand an otherwise deliverable item
     if (lo === items.length && ser(merged).length > maxChars - 500) {
       // All rows fit once bulky sibling fields are removed. Preserve the
       // real page boundary and cursor evidence from v0 for the next step.
@@ -140,7 +152,7 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   for (;;) {
     if (mode === 'cursor' && (typeof info?.hasNextPage !== 'boolean' ||
         (info.hasNextPage && (!info.endCursor || info.endCursor === cursor)))) {
-      stop = 'error'; error = 'Missing or non-advancing pageInfo; verify this page before continuing.'; break;
+      stop = 'error'; error = 'Missing or non-advancing pageInfo; cannot safely resume.'; break;
     }
     if (!hasMore()) { stop = "complete"; break; }
     if (items.length >= want) { stop = "max_items"; break; }
@@ -148,7 +160,7 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
     if (now() >= deadline) { stop = "time"; break; }
     if (mode === "page") pageNo++; else cursor = info.endCursor;
     let r;
-    try { r = await call(pageArgs()); }
+    try { r = await fetchPage(); }
     catch { stop = 'error'; error = 'Could not read the next page'; break; }
     const v = parse(r);
     const arr = v === undefined ? undefined : getAt(v, lp.path);
@@ -162,7 +174,7 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
     if (mode === "cursor") info = pageInfo(v);
   }
   const complete = stop === "complete";
-  const nextArgs = complete ? null
+  const nextArgs = complete || error?.startsWith('Missing or non-advancing') ? null
     : mode === "page" ? { page: stop === "max_items" || stop === "max_pages" || stop === "time" ? pageNo + 1 : pageNo, [perKey]: per }
       : { after: stop === "max_items" || stop === "max_pages" || stop === "time" ? info && info.endCursor : cursor };
   // Callers merge next over their previous arguments. Clear the consumed

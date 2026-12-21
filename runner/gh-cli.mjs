@@ -212,8 +212,13 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       // client that only checks the flag saw success. failed: true -> the handler sets isError (body unchanged).
       // Exit 8 is gh's "checks still pending" (gh pr checks), an answer rather than a failure.
       const failed = r.code !== 0 && r.code !== 8;
+      const truncated = (r.stdout || '').length > MAX_OUT;
+      const jsonOutput = a.args.some(x=>x==='--json' || x.startsWith('--json='));
+      const hint = 'Output exceeded 60000 characters. Request fewer fields or narrow the result with --jq.';
       return { exit_code: r.code, ...(failed ? { failed: true } : {}), command: `gh ${call.group} ${call.sub}`, effect: call.effect, repo: `${call.owner}/${call.repo}`,
-        stdout: scrub(r.stdout), stderr: scrub(r.stderr) };
+        stdout: truncated && jsonOutput ? JSON.stringify({truncated:true,hint}) : scrub(r.stdout), stderr: scrub(r.stderr),
+        ...(truncated ? {stdout_truncated:true,output_note:hint} : {}),
+        ...((r.stderr||'').length>MAX_OUT ? {stderr_truncated:true} : {}) };
     } finally {
       // Also remove credentials on nonzero exit, timeout, setup or spawn failure.
       activeCalls.delete(path.resolve(dir));

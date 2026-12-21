@@ -1,3 +1,4 @@
+import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
 import {signingStatus} from './signing-key.js';
@@ -26,7 +27,7 @@ import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
 import { rerunDroppedTick } from "./rerun-dropped.js";
 import { scheduleWatchTick } from "./schedule-watch.js";
-import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS, META_VERSION, answerVersion, runnerVersion } from "./protocol.js";
+import { eraOf, checkModern, modernResult, discoverResult, modernMessage, MODERN_METHODS, ERR, META_CAPS, META_VERSION, answerVersion, runnerVersion } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
@@ -884,7 +885,8 @@ async function handleMcp(request, env, ctx) {
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
       if (!cached) return tt(STARTING_TEXT, true);
-      return tt(JSON.stringify(searchTools(visible, (params && params.arguments) || {}), null, 1), false);
+      const found = searchTools(visible, params?.arguments || {});
+      return tt(JSON.stringify(found, null, 1), !!found.error);
     }
     const mode = listingMode(env, conn && conn.profile);
     // F3: a modern client that declares the files extension sees a `file` argument (x-mcp-file) on the file tools.
@@ -1194,25 +1196,50 @@ async function handleMcp(request, env, ctx) {
   if (res.status === 401 || res.status === 403) {
     return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
   }
+  if (res.status>=400 && res.status<500) {
+    res.body?.cancel().catch(()=>{});
+    const reason=({400:'invalid request',405:'method not allowed',413:'request too large'})[res.status] || 'request refused';
+    const message=`Runner HTTP ${res.status}: ${reason}; nothing was sent to GitHub.`;
+    return method==='tools/call'?tt(message,true):rpcError(id,-32603,message);
+  }
+  let writing=false;
+  if(method==='tools/call' && params){
+    try {writing=effectOf(params.name,params.arguments||{})!=='read';} catch {writing=true;}
+  }
+  if(writing && res.status>=500){
+    res.body?.cancel().catch(()=>{});
+    return tt(`OUTCOME_UNKNOWN: runner HTTP ${res.status}. Verify the destination before retrying.`,true);
+  }
+  // No decoding or copying for classic file reads. Keep validation for
+  // mutations, where a cut or mismatched 200 reply changes retry safety.
+  if(!modern && !completion && !resourceUri && !writing && res.ok){
+    return new Response(res.body,{status:res.status,headers:{
+      'content-type':res.headers.get('content-type')||'application/json','cache-control':'no-store'
+    }});
+  }
+  let matched;
+  try { matched = await readRpc(res, id); }
+  catch {
+    if (completion) return reply(EMPTY_COMPLETION);
+    if (writing) return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
+    return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);
+  }
   if (completion) {
-    const text = await res.text();
-    const m = pickMessage(text, res.headers.get("content-type"), id);
+    const m = matched;
     const list = m && !m.error ? parseList(m.result) : null;
     if (!list) return reply(EMPTY_COMPLETION);
     storeList(list);
     return reply(suggest(completion.plan, list, readable(conn)));
   }
   if (resourceUri) {
-    const text = await res.text();
-    const m = pickMessage(text, res.headers.get("content-type"), id);
+    const m = matched;
     if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
     if (m.error) return json({ jsonrpc: "2.0", id, error: m.error });
     const r = resourceResult(resourceUri, m.result);
     return r.error ? json({ jsonrpc: "2.0", id, error: r.error }) : reply(r.result);
   }
   if (modern) {
-    const text = await res.text();
-    const m = pickMessage(text, res.headers.get("content-type"), id);
+    const m = matched;
     if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
     // F3: read_file_any_size for a client that declared download gets a download target in _meta (never in content).
     if (filesOn(env) && method === "tools/call" && params && params.name === "read_file_any_size" && m.result && !m.result.isError
@@ -1229,10 +1256,7 @@ async function handleMcp(request, env, ctx) {
     }
     return json(modernMessage(m, SERVER_INFO), res.status === 200 ? 200 : res.status);
   }
-  return new Response(res.body, {
-    status: res.status,
-    headers: { "content-type": res.headers.get("content-type") || "application/json", "cache-control": "no-store" },
-  });
+  return json(matched, res.status);
 }
 
 // F3: <MCP address>/files/u/<token> (PUT, upload) and /files/d/<token> (GET, download). Same keys as /mcp; the signed
@@ -1292,6 +1316,12 @@ export function registrationMaxBytes(env = {}) {
   const raw = String(env.RUNNER_REGISTER_MAX_BYTES ?? '').trim();
   const bytes = Number(raw);
   return /^\d+$/.test(raw) && bytes >= 1 && bytes <= 16 * 1024 * 1024 ? bytes : 4 * 1024 * 1024;
+}
+// Compare complete catalogs independent of object key and tool order.
+export function canonicalCatalog(tools) {
+  const order = v => Array.isArray(v) ? v.map(order) : v && typeof v === 'object'
+    ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,order(v[k])])) : v;
+  return JSON.stringify(order([...tools].sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0)));
 }
 async function handleRegister(request, env) {
   if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
@@ -1365,9 +1395,9 @@ async function handleRegister(request, env) {
   let toolsSaved = false;
   // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
   if (Array.isArray(b.tools) && b.tools.length && (role === "a" || !(await env.STATE.get("tools", "json")))) {
-    const hash = Array.from(await digest(JSON.stringify(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
+    const hash = Array.from(await digest(canonicalCatalog(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
     const old = await env.STATE.get("tools", "json");
-    if (!old || old.hash !== hash) {
+    if (!old || (old.hash !== hash && (!Array.isArray(old.tools) || canonicalCatalog(old.tools) !== canonicalCatalog(b.tools)))) {
       await env.STATE.put("tools", JSON.stringify({ hash, tools: b.tools, at: Date.now() }));
       toolsSaved = true;
     }

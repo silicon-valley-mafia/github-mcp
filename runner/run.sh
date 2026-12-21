@@ -321,13 +321,24 @@ log "hosted GitHub MCP bridge: $(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://
 #    vpc (#104): no address is sent; the Worker tests GET /status through its VPC binding first (HTTP 409 = no binding,
 #    502 = route not working yet) and those are retried for ~40 s while the new connector spreads.
 register_once() {
+  # Re-discover locally on recovery, never publish a partial catalog over the last good one.
+  if [ "${DROPPED:-0}" = 1 ]; then local_tools || { code=503; return 0; }; fi
+  local pause_catalog
+  for pause_catalog in 1 2 4; do
+    jq -e '.result._meta.catalog_incomplete == true' tools.json >/dev/null 2>&1 || break
+    sleep "$pause_catalog"
+    local_tools || { code=503; return 0; }
+  done
+  if jq -e '.result._meta.catalog_incomplete == true' tools.json >/dev/null 2>&1; then
+    echo '::warning::Incomplete tool discovery; preserving the existing Worker catalog until the next complete registration.'
+  fi
   local retry_id
   retry_id=$(node -p 'require("node:crypto").randomUUID()') || return 1
   if [ "$TRANSPORT" = vpc ]; then
     jq -n --arg run "$RUN_ID" --arg role "$ROLE" --arg slot "$VPC_SLOT" --slurpfile t tools.json \
-      '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:$t[0].result.tools}' > register.json
+      '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:(if $t[0].result._meta.catalog_incomplete then null else $t[0].result.tools end)} | with_entries(select(.value != null))' > register.json
   else
-    jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:$t[0].result.tools}' > register.json
+    jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:(if $t[0].result._meta.catalog_incomplete then null else $t[0].result.tools end)} | with_entries(select(.value != null))' > register.json
   fi
   local tries=5 pause=3
   [ "$TRANSPORT" = vpc ] && { tries=8; pause=5; }
@@ -433,7 +444,11 @@ while true; do
   nap 20
   LOOP=$(( LOOP + 1 ))
   if ! kill -0 "$CF_PID" 2>/dev/null; then log "ERROR: tunnel process ended"; STOP_RC=1; break; fi
-  watch_gms || { log "ERROR: official server restart limit exhausted"; STOP_RC=1; break; }
+  if ! watch_gms; then
+    echo '::error title=Official GitHub MCP unavailable::5 restarts exhausted. Check the official binary and gms.log before restarting the runner. Verify outstanding writes.'
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then echo '### Official GitHub MCP unavailable: 5 restarts exhausted. Verify outstanding writes before retrying.' >> "$GITHUB_STEP_SUMMARY"; fi
+    STOP_RC=1; break
+  fi
   status_check; SC=$?
   if [ "$SC" = 2 ]; then log "ERROR: runner server not answering ($MISSED status checks in a row)"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; fi
   if [ "$SC" = 1 ]; then log "runner server missed a status check ($MISSED of $STATUS_MISSES; a planned restart takes a few seconds); checking again in 20 s"; continue; fi

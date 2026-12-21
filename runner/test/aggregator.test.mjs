@@ -455,6 +455,7 @@ test("hosted bridge: session kept, re-initialized after 404, token sent, event s
   assert.equal((await r.call({ jsonrpc: "2.0", id: 1, method: "tools/list" })).result.ok, "s1");
   expireNext = true;
   assert.equal((await r.call({ jsonrpc: "2.0", id: 2, method: "tools/list" })).result.ok, "s2");
+  assert.deepEqual(seen.filter(x=>x.method==='tools/list').map(x=>x.sid),['s1','s1','s2']);
   assert.equal(sessions, 2);
   assert.ok(seen.every((s) => s.auth === "Bearer pat-x" && s.toolsets === "all"));
   assert.deepEqual(seen.slice(0, 3).map((s) => s.method), ["initialize", "notifications/initialized", "tools/list"]);

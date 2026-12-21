@@ -176,7 +176,9 @@ export function searchTools(visible, args = {}) {
     return { tools: found.map((t) => ({ name: t.name, description: t.description, inputSchema: t.inputSchema, annotations: t.annotations })),
       ...(missing.length ? { not_found: missing, note: "not a tool of this server, or not allowed for this connection" } : {}) };
   }
-  const words = String(args.query || "").toLowerCase().split(/[\s,]+/).filter(Boolean).slice(0, 10);
+  const query = String(args.query || '');
+  if (query.length > 2048) return {error:'Search query exceeds 2048 characters; shorten the query.',tools:[]};
+  const words = [...new Set(query.toLowerCase().split(/[\s,]+/).filter(Boolean))];
   const hits = pool.filter((t) => {
     const hay = `${t.name.replace(/_/g, " ")} ${t.name} ${t.description || ""}`.toLowerCase();
     return words.every((w) => hay.includes(w));

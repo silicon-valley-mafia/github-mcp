@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 // custom GitHub MCP - idempotency keys for write tools (write-safety work after TODO #77).
 // Problem: the Worker gives up after ~110 s, but the write may still finish; an agent that repeats the call then makes
 // a duplicate commit / issue / comment. Fix: every write tool accepts an optional `idempotency_key`. The first call
@@ -116,6 +117,7 @@ export function unclearReply(body) {
 const okReply = (body) => { try { const m = JSON.parse(body); return !!(m && m.result && !m.result.isError); } catch { return false; } };
 
 function capture(res) {
+  let finishInContext = fn => fn();
   const parts = [];
   let status = 200;
   let ended = false;
@@ -123,7 +125,7 @@ function capture(res) {
   const fake = {
     writeHead(s, h) { status = s; if (h) headers = h; return fake; },
     setHeader() {}, write(c) { if (c) parts.push(Buffer.from(c)); return true; },
-    end(c) { if (c && typeof c !== "function") parts.push(Buffer.from(c)); ended = true; },
+    end(c) { finishInContext = AsyncLocalStorage.snapshot(); if (c && typeof c !== "function") parts.push(Buffer.from(c)); ended = true; },
     // low list: the queue's "caller hung up" check listens on the REAL response (a keyed call waiting for a slot is
     // dropped when the Worker gives up, like an unkeyed one)
     on(ev, f) { if (res && typeof res.on === "function") res.on(ev, f); return fake; },
@@ -132,7 +134,7 @@ function capture(res) {
     get writableEnded() { return ended || !!(res && res.writableEnded); },
     get destroyed() { return !!(res && res.destroyed); },
   };
-  return { fake, result: () => ({ status, headers, body: Buffer.concat(parts).toString("utf8") }) };
+  return { fake, finish: fn => finishInContext(fn), result: () => ({ status, headers, body: Buffer.concat(parts).toString("utf8") }) };
 }
 
 function send(res, status, headers, body) { res.writeHead(status, headers); res.end(body); }
@@ -158,7 +160,7 @@ export function withIdempotency(httpHandler, store) {
         const m = JSON.parse(out.body);
         if (m.result && Array.isArray(m.result.tools)) { m.result.tools = addKeyToSchemas(m.result.tools); out.body = JSON.stringify(m); }
       } catch {}
-      return send(res, out.status, out.headers, out.body);
+      return cap.finish(() => send(res, out.status, out.headers, out.body));
     }
 
     const args = msg && msg.method === "tools/call" && msg.params && msg.params.arguments;
@@ -218,6 +220,6 @@ export function withIdempotency(httpHandler, store) {
       } catch { /* ordinary reply */ }
     }
     b.finish(out.body, ok, !ok && unclearReply(out.body),download);
-    return send(res, out.status, out.headers, out.body);
+    return cap.finish(() => send(res, out.status, out.headers, out.body));
   };
 }

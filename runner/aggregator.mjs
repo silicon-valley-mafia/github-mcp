@@ -1274,22 +1274,13 @@ async function callOfficial(gmsUrl, token, body) {
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(110000),
-  }), res => readMcpReply(res, 'official server'));
+  }), res => readRpc(res, body.id, 'official server'));
 }
 
-// One MCP reply from a fetch Response (JSON or event stream).
-async function readMcpReply(res, who) {
-  const text = await res.text();
-  const ct = res.headers.get("content-type") || "";
-  if (ct.includes("text/event-stream")) {
-    const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
-    for (let i = datas.length - 1; i >= 0; i--) {
-      try { const m = JSON.parse(datas[i]); if (m && (m.result !== undefined || m.error !== undefined)) return m; } catch {}
-    }
-    throw new Error(`${who}: no result in event stream (HTTP ${res.status})`);
-  }
-  try { return JSON.parse(text); } catch { throw new Error(`${who}: HTTP ${res.status}`); }
-}
+// One MCP reply from a fetch Response (shared with the Worker).
+import { readRpc } from '../worker/src/rpc-reader.js';
+import { discovery } from './discovery.mjs';
+import { noteRequest } from './call-context.mjs';
 
 // GitHub's hosted MCP server (api.githubcopilot.com). It is built from the same code plus GitHub-internal parts, so
 // it has tools the open-source binary cannot have (create_pull_request_with_copilot, Copilot Spaces, support docs
@@ -1328,8 +1319,8 @@ export function stripProtocolMeta(msg) {
   if (Object.keys(kept).length) params._meta = kept; else delete params._meta;
   return { ...msg, params };
 }
-export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS, fetchImpl = fetch }) {
-  let session; // undefined = not initialized; null = server is stateless
+export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS, fetchImpl = fetch, sourceName = () => 'hosted' }) {
+  const sessions = new Map();
   const post = (body, sid, credential) => fetchImpl(url, {
     method: "POST",
     headers: {
@@ -1346,33 +1337,50 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
       params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "custom-github-mcp", version: VERSION } } }, undefined, credential);
     if (!res.ok) { await res.text().catch(() => {}); throw new Error(`hosted GitHub MCP: initialize HTTP ${res.status}`); }
     const sid = res.headers.get('mcp-session-id') || null;
-    const hello = await readMcpReply(res, 'hosted GitHub MCP');
-    if (!hello?.result || hello.error) throw Error('hosted GitHub MCP: initialize refused');
+    const hello = await readRpc(res, 'init', 'hosted GitHub MCP');
+    if (!hello?.result || typeof hello.result !== 'object' || Array.isArray(hello.result) || hello.error) throw Error('hosted GitHub MCP: initialize refused');
     const n = await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid, credential);
-    await n.text().catch(() => {});
+    const ack = await n.text();
+    if (ack.trim() && n.headers.get('content-type')?.includes('application/json') && JSON.parse(ack)?.error) throw Error('hosted GitHub MCP: initialized notification refused');
     if (!n.ok) throw Error('hosted GitHub MCP: initialized notification refused');
-    session = sid;
+    return sid;
   }
   return {
     async call(msg) {
       msg = stripProtocolMeta(msg);
       const credential = typeof token === 'function' ? token(msg.params?.name) : token;
-      if (session === undefined) await init(credential);
-      const sentSession = session;
+      const key = crypto.createHash('sha256').update(String(credential)).digest('hex');
+      function handshake() {
+        if (!sessions.has(key)) {
+          if (sessions.size >= 32) sessions.delete(sessions.keys().next().value);
+          const pending = init(credential).catch(e => {
+            if (sessions.get(key) === pending) sessions.delete(key);
+            throw e;
+          });
+          sessions.set(key,pending);
+        }
+        return sessions.get(key);
+      }
+      const active = handshake();
+      const sentSession = await active;
+      const send = sid => {
+        if (msg.method === 'tools/call') noteRequest(`${sourceName(credential) || 'hosted'}/mcp`);
+        return post(msg,sid,credential);
+      };
       const refusal = text => ({jsonrpc:'2.0', id:msg.id, result:{isError:true,content:[{type:'text',text}]}});
-      return dispatched(msg, () => post(msg, sentSession, credential), async res => {
-        if (sentSession && (res.status === 404 || res.status === 400)) {
-          const detail = await res.text().catch(() => '');
-          // A delayed refusal must not wipe a newer successful handshake.
-          if (session === sentSession) session = undefined;
-          if (isMutation(msg)) {
-            if (/session(?:[ _-]?id)?["' :_-]*(?:is )?(?:not found|expired|invalid|missing|terminated)|(?:invalid|expired|unknown|missing) (?:mcp[- ])?session|^gone$/i.test(detail)) {
-              return refusal('Hosted session expired; nothing was sent again. Retry to establish a new session.');
-            }
-            return refusal(`Hosted GitHub MCP rejected the request (HTTP ${res.status}); session reset. Nothing was replayed. Check arguments before retrying.`);
+      return dispatched(msg, () => send(sentSession), async res => {
+        // Only discovery and effectOf-confirmed reads may be resent. Reuse
+        // the chosen identity and count each real dispatch, including retries.
+        let session = active;
+        for (let attempt = 0; res.status === 400 || res.status === 404; attempt++) {
+          if (sessions.get(key) === session) sessions.delete(key);
+          res.body?.cancel().catch(()=>{});
+          if (attempt) return refusal(`Hosted HTTP ${res.status}: read refused after one session retry. Check arguments.`);
+          if (msg.method !== 'tools/list' && (msg.method !== 'tools/call' || isMutation(msg))) {
+            return refusal(`Hosted HTTP ${res.status}: session expired or request refused; nothing was sent again. Check arguments and retry to establish a new session.`);
           }
-          if (session === undefined) await init(credential);
-          res = await post(msg, session, credential);
+          session = handshake();
+          res = await send(await session);
         }
         if (res.status === 401 || res.status === 403) {
           await res.text().catch(() => {});
@@ -1380,7 +1388,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
           if (isMutation(msg)) return refusal(text);
           throw new Error(text);
         }
-        return readMcpReply(res, 'hosted GitHub MCP');
+        return readRpc(res,msg.id,'hosted GitHub MCP');
       });
     },
   };
@@ -1457,25 +1465,9 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
   async function officialTools() {
-    if (state.officialTools) return state.officialTools;
-    const r = await callOfficialImpl(gmsUrl, token, { jsonrpc: "2.0", id: "list", method: "tools/list", params: {} });
-    const list = ((r.result && r.result.tools) || []).filter((t) => !custom.has(t.name));
-    // Add every hosted-only tool (local copies win: same code, no extra hop).
-    if (remote) {
-      try {
-        const rr = await remote.call({ jsonrpc: "2.0", id: "rlist", method: "tools/list", params: {} });
-        const have = new Set(list.map((t) => t.name));
-        const extra = ((rr.result && rr.result.tools) || []).filter((t) => !have.has(t.name) && !custom.has(t.name));
-        for (const t of extra) { state.remoteNames.add(t.name); list.push(t); }
-        state.remoteNote = `ok: ${extra.length} hosted-only tools`;
-      } catch (e) {
-        state.remoteNote = `hosted server unavailable: ${String(e.message || e).slice(0, 120)}`;
-      }
-    }
-    // An empty list is not cached (local mode #82: official tools unreachable for now -> the next tools/list retries).
-    if (list.length) state.officialTools = list;
-    return list;
+    return routes.get();
   }
+  const routes = discovery({state,custom,local:m=>callOfficialImpl(gmsUrl,token,m),hosted:remote && (m=>remote.call(m))});
 
   async function handle(msg) {
     const { id, method, params } = msg;
@@ -1495,7 +1487,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
       } };
     }
     if (method === "ping") return { jsonrpc: "2.0", id, result: {} };
-    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: [...(await officialTools()), ...CUSTOM_TOOLS] } };
+    if (method === "tools/list") return { jsonrpc: "2.0", id, result: { tools: [...(await officialTools()), ...CUSTOM_TOOLS], ...(state.incomplete ? {_meta:{catalog_incomplete:true}} : {}) } };
     if (method === "tools/call" && params && custom.has(params.name)) {
       const bad = argStats.mode !== "off" && unknownArgs(custom.get(params.name), params.arguments);
       if (bad) {
@@ -1533,6 +1525,18 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, e.message)}` }], isError: true } };
       }
     }
+    let routeHosted = false;
+    if (method === 'tools/call' && params && remote) {
+      const known = await officialTools();
+      routeHosted = state.remoteNames.has(params.name);
+      if (!state.incomplete && !known.some(t=>t.name===params.name)) {
+        const near=closestNames(params.name,[...known.map(t=>t.name),...custom.keys()]);
+        return {jsonrpc:'2.0',id,error:{code:-32602,message:`unknown tool "${String(params.name).slice(0,128)}"${near.length?`; did you mean ${near.join(', ')}?`:''} (github {find: "words"} searches every tool)`}};
+      }
+      if (state.incomplete && !known.some(t=>t.name===params.name)) {
+        return {jsonrpc:'2.0', id, result:{isError:true,content:[{type:'text',text:'Tool routing temporarily unavailable; retry after discovery. Nothing was sent.'}]}};
+      }
+    }
     // Official / hosted tools: the same check against the schema GitHub's server lists (a silently ignored argument -
     // e.g. a filter the tool does not have - returns more or different data than the caller believes it asked for).
     if (method === "tools/call" && params && typeof params.name === "string" && argStats.mode === "all") {
@@ -1562,7 +1566,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
       const routed = await officialCommitRoute(params.name, params.arguments || {});
       if (routed) return { jsonrpc: "2.0", id, result: routed };
     }
-    if (method === "tools/call" && params && state.remoteNames.has(params.name)) {
+    if (method === "tools/call" && params && routeHosted) {
       try {
         return await remote.call(msg);
       } catch (e) {
@@ -1618,15 +1622,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
 
   return {
     state,
-    refreshDiscovery(local) {
-      // Do not publish a local-only list during cold hosted discovery.
-      if (!state.officialTools) return;
-      const refreshed = local.filter(t => !custom.has(t.name));
-      const have = new Set(refreshed.map(t => t.name));
-      const hosted = state.officialTools.filter(t => state.remoteNames.has(t.name) && !have.has(t.name));
-      state.remoteNames = new Set(hosted.map(t => t.name));
-      state.officialTools = [...refreshed, ...hosted];
-    },
+    refreshDiscovery(local) { routes.refresh(local); },
     async http(req, res) {
       const send = (status, obj) => {
         res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });

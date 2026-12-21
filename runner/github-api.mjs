@@ -1,3 +1,4 @@
+import { shapingConfig } from './shaping.mjs';
 // custom GitHub MCP - `github_api`: one tool for any GitHub REST or GraphQL call (TODO-6 #94a).
 // Covers what neither the official tools nor our own tools do (releases, webhooks, deployments, branch protection,
 // Actions variables, ...). The Worker judges every call by its arguments (worker/src/profiles.js parseApiCall:
@@ -253,7 +254,8 @@ export function missingFields(data, paths) {
 }
 
 function withQuery(path, query) {
-  const [base, q0] = path.split("?");
+  const i = path.indexOf('?');
+  const [base,q0] = i < 0 ? [path,''] : [path.slice(0,i),path.slice(i+1)];
   const sp = new URLSearchParams(q0 || "");
   for (const [k, v] of Object.entries(query || {})) sp.set(k, String(v));
   const s = sp.toString();
@@ -270,7 +272,7 @@ function listOf(data) {
   return null;
 }
 
-export function makeGithubApi({ gh, env = process.env }) {
+export function makeGithubApi({ gh, env = process.env, maxChars = shapingConfig(env).maxChars }) {
   const stats = { calls: 0, refused: 0, pages: 0 };
   async function github_api(args0 = {}) {
     const args = joinRepoArgs(args0);
@@ -303,17 +305,51 @@ export function makeGithubApi({ gh, env = process.env }) {
       const r = await gh(call.method, withQuery(args.path, query), args.body, opts);
       return { status: r.status, method: call.method, path: call.path, data: shape(r.data), ...(paths ? { fields: paths } : {}), ...miss(r.data), ...told() };
     }
+    const split = args.path.indexOf('?');
+    const basePath = split < 0 ? args.path : args.path.slice(0,split);
+    const params = new URLSearchParams(split < 0 ? '' : args.path.slice(split+1));
+    for (const [k,v] of Object.entries(query)) params.set(k,String(v));
+    const skip = Number(params.get('mcp_page_offset') || 0);
+    if (!Number.isSafeInteger(skip) || skip < 0) throw Error('invalid mcp_page_offset');
+    params.delete('mcp_page_offset');
+    query.per_page=params.get('per_page');query.page=params.get('page');
     const per = Math.min(100, Math.max(1, Number(query.per_page) || 100));
     const max = Math.min(5000, Math.max(1, Number(args.max_items) || 1000));
     let page = Math.max(1, Number(query.page) || 1);
     let merged = null, key = null, items = [], pages = 0, next = null, stopped = "end";
     for (;;) {
-      const r = await gh("GET", withQuery(args.path, { ...query, per_page: per, page }), undefined, opts);
+      params.set('per_page',String(per));params.set('page',String(page));
+      let r;
+      try { r = await gh('GET', `${basePath}?${params}`, undefined, opts); }
+      catch (e) { if (!pages) throw e; next=page; stopped='error'; break; }
       stats.pages++; pages++;
       const l = listOf(r.data);
-      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: shape(r.data), note: "not a list reply; all_pages ignored", ...(paths ? { fields: paths } : {}), ...miss(r.data), ...told() }; break; }
+      if (!l) { if (pages === 1) return { status: r.status, method: "GET", path: call.path, data: shape(r.data), note: "not a list reply; all_pages ignored", ...(paths ? { fields: paths } : {}), ...miss(r.data), ...told() }; pages--; next=page; stopped='error'; break; }
       if (pages === 1) { merged = r.data; key = l.key; }
-      items.push(...l.items);
+      if (key !== l.key) { pages--; next=page; stopped='error'; break; }
+      const offset=pages===1?skip:0;
+      if(offset>l.items.length)throw Error('mcp_page_offset exceeds page length');
+      const rows=l.items.slice(offset);
+      if (maxChars && rows.length) {
+        const candidate=n=>{
+          const slice=items.concat(rows.slice(0,n));
+          const raw=key ? {...merged,[key]:slice} : slice;
+          const before=hidden.n;
+          const data=shape(raw);
+          const result={status:200,method:'GET',path:call.path,data,...(paths?{fields:paths}:{}),...miss(raw),...told(),
+            _auto_paging:{pages:pages-1,items:slice.length,per_page:per,complete:false,stopped:'reply_budget',next_page:page,
+              next:{page,per_page:per,mcp_page_offset:offset+n}}};
+          hidden.n=before;
+          return result;
+        };
+        if(JSON.stringify(candidate(rows.length),null,1).length>maxChars-256) {
+          let lo=0, hi=rows.length;
+          while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(JSON.stringify(candidate(mid),null,1).length<=maxChars-256)lo=mid;else hi=mid-1;}
+          if (!lo && !items.length && JSON.stringify(candidate(1),null,1).length<=maxChars) lo=1;
+          if(lo<rows.length){const out=candidate(lo);if(!out._auto_paging.items)out._auto_paging.error='Single item exceeds reply budget; narrow fields.';return out;}
+        }
+      }
+      items.push(...rows);
       if (l.items.length < per) break; // a short page is the last one
       // Whole pages only, so next_page continues exactly where this reply ends (may pass max_items by < 1 page).
       if (items.length >= max) { next = page + 1; stopped = "max_items"; break; }
@@ -322,7 +358,8 @@ export function makeGithubApi({ gh, env = process.env }) {
     }
     const data = key ? { ...merged, [key]: items } : items;
     return { status: 200, method: "GET", path: call.path, data: shape(data), ...(paths ? { fields: paths } : {}), ...miss(data), ...told(),
-      _auto_paging: { pages, items: items.length, per_page: per, stopped, next_page: next } };
+      _auto_paging: { pages, items: items.length, per_page: per, stopped, next_page: next, complete:stopped==='end',
+        ...(next?{next:{page:next,per_page:per,mcp_page_offset:0}}:{}), ...(stopped==='error'?{error:'Could not read the next page'}:{}) } };
   }
   return { tools: { github_api }, stats: () => ({ ...stats, graphql_writes: String(env.API_GRAPHQL_WRITES || "").toLowerCase() === "on" }) };
 }
