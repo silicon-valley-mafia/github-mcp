@@ -140,6 +140,7 @@ function extraArgs(c) {
 const EXTRA_TEXT = {
   verbosity: "`verbosity` - `full` (default) | `lean` (no API links; users -> login; repos -> full_name) | `minimal` (lean + long text cut)",
   all_pages: "`all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)",
+  page_offset: "`page_offset` - with `all_pages`: resume inside a large page using `_auto_paging.next`",
   max_items: "`max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)",
   idempotency_key: "`idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying",
   keep_fields: "`keep_fields` - keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. `[\"number\",\"title\",\"user.login\"]`; max 50",

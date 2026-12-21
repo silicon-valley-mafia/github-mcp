@@ -7,7 +7,7 @@
 //    default 40 s - clients time out at 60-120 s) or the reply budget (OUTPUT_MAX_CHARS; the page that would cross it
 //    is not added, unless it is the first);
 //  - a failing later page stops paging and is reported (`_auto_paging.error`); the pages already fetched are kept.
-// tools/list: the two arguments are added to the schema of every pageable tool (copies; nothing is mutated).
+// tools/list: the paging arguments are added to the schema of every pageable tool (copies; nothing is mutated).
 // They are removed before the call is forwarded, so the official server never sees them.
 export const MAX_ITEMS_DEFAULT = 200, MAX_ITEMS_CAP = 1000, MAX_PAGES = 20;
 
@@ -36,7 +36,7 @@ export function augmentTool(tool) {
     ...tool,
     description: `${tool.description || ""} [custom-github-mcp: all_pages=true fetches the following pages too, capped by max_items; the reply's _auto_paging.next continues exactly]`.trim(),
     inputSchema: { ...s, properties: { ...s.properties,
-      all_pages: { type: "boolean", description: "Fetch the following pages too (whole pages, capped). Default false." },
+      all_pages: { type: "boolean", description: "Fetch more pages, capped. If the first page is oversized, continue with _auto_paging.next including page_offset. Default false." },
       page_offset: {type:'integer', minimum:0, description:'With all_pages: skip exactly this many already returned items in the starting page. Use _auto_paging.next.'},
       max_items: { type: "integer", description: `With all_pages: stop after about this many items (default ${MAX_ITEMS_DEFAULT}, max ${MAX_ITEMS_CAP}; whole pages)` },
     } },
@@ -124,7 +124,11 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
       const mid = Math.ceil((lo+hi)/2);
       if (ser(partial(mid)).length <= maxChars) lo=mid; else hi=mid-1;
     }
-    if (lo < items.length) {
+    if (lo === items.length && ser(merged).length > maxChars - 500) {
+      // All rows fit once bulky sibling fields are removed. Preserve the
+      // real page boundary and cursor evidence from v0 for the next step.
+      merged = lp.path.length ? setAt({},lp.path,items) : items;
+    } else if (lo < items.length) {
       const out = partial(lo);
       return {...first,result:{...first.result,content:[{type:'text',text:ser(out)}],
         ...(first.result.structuredContent !== undefined ? {structuredContent:out} : {})}};
@@ -164,7 +168,12 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   const meta = { pages, items: items.length, complete, stopped_by: stop, next: nextArgs, ...(error ? { error } : {}) };
   merged = setAt(merged, lp.path, items);
   if (mode === "cursor" && info) merged = setPageInfo(merged, info);
-  const out = Array.isArray(merged) ? { items: merged, _auto_paging: meta } : { ...merged, _auto_paging: meta };
+  let out = Array.isArray(merged) ? { items: merged, _auto_paging: meta } : { ...merged, _auto_paging: meta };
+  if (maxChars && ser(out).length > maxChars) {
+    // Preserve rows over optional page metadata, including a long error string.
+    if (meta.error) meta.error = 'Page incomplete';
+    out = {...setAt({},lp.path.length ? lp.path : ['items'],items),_auto_paging:meta};
+  }
   const res = { ...first.result, content: [{ type: "text", text: ser(out) }] };
   if (first.result.structuredContent !== undefined) res.structuredContent = out;
   return { ...first, result: res };
