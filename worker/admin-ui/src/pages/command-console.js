@@ -62,10 +62,12 @@ export function safeResult(response) {
     }
     if (Array.isArray(v)) return v.slice(0,100).map(item=>clean(item,key,depth+1));
     const out = Object.create(null);
+    let index = 0;
     for (const [k,item] of Object.entries(v).slice(0,100)) {
       if (remaining <= 0) { out.truncated = true; break; }
-      const label = /^[a-zA-Z][a-zA-Z0-9_]{0,30}$/.test(k) && !secret.test(k) && !/^(gh\w_|github_pat_|canary)/i.test(k) ? k : 'hidden_' + remaining;
-      out[label] = label === k ? clean(item,k,depth+1) : '[hidden]';
+      // Map arbitrary response keys (including aliases) to neutral labels.
+      const label = /^(id|number|status|total|count|risk|size|missing_permissions|total_count|method|state|type|conclusion|data|items|nodes|edges|result|results|errors|ok|dry_run|pageInfo|viewer|repository|owner|login|name|issues|url|path|permissions|message|headers|body)$/.test(k) ? k : 'field_' + (++index);
+      out[label] = clean(item,k,depth+1);
     }
     return out;
   }
@@ -166,8 +168,9 @@ export function consoleBox(schema) {
       try {
         const result = await request(endpoint,{...body,dry_run:isPreview});
         if (revision !== current) return;
-        if (result.error || result.isError || result.outcome_unknown || result.ok === false) {
-          status.textContent = result.outcome_unknown ? 'Outcome unknown. Check before repeating.' : 'Request refused or failed.';
+        if (!result || typeof result !== 'object' || result.error || result.isError || result.outcome_unknown || result.ok === false ||
+            (result.ok !== true && !result.text && !result.content && !result.dry_run)) {
+          status.textContent = result?.outcome_unknown ? 'Outcome unknown. Check before repeating.' : 'Request refused or failed.';
           return;
         }
         if (isPreview) { preview = snapshot; run.disabled = false; }
@@ -179,7 +182,7 @@ export function consoleBox(schema) {
     }
     if (isPreview) return send();
     confirmCommand('Run '+label+' · Risk '+risk,
-      'Execute the reviewed request for '+(body.account || 'the resolved installation')+'? '+
+      'Execute the reviewed request for '+(/^[a-z0-9-]{1,39}$/i.test(body.account || '') ? body.account : 'the resolved installation')+'? '+
       (risk >= 4 ? 'This can change or delete data or permissions.' : 'This is not a dry run.'),risk >= 4,send);
   }
   box.append(dry,run,status,output);
