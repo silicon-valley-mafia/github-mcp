@@ -319,6 +319,8 @@ async function exercise(browser, width, height, colorScheme) {
           await scan(page);
           await click(button('Settings'));
           assert.equal(await page.locator('main dt').count(),19);
+          await click(button('Edit'));
+          await click(button('Discard draft'));
           const edit = page.getByText('Edit on the classic page',{exact:true});
           assert.equal(await edit.getAttribute('href'),'/admin/connections#:~:text=' + encodeURIComponent(conn));
           await click(edit);
@@ -336,6 +338,125 @@ async function exercise(browser, width, height, colorScheme) {
         await inventory();
         await click(button('Retry'));
         await search.waitFor();
+        const setup = page.getByRole('dialog',{name:'New agent'});
+        const editor = page.getByRole('dialog',{name:'Edit agent'});
+        const review = page.getByRole('dialog',{name:'Review and save'});
+        const entered = 'a0b1c2d3e4f50617';
+        const fill = async (container,name,value) => {
+          const field = container.locator(`input[name="${name}"]`);
+          await click(field);
+          await field.fill(value);
+        };
+        const inspect = async container => {
+          for (const control of await container.locator(controls).all()) {
+            if (await control.isVisible() && await control.isEnabled()) seen.add(await control.evaluate(key));
+          }
+          await scan(page);
+        };
+        const commit = async name => {
+          const loaded = page.waitForEvent('domcontentloaded');
+          await click(button(name));
+          await loaded;
+        };
+        await click(button('New agent'));
+        await click(button('Cancel setup'));
+        await click(button('New agent'));
+        await fill(setup,'id',entered);
+        await fill(setup,'label','Review fixture');
+        await inspect(setup);
+        await click(button('Next'));
+        await click(button('Previous'));
+        await click(button('Next'));
+        await inspect(setup);
+        for (const choice of ['full','read-write','read-only']) await click(button(choice));
+        await click(button('Next'));
+        await fill(setup,'repos','org/one');
+        await inspect(setup);
+        await click(button('Add typed label'));
+        await click(button('Remove org/one'));
+        await fill(setup,'repos','org/one');
+        await click(button('Add typed label'));
+        await click(button('Next'));
+        await inspect(setup);
+        for (const identity of ['user','reserve','auto']) await click(button(identity));
+        await fill(setup,'extra_tokens','none');
+        await fill(setup,'token_access','main');
+        await click(button('Review setup'));
+        await button('Save changes').waitFor();
+        await scan(page);
+        assert.match(await review.textContent(), /once connected/);
+        await commit('Save changes');
+        await page.locator('main dl').waitFor();
+        const created = server.stored().connections[entered];
+        assert.equal(created.label,'Review fixture');
+        assert.equal(created.tier,'read-only');
+        assert.deepEqual(created.repos,['org/one']);
+        assert.deepEqual(created.token_access,['main']);
+        assert.equal(created.extra_tokens,'none');
+        await click(button('Edit'));
+        await inspect(editor);
+        for (const field of await editor.locator('input').all()) await click(field);
+        for (const choice of await editor.locator('.choices button').all()) await click(choice);
+        for (const toggle of await editor.getByRole('switch').all()) { await click(toggle); await click(toggle); }
+        await click(button('Remove org/one'));
+        await click(button('org/one'));
+        await fill(editor,'repos','org/two');
+        await click(button('Add typed label'));
+        await click(button('Remove org/two'));
+        await fill(editor,'full_app','5');
+        await click(button('Review and save'));
+        await button('Save changes').waitFor();
+        assert.ok(await review.evaluate(node=>node.classList.contains('agent-risk')));
+        await scan(page);
+        await page.keyboard.press('Shift+Tab');
+        assert.ok(await button('Save changes').evaluate(node=>node===document.activeElement));
+        await page.keyboard.press('Tab');
+        assert.ok(await button('Cancel review').evaluate(node=>node===document.activeElement));
+        await page.keyboard.press('Escape');
+        await review.waitFor({state:'hidden'});
+        assert.equal(await editor.locator('[name=full_app]').inputValue(),'5');
+        await click(button('Discard draft'));
+        assert.deepEqual(server.stored().connections[entered],created);
+        await click(button('Edit'));
+        await fill(editor,'calls_per_minute','12');
+        // Simulate another tab changing two fields; neither choice writes.
+        const concurrent = server.stored();
+        concurrent.connections[entered].label = 'Changed elsewhere';
+        concurrent.connections[entered].listing = 'compact';
+        server.m.set('profiles', JSON.stringify(concurrent));
+        await click(button('Review and save'));
+        await click(button('Use current').first());
+        await click(button('Keep mine').first());
+        assert.equal(await editor.locator('[name=calls_per_minute]').inputValue(),'12');
+        await click(button('Review and save'));
+        await button('Save changes').waitFor();
+        await click(button('Cancel review'));
+        await click(button('Review and save'));
+        await click(button('Save changes'));
+        await button('Undo').waitFor();
+        assert.deepEqual(server.stored().connections[entered],{...created,label:'Changed elsewhere',calls_per_minute:12});
+        await click(button('Undo'));
+        await commit('Save changes');
+        await page.locator('main dl').waitFor();
+        assert.deepEqual(server.stored().connections[entered],concurrent.connections[entered]);
+        await click(page.getByText('Back to agents',{exact:true}));
+        await search.waitFor();
+        const checks = page.locator('main input[type=checkbox]');
+        const selected = await checks.evaluateAll(nodes=>nodes.map(node=>node.name.slice(7)));
+        assert.ok(selected.length>=2);
+        for (const checkbox of await checks.all()) await click(checkbox);
+        const beforeBulk = server.stored().connections;
+        await click(button('Review switch off'));
+        await button('Switch off selected').waitFor();
+        await scan(page);
+        assert.equal(await review.locator('h3').count(),selected.length);
+        for (const key of selected) assert.ok((await review.textContent()).includes(key));
+        await commit('Switch off selected');
+        await search.waitFor();
+        for (const key of selected) {
+          assert.deepEqual(server.stored().connections[key],{...beforeBulk[key],enabled:false});
+          assert.equal(server.stored().history[key][0].profile.enabled,true);
+        }
       }
       if (classic && id !== 'home' && id !== 'agents') {
         await click('main a');
