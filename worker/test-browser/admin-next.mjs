@@ -10,22 +10,28 @@ const sizes = [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080]
 const controls = 'button,a[href],input,select,textarea,[tabindex="0"]';
 const out = process.env.OUT_DIR || 'admin-next-report';
 const report = [];
-const morePattern=/\/admin\/api\/(runner-settings|repos|state|listed|mode|timer|backups|session|status|home|tokens|quota-settings|stop-scope|codeguard)$/;
+const morePattern=/\/admin\/api\/(runner-settings|repos|state|listed|mode|timer|backups|session|status|home|tokens|quota-settings|stop-scope|codeguard|tests|usage|events)(?:\?.*)?$/;
 async function stubMore(page,record) {
   const answer=moreFixture();
   await page.route(morePattern,r=>{
     const req=r.request(),key=new URL(req.url()).pathname.split('/').pop();
     const body=req.method()==='POST'?req.postDataJSON():null;
-    if(body)record.set(key+':'+(body.action||''),req.postDataBuffer());
+    if(body)record.set(key+':'+(body.action||'')+(key==='timer'&&body.minutes===null?'remove':''),req.postDataBuffer());
     if(key==='backups'&&body?.action==='save'&&body.name==='prior'&&!body.overwrite)
       return r.fulfill({status:409,json:{exists:true,error:'Existing name'}});
+    const q=new URL(req.url()).searchParams;
+    if(key==='events'&&q.has('path'))return r.fulfill({json:{rev:2,path:q.get('path'),total:2,
+      events:[{at:'2026-01-01',text:q.has('before')?'Older fixture':'Recent fixture'}],
+      more:!q.has('before'),next:q.has('before')?null:'o1'}});
+    if(key==='events'&&q.has('years_before'))return r.fulfill({json:{...answer(key,body),weeks:[],weeks_more:null}});
+    if(key==='events'&&body)return r.fulfill({json:body.action==='flush'?{wrote:[]}:{cfg:answer(key).cfg}});
     return r.fulfill({json:answer(key,body)});
   });
 }
 async function classicMore(context,base) {
   const old=await context.newPage(), bodies=new Map();
   old.setDefaultTimeout(8000);
-  old.on('dialog',d=>d.accept());
+  old.on('dialog',d=>d.accept(d.type()==='prompt'?'CLEAR example/audit':undefined));
   try {
     await stubMore(old,bodies);
     async function send(selector,path) {
@@ -39,18 +45,37 @@ async function classicMore(context,base) {
     await send('#lnone','listed');
     await old.locator('[data-rp=LOG_KEEP_REPO]').fill('example/logs');
     await send('[data-rpsave=LOG_KEEP_REPO]','repos');
+    await send('[data-rotate=audit]','repos');
+    await send('#rpstorage button:text-is("Resolve pending change")','repos');
+    await send('#rpstorage button:text-is("Clear plan (keep current pointers)")','repos');
     await send('#cfSave','quota-settings');
+    await old.locator('#cgspec').fill('example/site:src');
+    await old.locator('#cgsave').evaluate(b=>b.click());
+    await old.waitForFunction(()=>document.getElementById('cgmsg').textContent.includes('saved'));
+    await old.locator('#clock').evaluate(b=>b.click());
+    await old.waitForFunction(()=>document.getElementById('smsg').textContent.includes('locked'));
+    await old.waitForFunction(()=>document.getElementById('clock').textContent.startsWith('Unlock'));
+    await old.locator('#clock').evaluate(b=>b.click());
+    await old.waitForFunction(()=>document.getElementById('smsg').textContent.includes('unlocked'));
     await old.goto(base+'/admin/maintenance');
     await old.locator('#info').filter({hasText:'Login mode'}).waitFor({state:'attached'});
     await old.locator('#mode').selectOption('either');
     await send('#mset','mode');
     await old.locator('#mins').fill('45');
     await send('#tset','timer');
+    await send('#tclr','timer');
     await old.locator('#bname').fill('sample');
     await send('#bsave','backups');
     await send('#bref','backups');
     await send('[data-b=latest] [data-ba=preview]','backups');
     await send('[data-b=latest] [data-ba=restore]','backups');
+    await send('[data-b="save:prior"] [data-ba=delete]','backups');
+    await old.goto(base+'/admin/apps');
+    await old.locator('#duapp').selectOption('extra');
+    await old.locator('#dusec').fill('a'.repeat(40));
+    await send('#dusecsave','tokens');
+    await send('#duon','tokens');
+    await send('[data-dux]','tokens');
     return bodies;
   } finally {await old.close();}
 }
@@ -213,7 +238,7 @@ async function exercise(browser, width, height, colorScheme) {
   await stubCatalog(page,catalogBodies);
   page.on('pageerror', e => errors.push(e.name));
   page.on('request', req => {
-    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands|server|signin|backups)\.[a-f0-9]{20}\.js$/);
+    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands|server|signin|backups|checks|usage|events)\.[a-f0-9]{20}\.js$/);
     if (chunk) chunks.push(chunk[1]);
     if (/^\/admin\/(api|next-data)\//.test(new URL(req.url()).pathname)) api++;
   });
@@ -968,10 +993,10 @@ async function exercise(browser, width, height, colorScheme) {
         }
         const match=key=>{
           assert.ok(reference.has(key)&&sent.has(key),key);
-          assert.deepEqual(sent.get(key),reference.get(key));
+          assert.equal(sent.get(key).toString('utf8'),reference.get(key).toString('utf8'),key);
         };
         assert.ok(!chunks.some(n=>['server','signin','backups'].includes(n)));
-        for(const [section,title] of [['server','Server settings'],['signin','Sign-in'],['backups','Backups']]) {
+        for(const [section,title] of [['server','Server settings'],['signin','Sign-in'],['backups','Backups'],['checks','Checks'],['usage','Usage'],['events','Events']]) {
           const before=chunks.length;
           await click(page.getByRole('link',{name:title,exact:true}));
           await page.waitForURL(current+'/'+section);
@@ -1001,13 +1026,21 @@ async function exercise(browser, width, height, colorScheme) {
             await review('Review quota');
             match('quota-settings:');
             await change('code-spec','example/site:src');
-            await review('Review guarded paths',false);
+            await review('Review guarded paths');
+            match('codeguard:set');
             await review('Reset guarded paths',false);
             await review('Lock code');
-            await review('Unlock code',false);
+            match('codeguard:lock');
+            await review('Unlock code');match('codeguard:unlock');
             await click(control('stop-code'));
             await click(control('stop-commands'));
             await review('Review stop scope');
+            await review('Resolve pending change');match('repos:resolve');
+            await page.reload();
+            await change('clear-plan','CLEAR example/audit');
+            await review('Clear plan');match('repos:clear');
+            await page.reload();
+            await review('Rotate audit');match('repos:rotate');
           } else if(section==='signin') {
             await click(control('login-mode'));
             await control('login-mode').selectOption('either');
@@ -1016,7 +1049,7 @@ async function exercise(browser, width, height, colorScheme) {
             await change('timer-minutes','45');
             await review('Review timer');
             match('timer:');
-            await review('Remove timer',false);
+            await review('Remove timer');match('timer:remove');
             await change('session-length','30');
             await review('Review session length');
             await click(button('Show secret'));
@@ -1025,10 +1058,12 @@ async function exercise(browser, width, height, colorScheme) {
             await click(button('Review client secret'));
             assert.equal(await control('client-extra').inputValue(),'');
             assert.ok(!(await page.content()).includes('a'.repeat(40)));
-            await click(button('Cancel review'));
-            await review('Disable user sign-in',false);
-            await review('Remove example',false);
-          } else {
+            await click(button('Apply change'));
+            await page.locator('dialog[open]').waitFor({state:'hidden'});
+            match('tokens:app_secret');
+            await review('Disable user sign-in');match('tokens:user_signin');
+            await review('Remove example');match('tokens:user_remove');
+          } else if(section==='backups') {
             await change('save-name','sample');
             await review('Save now');
             match('backups:save');
@@ -1043,10 +1078,32 @@ async function exercise(browser, width, height, colorScheme) {
             await review('Preview latest snapshot');
             await review('Restore latest snapshot');
             match('backups:preview');match('backups:restore');
-            for(const label of ['Restore previewed parts','Preview prior','Restore prior','Delete prior','Preview version aaaaaaaa','Restore version aaaaaaaa'])await review(label,false);
+            for(const label of ['Restore previewed parts','Preview prior','Restore prior','Preview version aaaaaaaa','Restore version aaaaaaaa'])await review(label,false);
+            await review('Delete prior');match('backups:delete');
             await click(button('Reload'));
+          } else if(section==='checks') {
+            await click(button('Refresh checks'));
+            await review('Run Fixture',false);
+            await review('Run all');
+          } else if(section==='usage') {
+            await click(control('usage-period'));await control('usage-period').selectOption('custom');
+            await change('usage-from','2026-01-01');await change('usage-to','2026-01-07');
+            for(const name of ['usage-tests','usage-compare','usage-auto','usage-connection'])await click(control(name));
+            await click(button('Load usage'));
+            for(const label of ['Download CSV','Download JSON'])await click(button(label));
+          } else {
+            await click(button('Refresh events'));
+            await click(button('2026-W50'));
+            await click(button('More events'));
+            await change('event-filter','Older');
+            await page.getByText(/Older fixture/).waitFor();
+            await click(button('Close week'));
+            await click(button('Older years'));
+            await click(control('event-on'));
+            await change('event-repo','example/other');await change('event-branch','main');
+            await review('Review archive settings');await review('Write pending events');
           }
-          assert.deepEqual(chunks.slice(before),[section]);
+          assert.ok(chunks.slice(before).length && chunks.slice(before).every(n=>n===section));
           await scan(page);
           assert.ok(!(await page.content()).includes('CANARY_'));
           for(const anchor of await page.locator('main a:not([href="/admin/next/more"])').all()) {

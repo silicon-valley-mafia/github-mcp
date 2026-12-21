@@ -27,6 +27,7 @@ export function storageLock() {
 // Per-page state. All More writes stop here; no dispatch or user session changes.
 export function moreFixture() {
   const queue={name:'QUEUE_SHARE_MAX',value:'50',default:50,lo:1,hi:100,scope:'worker',off_ok:false,unit:'%',help:'Maximum queue share'};
+  let guard={spec:'example/site:src',lock:false};
   const backups={saves:[{name:'prior',connections:1,at:'2026-01-01'}],versions:[{sha:'a'.repeat(40),at:'2026-01-02',message:'fixture'}],
     max_saves:50,parts:['profiles','settings','tokens','connect'],catalog_at:'2026-01-03',
     preview:{from:'latest',at:'2026-01-02',parts:['settings'],diff:{settings:{changes:['QUEUE_SHARE_MAX: 50 → 40']}}}};
@@ -42,12 +43,20 @@ export function moreFixture() {
     if(key==='tokens') return keysFixture();
     if(key==='session')return {minutes:b?.minutes||60,exp:Date.now()+3600000,now:Date.now()};
     if(key==='listed')return {ok:true,value:b.value,names:[]};
-    if(key==='repos')return b?{ok:true,variables:{LOG_KEEP_REPO:'updated'}}:{choices:['example/logs'],audit_secret:[],settings:[
+    if(key==='repos')return b?{ok:true,variables:{LOG_KEEP_REPO:'updated'}}:{choices:['example/logs'],audit_secret:[],
+      pending_plan:{roles:['audit'],source:'example/audit',next:'example/next',revision:3,active:false,canClear:true},
+      storage:[{role:'audit',current:'example/audit',ready:true,old:[]}],settings:[
       {name:'LOG_KEEP_REPO',value:'',label:'Runner logs',help:'Private target',off:true}]};
-    if(key==='status')return {status:{runner:'off'},alerts:[],code_guard:{spec:'example/site:src',lock:false},quotaSettings:{override:'off',saverPercent:90,alertPercents:[50,80]}};
-    if(key==='codeguard')return {ok:true,code_guard:{spec:b.spec||'example/site:src',lock:b.action==='lock'}};
+    if(key==='status')return {status:{runner:'off'},alerts:[],code_guard:guard,quotaSettings:{override:'off',saverPercent:90,alertPercents:[50,80]}};
+    if(key==='codeguard'){
+      guard={spec:b.action==='set'?b.spec||'example/site:src':guard.spec,lock:b.action==='set'?guard.lock:b.action==='lock'};
+      return {ok:true,code_guard:guard};
+    }
     if(key==='quota-settings'||key==='stop-scope')return {ok:true};
     if(key==='home')return {scope:{commands:false,code:false}};
+    if(key==='tests')return b?{ok:true,suite:b.suite}:{suites:[{id:'fixture',name:'Fixture',file:'fixture.yml',last:{status:'completed',conclusion:'success'}}]};
+    if(key==='usage')return {enabled:true,days:[],missing:[],totals:{calls:0},by_tool:[],conn_ids:['admin']};
+    if(key==='events')return {cfg:{on:true,repo:'example/events',branch:'main',rev:2},outbox:{count:1},weeks:[{key:'2026-W50',path:'events/2026/W50.jsonl'}],weeks_more:'2026'};
     if(key==='state')return {listed:{value:'',defaults:['read_file'],names:['read_file']},default_tier:'read-only',profiles_enforced:true,
       rows:[],tiers:['read-only'],log:[],mode:'both',mode_source:'page',master_password_set:true};
     throw new Error('Unstubbed More action');

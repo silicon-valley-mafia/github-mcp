@@ -2,6 +2,14 @@
 
 ## New admin page (/admin/next, in progress)
 
+**More → Checks** shows each health suite and latest outcome. **Run all** offers one review and submits the same single-suite request as classic for each check. The existing 10-minute cooldown still applies per suite. Refresh reads results without starting workflows.
+
+**More → Usage** uses the same rollup and charts as classic. Select rolling periods, all recorded data, or custom UTC dates; filter by connection, include test calls or compare a previous period. Expand charts or tap their marks for details. Export CSV or JSON for complete ranges. If the runner is asleep, only an explicit **Start runner** starts it. Cloudflare quota stays on Home.
+
+**More → Events** lists weekly files, supports older years and pages of up to 50 events, and filters loaded entries without querying GitHub. Review archive configuration or write pending events through existing routes. If a write reply is lost, check its status rather than resending.
+
+For historical settings use **Review settings history and restore** on Server settings. It preselects only Settings in Backups; preview the target snapshot before replacing settings. Individual runner repository-variable edits have no classic per-field history, so immediate **Undo** checks the current values and re-sends only the previous values for those rows.
+
 **More → Server settings** (`/admin/next/more/server`) groups the settings reported by the server. Open a group to see each variable's help, default, units, range and whether `off` is allowed. Blank restores the default. `QUEUE_SHARE_MAX` accepts 1–100%, default 50%, and affects new admissions only. Review shows just the changed rows. Worker rows apply immediately, runner rows at the next runner start and workflow rows at the next run. Saving does not restart the runner. **Undo** checks that the saved variables still match before offering the reverse change. For older Worker settings, preview a settings-only restore in Backups.
 
 The page also manages directly listed tools, repository targets, rollover and recovery when available, Cloudflare saver thresholds, code protection and emergency stop scope. Rotation is an explicit operation that requests handover, not a side effect of saving settings. `HOUSEKEEPING_BACKUP_REPO` stores housekeeping records and falls back to `LOG_KEEP_REPO`; it does not select the profiles repository. `SCHEDULE_WATCH_REPOS` watches missed schedules, not snapshot frequency. Deployment-only variables (`DEFAULT_TIER`, `PROFILES`, `AUDIT`, `TOOL_LISTING`, `RUNNER_LAYOUT`, `MCP_ALLOWED_ORIGINS`, `OAUTH`) still use Worker settings in GitHub.

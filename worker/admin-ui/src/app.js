@@ -97,7 +97,7 @@ function start() {
     else if (key === "access") main.append(section("keys",title));
     else if (key === "commands") main.append(section("commands",title));
     else if (key === "more") {
-      const pages = {server:"Server settings",signin:"Sign-in",backups:"Backups"};
+      const pages = {server:"Server settings",signin:"Sign-in",backups:"Backups",checks:"Checks",usage:"Usage",events:"Events"};
       const selected = location.pathname.split("/")[4];
       if (Object.hasOwn(pages,selected)) {
         heading.textContent = pages[selected];
