@@ -2,7 +2,8 @@
 
 ### Official backend health and shutdown
 
-The Actions runner checks the official binary PID separately from Node. Every 20 seconds a local `tools/list` probe has a 5-second timeout. `/status` exposes `official_health` with `degraded`, `failures`, `probes` and `restart_requests`. A dead PID or 3 consecutive failed probes triggers independent binary recovery with the last working feature flags, up to 5 restarts per run. Recovery refreshes local discovery without re-registering, replaying calls, or polling the Worker. A confirmed registration recovery clears the dropped flag.
+The Actions runner checks the official binary PID separately from Node. Every 20 seconds a local `tools/list` probe has a 5-second timeout. `/status` exposes `official_health` with `degraded`, `failures`, `probes` and `restart_requests`. A dead PID or 3 consecutive failed probes triggers independent binary recovery with the last working feature flags, up to 5 restarts per run. Recovery refreshes local discovery without re-registering, replaying calls, or polling the Worker. A confirmed registration recovery clears the dropped flag. Exhausting 5 restarts emits a GitHub Actions error annotation and a job summary before the failed exit. During incomplete discovery the startup script retries only the local list after 1, 2 and 4 seconds; if still degraded it omits the catalog from registration rather than replacing the last complete Worker snapshot.
+
 
 Background URL jobs contribute to `in_flight` until cleanup. Handover uses the existing 30-second grace and 24 drain checks spaced 5 seconds apart. The final signal drain shares `AUDIT_SHUTDOWN_MS` (default 20,000 ms); cancellation can impose a shorter external deadline. Inspect the destination for any unresolved saves.
 ### Runner registration limits

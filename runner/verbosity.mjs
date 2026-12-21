@@ -76,6 +76,7 @@ export function slim(v, level, depth = 0, asProp = false) {
     if (k.endsWith("_url") && !KEEP_URLS.has(k)) continue;
     if (k === "url" && typeof x === "string" && /^https:\/\/api\.github\.com\//.test(x)) continue;
     if (k === "reactions" && x && typeof x === "object" && "total_count" in x) { o.reactions = x.total_count; continue; }
+    if (k === '_auto_paging' || k === 'pageInfo') { out[k] = x; continue; }
     const y = slim(x, level, depth + 1, true);
     if (level === "minimal" && (y === null || (Array.isArray(y) && !y.length) || (y && typeof y === "object" && !Array.isArray(y) && !Object.keys(y).length))) continue;
     o[k] = y;

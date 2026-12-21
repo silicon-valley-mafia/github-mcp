@@ -145,6 +145,17 @@ export function shapeReply(reply, toolName, cfg, stats) {
   const room=Math.min(512,Math.floor(cfg.maxChars/8));
   let left=cfg.maxChars-room, count=textItems.length;
   const shares=new Map();
+  // Pagination already allocated the primary block. Drop optional display
+  // notes before allowing a second pass to invalidate its continuation.
+  const paged=textItems.find(c=>c.text.includes('"_auto_paging"') && c.text.length<=cfg.maxChars);
+  if(paged) {
+    const remaining=cfg.maxChars-paged.text.length;
+    const extra='Additional display notes omitted to preserve the page continuation.';
+    const kept=res.content.filter(c=>!isText(c)||c===paged);
+    if(remaining>=extra.length)kept.push({type:'text',text:extra});
+    if(stats)stats.trimmed++;
+    return {...reply,result:{...res,content:kept}};
+  }
   for(const item of [...textItems].sort((a,b)=>a.text.length-b.text.length)) {
     const share=Math.min(item.text.length,Math.floor(left/count--));
     left-=share;shares.set(item,share);

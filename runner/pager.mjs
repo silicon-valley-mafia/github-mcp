@@ -87,14 +87,24 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   if (tool.name === 'pull_request_read') {
     if (mode === 'page') delete base.after; else delete base.page;
   }
-  const deadline = now() + cfg.timeMs;
+  const deadline = now() + Math.min(cfg.timeMs ?? 40000,105000);
   const limitChars = maxChars ? maxChars - 2000 : Infinity;
 
   let pageNo = mode === "page" ? Math.max(1, Number(base.page) || 1) : null;
   let cursor = mode === "cursor" ? base.after : undefined;
   const pageArgs = () => ({ ...base, ...(perKey ? { [perKey]: per } : {}), ...(mode === "page" ? { page: pageNo } : cursor ? { after: cursor } : {}) });
 
-  const first = await call(pageArgs());
+  // Bound the caller's wait even when a later upstream body stalls.
+  const fetchPage = async () => {
+    const left = Math.max(1,deadline-now());
+    let timer;
+    try {
+      return await Promise.race([call(pageArgs()),new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(Error('Page deadline exceeded')),left);
+      })]);
+    } finally {clearTimeout(timer);}
+  };
+  const first = await fetchPage();
   const v0 = parse(first);
   if (isErr(first) || v0 === undefined) return first; // errors and non-JSON replies pass through unchanged
   const lp = listPath(v0);
@@ -150,7 +160,7 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
     if (now() >= deadline) { stop = "time"; break; }
     if (mode === "page") pageNo++; else cursor = info.endCursor;
     let r;
-    try { r = await call(pageArgs()); }
+    try { r = await fetchPage(); }
     catch { stop = 'error'; error = 'Could not read the next page'; break; }
     const v = parse(r);
     const arr = v === undefined ? undefined : getAt(v, lp.path);
