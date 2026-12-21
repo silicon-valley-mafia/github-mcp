@@ -1,5 +1,22 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+test('IDEMPOTENCY_BUSY counts down mean service time minus oldest age to one second', () => {
+  let t = 0;
+  const store = makeIdempotencyStore({ ttlMs: 60000, max: 10 }, () => t);
+  for (const ms of [6000, 10000]) {
+    const call = store.begin('sample-' + ms, 'hash');
+    t += ms;
+    call.finish('{}', true);
+  }
+  for (let i=0; i<500; i++) assert.equal(store.begin(String(i), 'hash').kind, 'run');
+  const busy = () => store.begin('overflow', 'hash');
+  assert.deepEqual(busy(), {kind:'busy', seconds:8});
+  t += 3000;
+  assert.equal(busy().seconds, 5);
+  t += 6000;
+  assert.equal(busy().seconds, 1);
+});
+
 import { addKeyToSchemas, argsHash, makeIdempotencyStore, withIdempotency, idempotencyConfig, ARG } from "../idempotency.mjs";
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));

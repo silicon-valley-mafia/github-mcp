@@ -1,11 +1,21 @@
-import { retryHeaders, retrySeconds, retryText } from './retry.js';
+import { retryHeaders, retrySeconds, retryText, wakeRetry } from './retry.js';
 import { rateDelay } from './profiles.js';
 import { POLICY_MS } from './hot-reads.js';
 
 // Includes calls waiting for wake, branch admission or a runner slot.
 let inFlight = 0, serviceMs = 1000;
-const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight / 200)));
-const wakeDelay = (role = 'a') => retrySeconds((wakeMem[role] || Date.now()) + 60000 - Date.now());
+// Cloudflare Quick Tunnels reject requests above 200 concurrent forwards (#79).
+const QUICK_TUNNEL_CONCURRENCY = 200;
+const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight / QUICK_TUNNEL_CONCURRENCY)));
+let wakeSamples = {};
+function observeWake(role, registeredAt) {
+  const mark = wakeMem[role];
+  const ms = Number(registeredAt) - mark;
+  if (mark && ms > 0 && ms <= WAKE_DEDUP_MS) wakeSamples[role] = { at: Number(registeredAt), ms };
+}
+function wakeDelay(role = 'a') {
+  return wakeRetry(wakeMem[role], wakeSamples[role], Date.now());
+}
 function hinted(response, seconds) {
   if (seconds) response.headers.set('retry-after', String(seconds));
   return response;
@@ -108,7 +118,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { wakeSamples = {}; serviceMs = 1000; resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -181,7 +191,6 @@ export function auditEvent(connId, tool, args, decision, code) {
   let effect;
   try { effect = effectOf(tool, a); } catch { effect = undefined; }
   return {
-    in_flight: inFlight,
     at: new Date().toISOString(), conn: connId, tool: clip(tool, 80), effect, decision, code: clip(code, 40),
     repo: a.owner && a.repo ? clip(`${a.owner}/${a.repo}`, 140) : undefined,
     branch: clip(a.branch || a.ref || a.head, 120), path: clip(a.path || firstFile, 200),
@@ -300,6 +309,7 @@ async function getRunner(env, fresh = false, role = "a") {
     }
   }
   if (mems[role] !== m) return fresh || mems[role].kv !== binding ? r : mems[role].runner;
+  if (r && !sameRunner(m.runner, r)) observeWake(role, r.at);
   mems[role] = { kv: env.__rawState || env.STATE, runner: r || null, at: Date.now() };
   return mems[role].runner;
 }
@@ -1170,6 +1180,8 @@ async function handleMcp(request, env, ctx) {
     if (isTest) ev.test = "1";
     if (trace) ev.trace = trace;
     const queue = bufferFor(env).queue;
+    // Only the runner-bound audit summary carries load. The PC inbox has a closed projection.
+    ev.in_flight = inFlight;
     const header = auditHeader([...queue.slice(0,39),ev]);
     sent = header.sent;
     // auditHeader reduces to a suffix. Remove only that exact range, never
@@ -1278,7 +1290,7 @@ async function handleMcp(request, env, ctx) {
   if (res && res.status === 429) {
     try { await res.body?.cancel(); } catch {}
     if (sent.length > 1) requeue(bufferFor(env).queue,sent.slice(0,-1));
-    const text = "RUNNER_BUSY (retryable): too many calls in flight at once (the runner's tunnel takes at most 200 at the " +
+    const text = "RUNNER_BUSY (retryable): too many calls in flight at once (the runner's tunnel takes at most " + QUICK_TUNNEL_CONCURRENCY + " at the " +
       "same moment). This call did not reach the runner: nothing was read or changed. Wait a few seconds and repeat it, " +
       "and send fewer calls in parallel.";
     return refusal(text, Number(res.headers.get('retry-after')) > 0 ? retrySeconds(1000 * Number(res.headers.get('retry-after'))) : busyDelay());
@@ -1540,6 +1552,7 @@ async function handleRegister(request, env) {
   // spare run right after this one registered. The mark is freed when this runner is reported dead (forgetRunner
   // releases marks up to runner.at) or signs off, and expires after WAKE_DEDUP_MS anyway.
   await lockCall(env, 'served', runner.retry && lastRecorded ? runner : runner.at, role);
+  observeWake(role, runner.at);
   wakeMem[role] = 0;
   // PR #402 review 2: a newer runner that registered on this instance meanwhile keeps the cache.
   // (Timestamps can tie within a millisecond: the lock's serialized order decides.)

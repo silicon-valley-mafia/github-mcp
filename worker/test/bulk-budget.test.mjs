@@ -315,6 +315,15 @@ test('audit: timer drains a returned batch then its short tail without more traf
   assert.equal(queue.length,0);
 });
 
+import {wakeRetry} from '../src/retry.js';
+test('wake hint: marked countdown, recent observation, expired and absent samples',()=>{
+  const sample={at:100000,ms:12345};
+  assert.equal(wakeRetry(100000,sample,120000),40);
+  assert.equal(wakeRetry(0,sample,120000),13);
+  assert.equal(wakeRetry(0,sample,3700000),30);
+  assert.equal(wakeRetry(0,undefined,120000),30);
+});
+
 import {statusView} from '../src/admin-status.js';
 import {makeQueue, queueConfig, withQueue} from '../../runner/queue.mjs';
 

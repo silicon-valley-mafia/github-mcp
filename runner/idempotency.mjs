@@ -54,7 +54,8 @@ export function idempotencyConfig(env = process.env) {
 
 export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date.now()) {
   const done = new Map();     // key -> { hash, body, at }   (insertion order = age)
-  const running = new Map();  // key -> { hash, promise }
+  const running = new Map();  // key -> { hash, promise, at }
+  let meanMs = 5000, samples = 0; // initial estimate until a keyed call finishes
   const MAX_RUNNING = 500;
   const stats = { stored: 0, replayed: 0, conflicts: 0, joined: 0 };
   const sweep = () => {
@@ -81,13 +82,20 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
         stats.joined++;
         return { kind: "wait", promise: r.promise };
       }
-      if (running.size >= MAX_RUNNING) return { kind: "busy", seconds: retrySeconds(now() - running.values().next().value.at) };
+      if (running.size >= MAX_RUNNING) {
+        const age = Math.max(0, now() - running.values().next().value.at);
+        return { kind: 'busy', seconds: retrySeconds(meanMs - age) };
+      }
       let resolve;
       const promise = new Promise((res) => { resolve = res; });
-      running.set(key, { hash, promise, at: now() });
+      const at = now();
+      running.set(key, { hash, promise, at });
       return {
         kind: "run",
         finish(body, ok, unknown = false, download = null) {
+          // Running mean, then smooth at 1/32 so old timings age out.
+          samples = Math.min(32, samples + 1);
+          meanMs += (Math.max(0, now() - at) - meanMs) / samples;
           running.delete(key);
           if (download) { done.set(key,{hash,download,at:now()}); sweep(); }
           else if (ok) { done.set(key, { hash, body, at: now() }); stats.stored++; sweep(); }
