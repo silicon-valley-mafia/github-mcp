@@ -214,10 +214,17 @@ function queueAudit(env,ctx,ev) {
     if (buffer.timer) return;
     const ticket = buffer.timer = {};
     ctx.waitUntil((async()=>{
-      await new Promise(resolve=>setTimeout(resolve,250));
-      if (buffer.timer !== ticket) return;
-      buffer.timer = null;
-      if (queue.length) await sendQueuedAudit(env,queue);
+      // Keep ownership across a successful send: a failed concurrent POST
+      // may have returned another batch while the tail was waiting.
+      try {
+        do {
+          await new Promise(resolve=>setTimeout(resolve,250));
+          if (buffer.timer !== ticket || !queue.length) return;
+          if (!await sendQueuedAudit(env,queue)) return;
+        } while (buffer.timer === ticket && queue.length);
+      } finally {
+        if (buffer.timer === ticket) buffer.timer = null;
+      }
     })());
   } else {
     buffer.timer = null;
@@ -245,6 +252,7 @@ async function sendQueuedAudit(env, queue) {
     });
     try { await r.body?.cancel(); } catch {}
     if (!r.ok) throw new Error(String(r.status));
+    return true;
   } catch { requeue(queue,events); }
 }
 
@@ -720,7 +728,7 @@ const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 // wake_runner's "up" answer also says how the Worker reaches the runner (#104: RUNNER_TUNNEL quick | named | auto).
 const upText = (r) => `custom GitHub MCP runner is up (${r && r.transport === "vpc" ? `named tunnel via Workers VPC, slot ${r.slot || "default"}` : "Quick Tunnel"}).`;
 
-function recoverFailure(env, runner, role, attempts, ctx) {
+function recoverFailure(env, runner, role, attempts, signal, ctx) {
   return incident(env,role,runner,attempts,()=>runnerAlive(env,runner),async()=>{
     await forgetRunner(env,runner,role);
     const current = mems[role];
@@ -728,7 +736,7 @@ function recoverFailure(env, runner, role, attempts, ctx) {
     if (!ctx) return wake(env,role);
     ctx.waitUntil(wake(env,role).catch(()=>{}));
     return 'already-starting';
-  });
+  },signal);
 }
 
 async function runnerAlive(env, runner) {
@@ -953,16 +961,14 @@ async function handleMcp(request, env, ctx) {
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
     const cached = await callCatalog(env);
     const listAt = Date.now(); // the clock this listing is decided at (3f-2: the tap below gets the same one)
+    if (conn && mirrorOn(env)) tapDecision(ctx, env, conn, "list", method === "tools/call" ? GITHUB_TOOLS_TOOL.name : null, !connectionOff(conn.profile, listAt), "connection_off", listAt);
     // Never cache a dynamic server App switch, a search, or an unguarded catalog.
     const memo = method === 'tools/list' && env.AUTH_GUARD && cached?.hash && conn &&
       (!conn.profile.full_app || conn.profile.full_app === 'off') && !connectionOff(conn.profile,listAt)
       ? listSlot(env,cached,[conn.id,conn.revision,conn.profile,Math.floor(listAt/30000),
         listingMode(env,conn.profile),env.LISTED_TOOLS,modern,origin,env.ICONS,filesOn(env),
         modern && clientFiles(msg.params?._meta?.[META_CAPS]).declared]) : null;
-    if (memo?.text) {
-      if (mirrorOn(env)) tapDecision(ctx,env,conn,'list',null,true,'connection_off',listAt);
-      return listResponse(id,memo.text);
-    }
+    if (memo?.text) return listResponse(id,memo.text);
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -974,9 +980,6 @@ async function handleMcp(request, env, ctx) {
       const connOff = !!(conn && (!conn.profile.full_app || conn.profile.full_app === "off"));
       if (connOff || !(await loadFullAppCfg(env)).on) visible = visible.filter((t) => t.name !== "full_app");
     }
-    // 3f-2: the listing is decided (filtered); observed for tools/list and github_tools alike
-    // (3f-3: guarded first, so with the mirror off not even the pure connectionOff predicate runs for the tap)
-    if (conn && mirrorOn(env)) tapDecision(ctx, env, conn, "list", method === "tools/call" ? GITHUB_TOOLS_TOOL.name : null, !connectionOff(conn.profile, listAt), "connection_off", listAt);
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
       if (!cached) return tt(STARTING_TEXT, true);
@@ -1085,7 +1088,7 @@ async function handleMcp(request, env, ctx) {
     // after a sign-off). Live 2026-12-02: wake_runner said "up" twice after a cancel while every call got
     // RUNNER_STARTING. So ask the runner itself (/status) before saying "up"; two tries so one network blip doesn't
     // replace a healthy runner.
-    const w = r ? await recoverFailure(env,r,'a',2) : await wake(env);
+    const w = r ? await recoverFailure(env,r,'a',2,request.signal) : await wake(env);
     if (w === null) return tt(upText(r), false);
     if (w.startsWith("error")) return tt(`Could not start the runner: ${w}`, true);
     r = await waitForRunner(env,'a',r?.gen);
@@ -1238,7 +1241,7 @@ async function handleMcp(request, env, ctx) {
   }
   if (timedOut || (res && TIMEOUT_STATUSES.has(res.status))) {
     if (res) { try { await res.body?.cancel(); } catch {} }
-    await recoverFailure(env,runner,role,1,ctx);
+    await recoverFailure(env,runner,role,1,request.signal,ctx);
     const name = method === "tools/call" && params ? String(params.name || "") : method;
     let effect = "read";
     try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
@@ -1265,7 +1268,7 @@ async function handleMcp(request, env, ctx) {
     // asked again (it registers only at start), sat idle for 15 min holding its concurrency slot, and 4 wake runs
     // queued behind it, each replacing the last - agents got RUNNER_STARTING for 15 minutes. Like the timeout path and
     // wake_runner: ask the runner itself first; drop it only when it really does not answer.
-    const w = await recoverFailure(env,runner,role,2);
+    const w = await recoverFailure(env,runner,role,2,request.signal);
     if (w === null) {
       const name = method === "tools/call" && params ? String(params.name || "") : method;
       let effect = "read";

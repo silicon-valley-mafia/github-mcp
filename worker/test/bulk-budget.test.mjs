@@ -232,3 +232,70 @@ test('audit: rejected batches survive header count and byte limits',async t=>{
   assert.equal(denied.length,65);
   assert.equal(new Set(denied.map(e=>e.branch)).size,65);
 });
+
+import {incident,listSlot,waitShared} from '../src/burst.js';
+
+test('incident: a cancelled leader releases peers before its probe settles',{timeout:3000},async()=>{
+  const env={STATE:{}}, runner={gen:'held'}, controller=new AbortController();
+  let finish, recoveries=0;
+  const gate=new Promise(resolve=>{finish=resolve;});
+  const recover=async()=>{ recoveries++; return 'started'; };
+  const leader=incident(env,'a',runner,1,()=>gate,recover,controller.signal);
+  const followers=Array.from({length:10},()=>incident(env,'a',runner,2,async()=>false,recover));
+  controller.abort();
+  try {
+    assert.deepEqual(await Promise.all(followers),Array(10).fill('started'));
+  } finally { finish(false); }
+  await assert.rejects(leader,{name:'AbortError'});
+  assert.equal(recoveries,1);
+});
+
+test('wake: concurrent peers retain independent deadlines during a held lookup',{timeout:5000},async()=>{
+  const shared={STATE:{},WAKE_POLL_MS:100};
+  let current=null,reads=0,finish;
+  const gate=new Promise(resolve=>{finish=resolve;});
+  const order=[];
+  const wait=(ms,name)=>waitShared({...shared,WAKE_WAIT_MS:ms},'a',()=>current,async()=>{
+    reads++;
+    await gate;
+    return current={gen:'ready'};
+  }).then(r=>{order.push(name);return r;});
+  const long=wait(3000,'long'), short=wait(25,'short');
+  assert.equal(await short,null);
+  assert.deepEqual(order,['short']);
+  finish();
+  assert.deepEqual(await long,{gen:'ready'});
+  assert.equal(reads,1);
+  assert.deepEqual(order,['short','long']);
+});
+
+test('list LRU: alternating callers hit, ninth evicts least recent and catalog identity fences',()=>{
+  const env={STATE:{}}, catalog={hash:'h'};
+  const slot=id=>listSlot(env,catalog,[id,1]);
+  const a=slot('a'), b=slot('b');
+  for(let i=0;i<10;i++) { assert.equal(slot('a'),a);assert.equal(slot('b'),b); }
+  for(let i=0;i<6;i++)slot(i);
+  assert.equal(slot('a'),a);
+  slot(6);
+  assert.notEqual(slot('b'),b);
+  assert.equal(slot('a'),a);
+  assert.notEqual(listSlot(env,{...catalog},['a',1]),a);
+});
+
+test('audit: timer drains a returned batch then its short tail without more traffic',async t=>{
+  const f=await fixture(t,'tail');
+  f.env.AUDIT='on';
+  const denied=await f.rpc(1,'delete_branch',{owner:'o',repo:'r',branch:'tail'});
+  assert.ok(denied.isError);
+  // Model a failed concurrent POST returning its 20 claimed entries while
+  // the single refusal owns the tail timer. No subsequent call triggers it.
+  const queue=_auditQueue();
+  assert.equal(queue.length,1);
+  queue.unshift(...Array.from({length:20},(_,i)=>({...queue[0],branch:'back-'+i})));
+  await f.drain();
+  assert.equal(f.counts.audit,2);
+  assert.equal(f.events.length,21);
+  assert.equal(new Set(f.events.map(e=>e.branch)).size,21);
+  assert.equal(f.events.at(-1).branch,'tail');
+  assert.equal(queue.length,0);
+});

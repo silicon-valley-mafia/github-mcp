@@ -54,7 +54,7 @@ export async function claimOnce(env, role, claim) {
 
 // One incident for a specific registration. Never use a URL as a generation.
 // Followers wait on their own timers; an abandoned leader cannot pin a slot.
-export async function incident(env, role, runner, attempts, probe, recover) {
+export async function incident(env, role, runner, attempts, probe, recover, signal) {
   async function check() {
     for (let i=0;i<attempts;i++) if (await probe()) return true;
     return false;
@@ -71,25 +71,49 @@ export async function incident(env, role, runner, attempts, probe, recover) {
     await sleep(Math.min(50,prior.until-now));
   }
   if (records.size >= 16) records.delete(records.keys().next().value);
-  const entry = {until:Date.now()+35000};
+  // Only the leader owns a timer. If its request vanishes without an abort
+  // notification, the heartbeat stops and a follower can take over.
+  const entry = {until:Date.now()+500};
   records.set(key,entry);
+  const release = () => {
+    clearInterval(heartbeat);
+    if (records.get(key)===entry) records.delete(key);
+  };
+  const limit = Date.now()+35000;
+  const heartbeat = setInterval(()=>{
+    if (records.get(key)!==entry || Date.now()>=limit) return clearInterval(heartbeat);
+    entry.until=Date.now()+500;
+  },100);
+  signal?.addEventListener('abort',release,{once:true});
   try {
+    if (signal?.aborted) throw signal.reason;
     const alive = await check();
+    if (signal?.aborted) throw signal.reason;
+    if (records.get(key)!==entry) return alive ? null : 'already-starting';
     const answer = alive ? null : await recover();
     Object.assign(entry,{done:true,answer,until:Date.now()+(alive || answer?.startsWith('error') ? 2000 : 15000)});
     return answer;
   } finally {
-    if (!entry.done && records.get(key)===entry) records.delete(key);
+    clearInterval(heartbeat);
+    signal?.removeEventListener('abort',release);
+    if (!entry.done) release();
   }
 }
 
-// Identity also fences same-hash replacements. A single bounded slot keeps
-// the largest catalog from multiplying by the number of callers.
+// Drop the entire LRU on catalog replacement, even for the same hash.
 export function listSlot(env, catalog, parts) {
   const slot = state(env,'a');
   const key = JSON.stringify([catalog.hash,...parts]);
-  if (slot.list?.catalog === catalog && slot.list.key === key) return slot.list;
-  return slot.list = {catalog,key};
+  if (slot.catalog !== catalog) {
+    slot.catalog = catalog;
+    slot.lists = new Map();
+  }
+  const lists = slot.lists;
+  const entry = lists.get(key) ?? {};
+  lists.delete(key);
+  lists.set(key,entry);
+  if (lists.size > 8) lists.delete(lists.keys().next().value);
+  return entry;
 }
 
 export function listResponse(id, text) {
