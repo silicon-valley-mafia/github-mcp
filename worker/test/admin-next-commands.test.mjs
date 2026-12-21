@@ -5,6 +5,31 @@ import { assets } from '../src/admin-next/assets.gen.js';
 import { runBody, graphBody, displayRisk, safeResult } from '../admin-ui/src/pages/command-console.js';
 import { runInNewContext } from 'node:vm';
 import { drafts } from '../admin-ui/src/core/store.js';
+import { commandsFixture } from '../test-browser/click-all-server.mjs';
+import { readFileSync } from 'node:fs';
+
+test('classic App commands Save renders the stubbed configuration before refreshing', async () => {
+  const lines = readFileSync(new URL('../src/admin.js',import.meta.url),'utf8').split('\n');
+  const handlers = ['const rmsg=', 'async function faSet('].map(prefix =>
+    lines.find(line => line.startsWith(prefix))).join('\n');
+  for (const [on, app] of [[false,'fixture'],[true,'second']]) {
+    const nodes = {faon:{checked:on},faapp:{value:app},famsg:{innerHTML:''}};
+    let refreshed = false;
+    const save = runInNewContext(handlers + '\nfaSet', {
+      $:id=>nodes[id], esc:String, faWasOn:false, confirm:()=>true,
+      api:async (path,body)=>{
+        assert.equal(path,'/admin/api/fullapp');
+        assert.deepEqual(JSON.parse(JSON.stringify(body)),{action:'set',on,app});
+        return {s:200,d:commandsFixture(body)};
+      },
+      faLoad:()=>{ refreshed = true; }, xLoad:()=>{}
+    });
+    await save();
+    assert.ok(nodes.famsg.innerHTML.includes(`App commands ${on ? 'ON' : 'OFF'} · App ${app}`));
+    assert.ok(refreshed);
+  }
+  assert.equal(commandsFixture({action:'set',on:false}).cfg.app,commandsFixture().cfg.app);
+});
 
 test('read-only catalog requests preserve classic strings and exclude execution fields', () => {
   for (const policy of ['off','1','2','3 +perm:issues -delete-*','4','5 tokens']) {

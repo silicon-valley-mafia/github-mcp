@@ -42,7 +42,15 @@ export function commandsFixture(body) {
   }
   if (body.action === 'accounts') return {text:JSON.stringify({app:'fixture',accounts:[
     {account:'example',missing_permissions:1,missing:['issues']}]})};
-  if (body.action === 'set') return {ok:true};
+  if (body.action === 'set') {
+    // Classic faSet reads the saved configuration before refreshing the catalog.
+    const current = commandsFixture().cfg;
+    const on = body.on === undefined ? current.on : body.on === true;
+    const app = body.app === undefined ? current.app : String(body.app || '');
+    return {ok:true,cfg:{on,app,at:'2026-01-01T00:00:00.000Z'},
+      note:on ? 'applies to the next call (the tool list follows within 60 s)'
+        : 'refused for every connection from the next call (the tool list follows within 60 s)'};
+  }
   if (['run','graphql'].includes(body.action)) return {text:JSON.stringify({status:200,token:'CANARY_COMMAND',result:'CANARY_OTHER'})};
   throw new Error('Unexpected command fixture action');
 }
