@@ -25,7 +25,7 @@ function kv() {
 }
 function lockNamespace() {
   const store = new Map();
-  const obj = new WakeLock({ storage: { async get(k) { return store.get(k); }, async put(k, v) { store.set(k, v); }, async delete(k) { store.delete(k); } } });
+  const obj = new WakeLock({ storage: { async get(k) { return store.get(k); }, async put(k, v) { if(typeof k==='object'){for(const [key,value] of Object.entries(k))store.set(key,value);} else store.set(k, v); }, async delete(k) { store.delete(k); } } });
   let chain = Promise.resolve();
   return { store, idFromName: (n) => n, get: () => ({ fetch: (url, init) => { const p = chain.then(() => obj.fetch(new Request(url, init))); chain = p.catch(() => {}); return p; } }) };
 }
@@ -35,6 +35,27 @@ const register = (env, url, run_id) => worker.fetch(new Request("https://x.worke
 }), env, { waitUntil() {} });
 const kvRunner = (env) => { const v = env.STATE.m.get("runner"); return v ? JSON.parse(v) : null; };
 globalThis.fetch = async () => new Response(null, { status: 204 });
+
+test('registration: lost response retry makes no KV mutations; genuine handover survives late retry',async()=>{
+  for(const lock of [true,false]) {
+    const env=setup(lock),changes=[];
+    for(const op of ['put','delete']) {
+      const real=env.STATE[op];env.STATE[op]=async(...args)=>{changes.push([op,args[0]]);return real(...args);};
+    }
+    const send=async(retry,url=T1)=>{
+      const r=await worker.fetch(new Request('https://x.workers.dev/runner/register',{method:'POST',headers:{'content-type':'application/json','x-runner-key':RUNNER_KEY,'x-registration-id':retry},body:JSON.stringify({url,run_id:'7',tools:[{name:'sample'}]})}),env,{waitUntil(){}});
+      assert.equal(r.status,200);return r.json();
+    };
+    await send('first');const first=kvRunner(env);changes.length=0;_resetMemory();
+    await send('first');assert.deepEqual(changes,[]);assert.equal(kvRunner(env).gen,first.gen);
+    await send('new');const next=kvRunner(env);assert.notEqual(first.gen,next.gen);
+    if(lock){changes.length=0;assert.equal((await send('first')).replaced,true);assert.deepEqual(changes,[]);assert.equal(kvRunner(env).gen,next.gen);}
+    await send('new',T2);assert.equal(kvRunner(env).url,T2);
+    let fail=true;const put=env.STATE.put;
+    env.STATE.put=async(k,...args)=>{if(k==='last_reg'&&fail){fail=false;throw Error('fixture');}return put(k,...args);};
+    env.STATE.m.delete('last_reg');await send('partial');changes.length=0;await send('partial');assert.deepEqual(changes,[['put','last_reg']]);
+  }
+});
 
 test("M4: every registration gets its own gen; the lock holds the same record", async () => {
   const env = setup();
