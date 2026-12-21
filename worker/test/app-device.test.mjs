@@ -36,6 +36,16 @@ function gh({ disabled = false, expires = true } = {}) {
   return { calls, fetchImpl };
 }
 
+test('poll exception is scrubbed before the 200 character cut', async () => {
+  const env = await setup();
+  await extraAdmin(env, { action: 'device_start', name: 'full' }, { fetchImpl: gh().fetchImpl });
+  const prefix = 'x'.repeat(188) + ' ';
+  const fetchImpl = async () => { throw Error(prefix + 'ghp_' + 'Z'.repeat(36)); };
+  const r = await extraAdmin(env, { action: 'device_poll', name: 'full' }, { fetchImpl });
+  assert.equal(r.status, 400);
+  assert.ok(r.error.startsWith(prefix) && r.error.length <= 200);
+  assert.doesNotMatch(r.error, /ghp_/);
+});
 test("device flow: start shows the code, poll waits, then stores the sealed token per login; the page never sees it", async () => {
   const env = await setup();
   const g = gh();
