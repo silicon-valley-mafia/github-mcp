@@ -26,7 +26,10 @@ export function storageLock() {
 
 export function keysFixture() {
   return { ok:true, prefer_default:'mine', groups:{}, groups_text:'', internal_token:'',
-    tokens:[{name:'sample', account:'fixture', use:'read', scope:['demo'], prefer:'default', hint:'CANARY_HIDDEN'}],
+    tokens:[{name:'sample', account:'fixture', use:'read', scope:['demo'], prefer:'default', hint:'CANARY_HIDDEN'},
+      {name:'extra',kind:'app',app_id:'77',account:'demo[bot]',app_owner:'org',use:'off',scope:[],prefer:'default',
+        approved:[{id:'12',account:'past'}],user_signin:true,users:[{login:'example',refreshable:true}]}],
+    runner:{tokens:[{name:'extra',source:'admin',installations:[{id:'11',account:'team',repository_selection:'selected',repos:2}]}]},
     repo_rules:[{repo:'demo/*',token:'sample',only:true}], repo_rules_text:'demo/* = sample only' };
 }
 
