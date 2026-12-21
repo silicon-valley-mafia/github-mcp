@@ -10,6 +10,7 @@ export function keyBody(kind, fields, data) {
   const { name, prefer, use, scope, rules, groups, value } = fields;
   switch (kind) {
     case 'add': return { action: kind, name: name.trim(), token: fields.token.trim(), prefer };
+    case 'replace': return { action: kind, name, token: fields.token.trim() };
     case 'remove': return { action: kind, name };
     case 'class': return { action: kind, name, use, scope };
     case 'prefer': return { action: kind, name, prefer };
@@ -76,7 +77,10 @@ export function keysPage() {
       try {
         const result = await request(keysPath, body);
         if (!result.ok) throw new Error();
-        data = { ...result, runner: data.runner };
+        if (body.action === 'replace') {
+          const { name, account, expires } = result.replaced;
+          data.tokens = data.tokens.map(t => t.name === name ? { ...t, account, expires } : t);
+        } else data = { ...result, runner: data.runner };
         renderKeys();
         notice.replaceChildren(reverse ? undoToast('Saved.', () => review('Undo ' + title, 'Restore the previous settings.', reverse)) : element('p', 'Saved.'));
       } catch (error) {
@@ -111,7 +115,7 @@ export function keysPage() {
         return;
       }
       if (data.tokens.some(t => t.name === body.name.toLowerCase())) {
-        notice.textContent = 'Name already in use. In-place replacement is not supported by this server.';
+        notice.textContent = 'Name already in use. Choose Replace token on the existing personal token.';
         return;
       }
       review('Add ' + body.name, 'Full class, unrestricted scope. Preference: ' + body.prefer + '. ' + impact({ name: body.name.toLowerCase(), use: 'full' }), body);
@@ -123,6 +127,24 @@ export function keysPage() {
       box.append(element('p', (fixed ? 'Runner secret' : 'Personal access token') + ' · ' + (token.account || 'Unknown account') + ' · Scope: ' + (scope || (fixed ? 'Managed externally' : 'all'))), element('p', impact(token)), element('p', 'Last used: ' + (token.last_used || token.last_used_at || 'not recorded') + ' · Expires: ' + (token.expires || token.token_expires_at || 'unknown')));
       if (fixed) continue;
       const name = token.name;
+      box.append(action('Replace token', () => {
+        const sheet = agentSheet('Replace token');
+        sheet.append(element('p', name + ' · ' + (token.account || 'Unknown account')), element('p', impact(token)));
+        const value = keyInput(sheet, 'Replacement value');
+        value.type = 'password';
+        value.autocomplete = 'off';
+        const proceed = action('Review and save', () => {
+          const body = keyBody('replace', { name, token: value.value });
+          value.value = '';
+          sheet.close();
+          review('Replace token: ' + name, impact(token) + '\nOnly a token from the same GitHub account is accepted. Name, class, scope and routing stay unchanged. This cannot be undone.', body);
+        });
+        proceed.disabled = true;
+        value.oninput = () => { proceed.disabled = !value.value.trim(); };
+        sheet.addEventListener('close', () => { value.value = ''; }, { once: true });
+        sheet.append(action('Cancel replacement', () => sheet.close()), proceed);
+        value.focus();
+      }));
       const prefer = keyInput(box, 'Preference for ' + name, token.prefer, preferences);
       box.append(action('Save preference', () => review('Preference for ' + name, token.prefer + ' → ' + prefer.value, keyBody('prefer', { name, prefer: prefer.value }), keyBody('prefer', token))));
       const use = keyInput(box, 'Class for ' + name, token.use, ['full', 'read', 'off']);
