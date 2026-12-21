@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import * as ui from './src/ui/components.js';
+import * as store from './src/core/store.js';
 
 if (version !== '0.28.2') throw new Error('Expected esbuild 0.28.2');
 const root = new URL('./', import.meta.url);
@@ -19,8 +20,8 @@ add('app.css',(await readFile(new URL('src/app.css',root),'utf8')).replaceAll('\
 // Each section is one independent, nonce-bearing script. Bind imports to the
 // shell's helpers on that exact script element, without globals or eval.
 const shared = {name:'shell-imports', setup(ctx) {
-  ctx.onLoad({filter:/[\\/](ui[\\/]components|core[\\/]api)\.js$/}, ({path}) => {
-    const names = path.endsWith('api.js') ? ['request'] : Object.keys(ui);
+  ctx.onLoad({filter:/[\\/](ui[\\/]components|core[\\/](api|store))\.js$/}, ({path}) => {
+    const names = path.endsWith('api.js') ? ['request'] : Object.keys(path.endsWith('store.js') ? store : ui);
     return {contents:names.map(n => `export const ${n}=document.currentScript.shared.${n};`).join('\n')};
   });
 }};

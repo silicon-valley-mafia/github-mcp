@@ -1,4 +1,5 @@
 import { request } from '../core/api.js';
+import { drafts } from '../core/store.js';
 import { action, element, link, segments, undoToast } from '../ui/components.js';
 import { agentSheet } from '../ui/components.js';
 
@@ -98,6 +99,7 @@ export function keysPage() {
   };
   function review(title, detail, body, reverse, path = keysPath) {
     const sheet = agentSheet('Review and save');
+    drafts.set(sheet,{title,detail});
     const cancel = action('Cancel review', () => sheet.close());
     const save = action('Save change', async () => {
       if (!root.isConnected) return sheet.close();
@@ -134,8 +136,9 @@ export function keysPage() {
         if (save.disabled) sheet.close();
       }
     });
-    sheet.addEventListener('close', () => { delete body.token; delete body.private_key; delete body.client_secret; }, { once: true });
-    sheet.append(element('h3', title), element('p', detail, 'key-diff'), cancel, save);
+    sheet.addEventListener('close', () => { drafts.delete(sheet); delete body.token; delete body.private_key; delete body.client_secret; }, { once: true });
+    const preview = drafts.get(sheet);
+    sheet.append(element('h3', preview.title), element('p', preview.detail, 'key-diff'), cancel, save);
     cancel.focus();
   }
   function tokens() {

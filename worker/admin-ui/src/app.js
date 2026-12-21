@@ -4,6 +4,7 @@ import { appearance, element, link } from "./ui/components.js";
 import { dashboard, sessionButton, stopButton } from "./pages/home.js";
 import { gallery } from "./pages/gallery.js";
 import * as ui from "./ui/components.js";
+import * as store from "./core/store.js";
 
 const shell = document.querySelector("script[type=module]");
 const sections = new Map();
@@ -12,7 +13,7 @@ function loadSection(name) {
     const pending = new Promise((resolve,reject) => {
       const script = document.createElement("script");
       script.nonce = shell.nonce;
-      script.shared = {...ui, request};
+      script.shared = {...ui, ...store, request};
       script.src = shell.dataset[name];
       script.onload = script.onerror = () => {
         script.remove();
