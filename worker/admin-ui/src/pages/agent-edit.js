@@ -181,3 +181,201 @@ function agentSaved(host,row,body,profile){
     status.textContent="Saved. Reload to see the new settings.";
   });
 }
+
+function agentInput(box,key,title,values,changed){
+  const label=element("label",title);
+  const input=element("input");
+  input.name=key;
+  input.value=values[key]??"";
+  input.oninput=()=>{
+    values[key]=input.value;
+    changed();
+  };
+  label.append(input);
+  box.append(label);
+  return input;
+}
+
+function agentFields(box,values,keys,changed){
+  const options={tier:["read-only","read-write","full"],token_choice:["auto","user","reserve"],listing:["default","prefix","compact","full"]};
+  const titles={label:"Name",tier:"Level",repos:"Repositories · empty means all",token_access:"Token names · main, reserve or default",extra_tokens:"Extra token names · default, none or all",full_app:"App commands · off or 1–5 with +allow and -deny patterns",expires_at:"Expiry · ISO date with time zone, or empty",workflow_writes:"Workflow writes · off, on or repositories",oauth_idle_days:"Idle days · off or empty for 30"};
+  for(const key of keys){
+    const title=titles[key]||key.replaceAll("_"," ");
+    if(typeof values[key]==="boolean"){
+      const toggle=action(title,()=>{
+        values[key]=!values[key];
+        toggle.setAttribute("aria-checked",String(values[key]));
+        changed();
+      });
+      toggle.setAttribute("role","switch");
+      toggle.setAttribute("aria-checked",String(values[key]));
+      box.append(toggle);
+    }else if(options[key]){
+      const group=segments(title,options[key],choice=>{
+        values[key]=choice==="default"?"":choice;
+        changed();
+      });
+      for(const button of group.children)button.setAttribute("aria-pressed",String(button.textContent===(values[key]||"default")));
+      box.append(element("strong",title),group);
+    }else if(key==="repos"){
+      const initial=values.repos.split(",").map(item=>item.trim()).filter(Boolean);
+      const picker=chips(initial,picked=>{
+        values.repos=[...picked].join(", ");
+        changed();
+      },initial);
+      picker.querySelector("input").name="repos";
+      box.append(element("strong",title),picker);
+    }else{
+      agentInput(box,key,title,values,changed);
+    }
+  }
+}
+
+function agentValid(box,values,status){
+  if(box.querySelector("input[name=repos]")?.value.trim()){
+    status.textContent="Add or clear the typed repository first.";
+    return false;
+  }
+  if(values.calls_per_minute&&!(Number.isFinite(Number(values.calls_per_minute))&&Number(values.calls_per_minute)>0)){
+    status.textContent="Enter a positive call limit or leave it empty.";
+    return false;
+  }
+  if(values.expires_at&&!Number.isFinite(Date.parse(values.expires_at))){
+    status.textContent="Enter a valid expiry or clear it.";
+    return false;
+  }
+  return true;
+}
+
+export function agentEdit(host,row,redraw){
+  const sheet=agentSheet("Edit agent");
+  let baseline=row;
+  let values=agentValues(row);
+  function fields(){
+    sheet.replaceChildren(element("h2","Edit "+row.id));
+    const status=agentMessage(sheet);
+    const initial=agentValues(baseline);
+    const review=reviewBar(()=>{
+      if(!agentValid(sheet,values,status))return;
+      const body=agentWire(baseline,values,document.body.dataset.build);
+      agentReview([body],(saved,profile)=>{
+        sheet.close();
+        agentSaved(host,row,saved,profile,redraw);
+      },false,false,resolve);
+    });
+    function changed(){
+      review.update(agentDelta(initial,values).length);
+    }
+    const keys=Object.keys(initial).filter(key=>key!=="oauth_idle_days"||row.oauth);
+    agentFields(sheet,values,keys,changed);
+    sheet.append(action("Discard draft",()=>sheet.close()),review.bar);
+    changed();
+    sheet.querySelector("button,input").focus();
+  }
+  function resolve(current){
+    const live=agentValues(row,current);
+    const pending=agentDelta(agentValues(baseline),live);
+    sheet.replaceChildren(element("h2","Settings changed elsewhere"));
+    for(const key of pending){
+      const card=element("div");
+      function choose(value){
+        values[key]=value;
+        card.remove();
+        if(!sheet.querySelector("div")){
+          baseline={...row,profile:current};
+          fields();
+        }
+      }
+      card.append(element("p",key+" · mine: "+JSON.stringify(values[key])+" · current: "+JSON.stringify(live[key])),action("Use current",()=>choose(live[key])),action("Keep mine",()=>choose(values[key])));
+      sheet.append(card);
+    }
+    sheet.append(action("Discard draft",()=>sheet.close()));
+  }
+  sheet.oncancel=event=>{
+    if(agentDelta(agentValues(baseline),values).length){
+      event.preventDefault();
+      sheet.querySelector("h2").textContent="Draft kept. Choose Discard draft to leave.";
+    }
+  };
+  fields();
+}
+
+async function agentWizard(rows){
+  const sheet=agentSheet("New agent");
+  const status=agentMessage(sheet);
+  const area=element("section");
+  sheet.append(area,action("Cancel setup",()=>sheet.close()));
+  try{
+    const {defaults}=await request("/admin/next-data/agent-review");
+    if(!sheet.open)return;
+    const row={profile:defaults};
+    const values=agentValues(row);
+    values.tier="read-only";
+    const steps=[["Name",["label"]],["Level",["tier"]],["Repositories",["repos"]],["Tokens",["token_access","token_choice","extra_tokens"]]];
+    function step(index){
+      status.textContent="";
+      area.replaceChildren(element("h3",steps[index][0]));
+      if(!index)agentInput(area,"id","New connection ID · 16 lowercase hex digits, never a secret",row,()=>{});
+      agentFields(area,values,steps[index][1],()=>{});
+      if(index)area.append(action("Previous",()=>step(index-1)));
+      area.append(action(index===3?"Review setup":"Next",()=>{
+        if(!values.label.trim()||!/^[a-f0-9]{16}$/.test(row.id)||rows.some(item=>item.id===row.id)){
+          status.textContent="Enter a name and a new 16-hex connection ID.";
+          return;
+        }
+        if(!agentValid(area,values,status))return;
+        if(index<3){
+          step(index+1);
+          return;
+        }
+        const body=agentWire(row,values,document.body.dataset.build);
+        agentReview([body],()=>location.assign("/admin/next/agents/"+row.id),false,true);
+      }));
+      area.querySelector("input,button").focus();
+    }
+    step(0);
+  }catch{
+    status.textContent="Could not load default permissions.";
+  }
+}
+
+export function agentActions(box,rows,cards){
+  const selected=new Set();
+  const status=agentMessage(box);
+  const bulk=action("Review switch off",async()=>{
+    if(!selected.size||selected.size>50){
+      status.textContent="Choose 1 to 50 enabled agents.";
+      return;
+    }
+    bulk.disabled=true;
+    try{
+      const details=[];
+      for(const id of [...selected])details.push(await agentRead(id));
+      if(box.isConnected)agentReview(agentOff(details,document.body.dataset.build),()=>location.reload(),true);
+    }catch{
+      status.textContent="Cannot preview selection. Check enabled agents and refresh.";
+    }finally{
+      bulk.disabled=false;
+    }
+  });
+  rows.forEach((row,index)=>{
+    if(!row.profile.enabled)return;
+    const label=element("label","Select "+row.id,"tick");
+    const input=element("input");
+    input.type="checkbox";
+    input.name="select-"+row.id;
+    input.onchange=()=>{
+      if(input.checked&&selected.size>=50){
+        input.checked=false;
+        status.textContent="Maximum 50 agents.";
+        return;
+      }
+      if(input.checked)selected.add(row.id);
+      else selected.delete(row.id);
+      status.textContent="Selected across filters: "+selected.size;
+    };
+    label.prepend(input);
+    cards[index].append(label);
+  });
+  box.append(action("New agent",()=>agentWizard(rows)),bulk);
+}
