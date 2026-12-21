@@ -102,3 +102,36 @@ test('Session: configured renewal and revocation of two logins', async t => {
   headers.cookie = other;
   assert.equal((await send('api/session')).status,401);
 });
+
+for (const [route,body,key,value] of [
+  ['stop-scope',{commands:true,code:false},'admin_stop_commands','on'],
+  ['session',{action:'length',minutes:45},'admin_session_minutes','45']
+]) {
+  test(`${route}: KV saved but runtime publication failed returns 503 with saved:true`, async t => {
+    const {server,login,send} = await setup(t);
+    await login();
+    await seedQuota(server.env);
+    const guard = server.env.AUTH_GUARD;
+    const original = guard.get;
+    let failed = 0;
+    guard.get = name => {
+      const target = original(name);
+      if (name !== 'cron-state-v1') return target;
+      return {fetch:async (url,init) => {
+        const msg = JSON.parse(init.body);
+        if (msg.op === 'cron_write' && msg.key === 'runtime_settings') {
+          failed++;
+          return Response.json({ok:false},{status:503});
+        }
+        return target.fetch(url,init);
+      }};
+    };
+    const response = await send('api/'+route,body);
+    assert.equal(failed,1);
+    assert.equal(response.status,503);
+    const result = await response.json();
+    assert.equal(result.saved,true);
+    assert.match(result.error,/publishing runtime settings failed/);
+    assert.equal(JSON.parse(server.m.get('settings')).values[key],value);
+  });
+}

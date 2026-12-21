@@ -1,6 +1,6 @@
 import { home, minutes as sessionMinutes, scope as stopScope, rememberChecks } from './admin-next/home.js';
 import { homeQuota } from './cf-quota.js';
-import {readCron} from './cron-state.js';
+import {readCron,recentSettings} from './cron-state.js';
 import { nextPage, nextAsset } from './admin-next/page.js';
 import { cachedQuota, quotaStatus, quotaRules, quotaSettings } from './cf-quota.js';
 import {signingStatus} from './signing-key.js';
@@ -294,9 +294,6 @@ async function exportState(env) {
 // the sender did not mention keep their stored value (an older sender, e.g. deploy.yml before TOOL_LISTING existed,
 // must not wipe a newer setting); a key sent as "" is cleared. Only a real change is snapshotted (#91).
 export const SETTING_RULES = {
-  admin_stop_commands: x => ['on','off'].includes(x),
-  admin_stop_code: x => ['on','off'].includes(x),
-  admin_session_minutes: x => /^\d+$/.test(x) && +x >= 5 && +x <= 480,
   DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
   PROFILES: (x) => ["", "on", "off"].includes(x),
   AUDIT: (x) => ["", "on", "off"].includes(x),
@@ -308,6 +305,9 @@ export const SETTING_RULES = {
   RUNNER_STUCK_MIN: (x) => !canonicalRunnerSetting("RUNNER_STUCK_MIN", x).error, // #194
   OAUTH: (x) => ["", "on", "off"].includes(x), // #76 A1 sign-in for chat apps; "" = off
   ...quotaRules,
+  admin_stop_commands: x => ['on','off'].includes(x),
+  admin_stop_code: x => ['on','off'].includes(x),
+  admin_session_minutes: x => /^\d+$/.test(x) && +x >= 5 && +x <= 480,
 };
 // opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
 // it released the state lock (the start is a GitHub call).
@@ -352,12 +352,23 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
+  let publishError;
+  if (env.AUTH_GUARD) {
+    try {
+      const receipt = await recentSettings(env,doc);
+      if (receipt?.ok !== true) throw Error('Missing runtime settings receipt');
+    } catch {
+      publishError = 'Settings saved to KV, but publishing runtime settings failed. Runner hints may be outdated. Retry Save shortly.';
+      console.error(publishError);
+    }
+  }
   const s = await env.STATE.get("admin", "json");
   if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
   const changed = canon(out) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
-  return { applied: out, updated_at: doc.updated_at, snapshot };
+  return { applied: out, updated_at: doc.updated_at, snapshot,
+    ...(publishError ? {error:publishError, saved:true} : {}) };
 }
 
 // The repo variable is the source of truth for every setting (worker-settings.yml and each deploy re-send it), so an
@@ -881,12 +892,14 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     if (postBody.action !== 'length' || !Number.isInteger(postBody.minutes)) return j({error:'invalid session action'},400);
     const result = await applySettings(env,{admin_session_minutes:postBody.minutes},'admin page',deps.onSettings,{quotaOnly:true});
+    if (result.saved && result.error) return j({error:result.error,saved:true,snapshot:result.snapshot},503);
     return result.error ? j({error:result.error},400) : j({...info(),minutes:postBody.minutes});
   }
   if (path === '/admin/api/stop-scope' && request.method === 'POST') {
     const {commands,code} = postBody;
     if (typeof commands !== 'boolean' || typeof code !== 'boolean') return j({error:'invalid scope'},400);
     const result = await applySettings(env,{admin_stop_commands:commands?'on':'off',admin_stop_code:code?'on':'off'},'admin page',deps.onSettings,{quotaOnly:true});
+    if (result.saved && result.error) return j({error:result.error,saved:true,snapshot:result.snapshot},503);
     return result.error ? j({error:result.error},400) : j({commands,code});
   }
   if (path === "/admin/logout" && request.method === "POST") {
@@ -951,6 +964,7 @@ async function handleAdminLocked(request, env, path, deps) {
     if (!keys.every(k => typeof postBody?.[k] === 'string') || Object.keys(postBody).length !== keys.length)
       return j({error:'Expected saver, saver percent and alert percents.'}, 400);
     const result = await applySettings(env, postBody, 'admin page', deps.onSettings, {quotaOnly:true});
+    if (result.saved && result.error) return j({error:result.error,saved:true,snapshot:result.snapshot},503);
     return result.error ? j({error:result.error},400) : j({ok:true,snapshot:result.snapshot});
   }
 
@@ -1548,7 +1562,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // G8 (owner 2026-12-14: "swift control over the access in an emergency"): one click locks workflow files AND the
   // guarded server code for every connection (also those allowed to write workflows); one click unlocks. "set" changes
   // which repositories / folders are guarded. Stored in the profiles store like the emergency stop (snapshot too);
-  // the Worker reads it per call (KV can take up to about 60 s to reach every location).
+  // the Worker evaluates it per call with a 5-second guarded profile cache.
   if (path === "/admin/api/codeguard" && request.method === "POST") {
     const b = postBody;
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
@@ -1573,7 +1587,7 @@ async function handleAdminLocked(request, env, path, deps) {
     await policyTxn(env, "guard", data);
     await saveState(env, s);
     const snapshot = await requestSnapshot(env, "admin page: " + what);
-    return j({ ok: true, code_guard: codeGuardOf(data, env), snapshot, note: "applies to the next call of each connection (within about 60 s everywhere)" });
+    return j({ ok: true, code_guard: codeGuardOf(data, env), snapshot, note: "applies here immediately and within 5 seconds in other guarded Worker isolates" });
   }
 
   // #135 emergency stop: switch every enabled connection off in ONE profile write, remember which ones, and "resume"
@@ -1611,7 +1625,7 @@ async function handleAdminLocked(request, env, path, deps) {
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop");
       if (partial) return j({error:'Agents stopped. Check App commands.',stopped:ids},503);
-      return j({ ok: true, stopped: ids, snapshot, note: "applies to the next call of each connection (the Worker reads permissions per call; Cloudflare KV can take up to about 60 s to reach every location)" });
+      return j({ ok: true, stopped: ids, snapshot, note: "applies here immediately and within 5 seconds in other guarded Worker isolates; calls already sent are not cancelled" });
     }
     if (b.action === "resume") {
       if (!data.paused) return j({ error: "no emergency stop is active" }, 409);
@@ -1696,7 +1710,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <div id="uout"></div>
 </section>
 <section data-v="connections"${hid("connections")}>
-<h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
+<h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Allow up to 5 seconds for profile changes in other guarded Worker isolates.</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
 <h3>Presets</h3><p class="muted">To use one: click a connection above, pick the preset in the side panel's <b>Preset</b> list, press <b>Apply</b>, check the fields, then <b>Save</b>. This server has <b>no second confirmation</b> before a write, so choose the narrowest preset that does the job. Workflow-file writes are never turned on by a preset.</p>
 <table><thead><tr><th>built-in preset</th><th>what it allows</th></tr></thead><tbody id="pstab"></tbody></table>

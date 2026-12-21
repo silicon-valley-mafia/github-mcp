@@ -179,6 +179,7 @@ export function sessionButton() {
     input.max = "480";
     input.required = true;
     input.id = "minutes";
+    input.name = "minutes";
     input.value = data.minutes;
     label.append(input);
     const edit = link("Edit session length", "#minutes");

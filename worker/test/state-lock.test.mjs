@@ -217,3 +217,24 @@ test("wiring: every profile/admin save path takes the lock", () => {
   const code = oa.slice(oa.indexOf("const conn = await keyId(`oauth:${k.g}`)"), oa.indexOf("return issueTokens("));
   assert.match(code, /withStateLock\(env,/);
 });
+
+for (const oversized of [false,true]) test(`guarded stop bounds stale KV at 5 s; oversized=${oversized}`,async t=>{
+  const {loadProfilesForCall,policyTxn}=await import('../src/profiles.js');
+  const s=setup({staleKV:true,delay:0});
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const data={version:1,seeded:true,updated_at:'2025-01-01T00:00:00.000Z',connections:{abc:{enabled:true,tier:'full'}}};
+  await s.env.STATE.put('profiles',JSON.stringify(data));
+  // Distinct raw binding identities model independent isolate caches.
+  const other=wrapState({STATE:{...s.env.__rawState},AUTH_GUARD:s.env.AUTH_GUARD});
+  const read=()=>loadProfilesForCall(other,'abc');
+  assert.equal((await read()).connections.abc.enabled,true);
+  data.connections.abc.enabled=false;data.paused={ids:['abc']};
+  if(oversized)data.history={abc:['x'.repeat(1500001)]};
+  await policyTxn(s.env,'stop',data);
+  assert.equal((await loadProfilesForCall(s.env,'abc')).connections.abc.enabled,false);
+  now+=5000;
+  if(oversized) {
+    await assert.rejects(read(),/synchronization pending/);
+    assert.equal(s.storage.get('doc:profiles').required,data.updated_at);
+  } else assert.equal((await read()).connections.abc.enabled,false);
+});

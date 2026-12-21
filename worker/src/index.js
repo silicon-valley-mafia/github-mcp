@@ -1,3 +1,5 @@
+import {recentSettings, runnerQuotaSettings} from './cron-state.js';
+import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
 import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
@@ -93,7 +95,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -144,9 +146,12 @@ async function connectionProfile(env, key) {
     if (isOAuthKey(key)) throw new Error(oauthProfileError);
     return null;
   }
-  let data = await loadProfilesForCall(env); // G17: parsed once per stored value, not on every call
-  if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
   const id = await keyId(key);
+  let data = await loadProfilesForCall(env, id);
+  if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
+  if (data.paused && !Object.hasOwn(data.connections,id)) {
+    return {id,profile:{...profileFor(data,id,env),enabled:false},codeGuard:codeGuardOf(data,env)};
+  }
   return { id, profile: profileFor(data, id, env), codeGuard: codeGuardOf(data, env) }; // + G8
 }
 
@@ -224,7 +229,8 @@ const toolText = (id, text, isError) => rpcResult(id, { content: [{ type: "text"
 
 async function getRunner(env, fresh = false, role = "a") {
   const m = mems[role];
-  if (!fresh && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
+  const binding = env.__rawState || env.STATE;
+  if (!fresh && m.kv === binding && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
   let r = await env.STATE.get(KEYS[role].runner, "json");
   // M4 (PR #402 review 2): KV has no compare-and-delete, so a delete racing a registration can still lose a live
   // runner's KV record. The lock (atomic, written first on register) is the backstop: no runner in KV -> ask it once
@@ -236,7 +242,8 @@ async function getRunner(env, fresh = false, role = "a") {
       try { await env.STATE.put(KEYS[role].runner, JSON.stringify(r)); } catch {}
     }
   }
-  mems[role] = { runner: r || null, at: Date.now() };
+  if (mems[role] !== m) return fresh || mems[role].kv !== binding ? r : mems[role].runner;
+  mems[role] = { kv: env.__rawState || env.STATE, runner: r || null, at: Date.now() };
   return mems[role].runner;
 }
 
@@ -253,7 +260,7 @@ export function sameRunner(a, b) {
 async function forgetRunner(env, dead, role = "a") {
   // M4: forgetting a dead runner used to clear this instance's cache even when a NEWER runner had registered since.
   const m = mems[role];
-  if (!dead || !m.runner || sameRunner(m.runner, dead)) mems[role] = { runner: null, at: Date.now() };
+  if (!dead || !m.runner || sameRunner(m.runner, dead)) mems[role] = { kv: env.__rawState || env.STATE, runner: null, at: Date.now() };
   // That runner came up after our last wake, so that wake was served: allow a new one right away.
   if (dead && Number(dead.at) > wakeMem[role]) wakeMem[role] = 0;
   if (dead) await lockCall(env, "release", Number(dead.at) || 0, role);
@@ -281,17 +288,17 @@ async function forgetRunner(env, dead, role = "a") {
 async function restoreRunner(env, runner, role) {
   const r = await env.STATE.get(KEYS[role].runner, "json");
   if (!r || !sameRunner(r, runner)) await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
-  mems[role] = { runner, at: Date.now() };
+  mems[role] = { kv: env.__rawState || env.STATE, runner, at: Date.now() };
   const c = await lockCall(env, "current", 0, role);
   if (!c || (c.runner && sameRunner(c.runner, runner))) return;
   if (c.runner) {
     await env.STATE.put(KEYS[role].runner, JSON.stringify(c.runner));
-    mems[role] = { runner: c.runner, at: Date.now() };
+    mems[role] = { kv: env.__rawState || env.STATE, runner: c.runner, at: Date.now() };
     return;
   }
   const k = await env.STATE.get(KEYS[role].runner, "json");
   if (k && sameRunner(k, runner)) await env.STATE.delete(KEYS[role].runner);
-  mems[role] = { runner: null, at: Date.now() };
+  mems[role] = { kv: env.__rawState || env.STATE, runner: null, at: Date.now() };
 }
 
 // After a KV write/delete of the runner record: a registration the lock has (newer, serialized there) that KV lost
@@ -814,13 +821,18 @@ async function handleMcp(request, env, ctx) {
     params = rc.params;
     bodyOut = JSON.stringify({ jsonrpc: "2.0", id, method, params });
   }
+  const profileError = error => {
+    if (!(error instanceof ProfilePending)) throw error;
+    return rpcError(id, -32000, 'Profile synchronization pending; retry shortly.', 503);
+  };
   if (method === "completion/complete") {
     const plan = completionPlan(params);
     if (plan.error) return json({ jsonrpc: "2.0", id, error: plan.error });
     if (plan.empty) return reply(EMPTY_COMPLETION);
     const hit = cachedList();
     if (hit) {
-      const c = await connectionProfile(env, clientKey);
+      let c;
+      try { c = await connectionProfile(env, clientKey); } catch (error) { return profileError(error); }
       if (c && !checkCall(c.profile, LIST_CALL.name, LIST_CALL.arguments, Date.now(), {completionList:true}).ok)
         return reply(EMPTY_COMPLETION);
       return reply(suggest(plan, hit, readable(c)));
@@ -830,7 +842,10 @@ async function handleMcp(request, env, ctx) {
     params = LIST_CALL;
     bodyOut = JSON.stringify({ jsonrpc: "2.0", id, method, params });
   }
-  const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
+  let conn = null;
+  if (method === "tools/list" || method === "tools/call") {
+    try { conn = await connectionProfile(env, clientKey); } catch (error) { return profileError(error); }
+  }
 
   if (method === "initialize") {
     const asked = params && params.protocolVersion;
@@ -866,7 +881,7 @@ async function handleMcp(request, env, ctx) {
   if (pc && method === 'tools/call' && (!params || typeof params.name !== 'string' ||
       ['github','github_call','github_tools','full_app'].includes(params.name))) return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
-    const cached = await env.STATE.get("tools", "json");
+    const cached = await callCatalog(env);
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -1398,7 +1413,9 @@ async function handleRegister(request, env) {
     const hash = Array.from(await digest(canonicalCatalog(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
     const old = await env.STATE.get("tools", "json");
     if (!old || (old.hash !== hash && (!Array.isArray(old.tools) || canonicalCatalog(old.tools) !== canonicalCatalog(b.tools)))) {
-      await env.STATE.put("tools", JSON.stringify({ hash, tools: b.tools, at: Date.now() }));
+      const catalog = { hash, tools: b.tools, at: Date.now() };
+      await env.STATE.put("tools", JSON.stringify(catalog));
+      if (env.AUTH_GUARD) catalogChanged(env,catalog);
       toolsSaved = true;
     }
   }
@@ -1414,8 +1431,8 @@ async function handleRegister(request, env) {
   const held = mems[role] && mems[role].runner;
   if (held && held.gen && !sameRunner(held, runner)) {
     const c = await lockCall(env, "current", 0, role);
-    mems[role] = { runner: (c && c.runner) || runner, at: Date.now() };
-  } else mems[role] = { runner, at: Date.now() };
+    mems[role] = { kv: env.__rawState || env.STATE, runner: (c && c.runner) || runner, at: Date.now() };
+  } else mems[role] = { kv: env.__rawState || env.STATE, runner, at: Date.now() };
   return json({ ok: true, role, tools_saved: toolsSaved, transport: vpc ? "vpc" : "quick" });
 }
 
@@ -1454,14 +1471,14 @@ async function handleUnregister(request, env) {
       }
     }
     await env.STATE.delete(KEYS[role].runner);
-    mems[role] = { runner: null, at: Date.now() };
+    mems[role] = { kv: env.__rawState || env.STATE, runner: null, at: Date.now() };
     await settleFromLock(env, role, r); // a registration that landed between the read and the delete
     // Free the wake mark this runner holds since it registered (a newer wake for another run is kept).
     await lockCall(env, "release", Number(r.at) || 0, role);
     return json({ ok: true, unregistered: true });
   }
   const m = mems[role];
-  if (m.runner && b.run_id && String(m.runner.run_id) === String(b.run_id)) mems[role] = { runner: undefined, at: 0 };
+  if (m.runner && b.run_id && String(m.runner.run_id) === String(b.run_id)) mems[role] = { kv: env.__rawState || env.STATE, runner: undefined, at: 0 };
   return json({ ok: true, unregistered: false, note: "not the current runner; nothing changed" });
 }
 export const _getRunner = (env) => getRunner(env);
@@ -1471,12 +1488,53 @@ export const _forgetRunner = (env, dead, role) => forgetRunner(env, dead, role);
 export const HEALTH_MEMO_MS = 10000;
 let healthMemo = null;
 export function _resetHealthMemo() { healthMemo = null; }
+// Persist only the two hint fields across misses, never an expired authorization overlay.
+const runnerBootstrap = new WeakMap();
+// Called only after runner authentication. Reuse a warm settings document;
+// on a cold isolate read just the saved quota switches from cron-state.
+async function runnerSaverOn(env) {
+  if (!env.CF_ANALYTICS_TOKEN || !env.CF_ANALYTICS_ACCOUNT) return false;
+  const kv = env.__rawState || env.STATE;
+  const warm = () => settingsMem.kv === kv && settingsMem.v !== undefined &&
+    Date.now() - settingsMem.at < SETTINGS_TTL_MS;
+  let values;
+  if (!warm()) {
+    values = await runnerQuotaSettings(env).catch(() => undefined);
+    // A settings document saved before deployment has no cron-state record.
+    if (values === null && !warm() && !runnerBootstrap.has(kv)) {
+      const before = settingsMem, at = Date.now();
+      try {
+        const doc = await kv.get('settings','json');
+        if (settingsMem === before) settingsMem = {kv, v:doc || null, at};
+        values = doc?.values || {};
+      } catch {
+        // Do not remember a failed read as an empty settings document.
+        values = undefined;
+      }
+    }
+  }
+  if (warm()) values = settingsMem.v?.values || {}; // a save may have won the race
+  if (values) {
+    const {cf_quota_saver, cf_quota_saver_percent} = values;
+    runnerBootstrap.set(kv, {cf_quota_saver, cf_quota_saver_percent});
+  }
+  const hints = runnerBootstrap.get(kv);
+  return saverOn(hints ? Object.assign(Object.create(env), hints) : env);
+}
 async function handleHealth(request, env) {
+  // run.sh only needs its own fresh registration and the saver hint. Do
+  // not warm the routing memo here or repair missing records on a poll.
+  const slot = request.headers.get('x-runner-poll');
+  if ((slot === 'runner' || slot === 'runner_b') && await runnerKeyOk(request, env)) {
+    const r = await env.STATE.get(slot, 'json');
+    return json({ok:true, [slot+'_run_id']:r?.run_id ? String(r.run_id) : null,
+      ...(await runnerSaverOn(env) ? {cf_quota_saver:true} : {})});
+  }
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
   if (detailed) return json(await healthBody(env, true));
-  if (healthMemo && healthMemo.kv === env.STATE && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
+  if (healthMemo && healthMemo.kv === (env.__rawState || env.STATE) && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
   const body = await healthBody(env, false);
-  healthMemo = { kv: env.STATE, at: Date.now(), body };
+  healthMemo = { kv: env.__rawState || env.STATE, at: Date.now(), body };
   return json(body);
 }
 // The admin page status panel (#135) shows the detailed health record; the page itself is behind its login.
@@ -1612,7 +1670,7 @@ export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_se
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
-export function _primeSettings(v) { settingsMem = { v: v || null, at: Date.now() }; }
+export function _primeSettings(v, kv = settingsMem.kv) { settingsMem = { kv, v: v || null, at: Date.now() }; }
 // 3d: one bounded reconcile pass of the timed-access shadow (only while TIMED_SHADOW_MIRROR is "on")
 const TIMED_OAUTH_SETTLE_MS = 10 * 60 * 1000; // as the sign-in sweep (oauth.js): never judge a sign-in in its first minutes
 async function timedReconcile(env, now = Date.now()) {
@@ -1650,14 +1708,22 @@ async function runTimedReconcile(env, now) {
 }
 export { timedReconcile as _timedReconcile }; // tests
 
+const independentPoll = Symbol('settings-independent runner poll');
 async function withSettings(env) {
-  if (!env.STATE) return env;
-  if (settingsMem.v === undefined || Date.now() - settingsMem.at > SETTINGS_TTL_MS) {
-    let v = null;
-    try { v = await env.STATE.get("settings", "json"); } catch { v = settingsMem.v || null; }
-    settingsMem = { v: v || null, at: Date.now() };
+  if (!env.STATE || env[independentPoll]) return env;
+  let local = settingsMem;
+  if (local.kv !== env.STATE || local.v === undefined || Date.now() - local.at >= SETTINGS_TTL_MS) {
+    const before = local, started = Date.now();
+    const [stored, recent] = await Promise.all([
+      Promise.resolve().then(()=>env.STATE.get('settings','json')).catch(()=>before.kv===env.STATE ? before.v : null),
+      recentSettings(env).catch(()=>null),
+    ]);
+    const v = recent && (!stored?.updated_at || recent.updated_at >= stored.updated_at) ? recent : stored;
+    local = { kv:env.STATE, v:v || null, at:started };
+    if (settingsMem === before) settingsMem = local;
+    else if (settingsMem.kv === env.STATE) local = settingsMem; // save won the race
   }
-  const s = settingsMem.v;
+  const s = local.v;
   if (!s || !s.values) return env;
   const out = Object.create(env); // bindings and secrets stay on the prototype
   for (const k of SETTING_KEYS) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
@@ -1682,9 +1748,14 @@ export default {
       return response;
     }
     rawEnv = policyScope(rawEnv);
-    const env = wrapState(await withSettings(rawEnv)); // G9-G12 step 2: profile/admin writes also reach AuthGuard
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
+    // These routes use deployment bindings and their own fresh documents,
+    // not the settings overlay. Never apply this shortcut to MCP or admin.
+    const independent = ['/runner/tokens','/runner/connect','/runner/tokens/status','/runner/connect/status'].includes(path) ||
+      (path === '/health' && ['runner','runner_b'].includes(request.headers.get('x-runner-poll')) && await runnerKeyOk(request,rawEnv));
+    if (independent) rawEnv = Object.assign(Object.create(rawEnv),{[independentPoll]:true});
+    const env = wrapState(await withSettings(rawEnv));
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       // A broken separate configuration must never skip confirmation or use transport credentials.
@@ -1737,7 +1808,7 @@ export default {
       }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        return json(await runnerTokens(env),200,await saverOn(env) ? {'x-cf-quota-saver':'on'} : {});
+        return json(await runnerTokens(env),200,await runnerSaverOn(env) ? {'x-cf-quota-saver':'on'} : {});
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
@@ -1785,7 +1856,7 @@ export default {
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
         const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
-        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
         flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;
@@ -1797,6 +1868,9 @@ export default {
       }
       return json({ error: "not found" }, 404);
     } catch (e) {
+      if (e instanceof ProfilePending && (path === '/wake' || path.startsWith('/mcp/files/'))) {
+        return json({error:'Profile synchronization pending; retry shortly.'},503);
+      }
       // low list: say what broke (Workers logs / wrangler tail), and answer /mcp in JSON-RPC so clients show it
       try { console.error("unhandled", request.method, path, (e && e.stack) || String(e)); } catch {}
       if (path === "/mcp") return json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error in the Worker (logged)" } }, 500);
