@@ -18,6 +18,8 @@ import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { makeUnsignedOfficialWrites } from "./commit-signing.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
+import { readRpc } from '../worker/src/rpc-reader.js';
+import { catalog } from './discovery.mjs';
 import { dispatched } from './official-outcome.mjs';
 import { officialHealth } from './official-health.mjs';
 import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries, stripProtocolMeta } from "./aggregator.mjs";
@@ -314,7 +316,7 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
     // #125: a user-scoped read is not repeated with the App (it could not do it; the real error is the limit)
     // #152: an explicit token choice is never switched: report the limit as it is.
     if (pool.choice && pool.choice() !== "auto") return m;
-    if (pool.currentName() !== name && /^(get|list|search)_/.test(tool) && !isUserScoped({ tool })) return once(gmsUrl, token, body);
+    if (pool.currentName() !== name && /^(get|list|search)_/.test(tool) && !isUserScoped({ tool })) return once(gmsUrl, typeof token === 'function' ? token(tool) : token, body);
     const next = pool.currentName();
     if (next !== name) r.content.push({ type: "text", text: `The ${name === "primary" ? "main GitHub" : `reserve (${name})`} token is rate limited; the next call uses ${next === "primary" ? "the main token" : `the reserve token (${next})`}. Check whether this write happened before repeating it.` });
     return m;
@@ -334,15 +336,7 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
         authorization: "Bearer " + token, "mcp-protocol-version": "2025-06-18" },
       body: JSON.stringify(body), signal: AbortSignal.timeout(110000),
     }), async res => {
-    const text = await res.text();
-    let m = null;
-    if ((res.headers.get("content-type") || "").includes("text/event-stream")) {
-      const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
-      for (let i = datas.length - 1; i >= 0 && !m; i--) { try { const x = JSON.parse(datas[i]); if (x && (x.result !== undefined || x.error !== undefined)) m = x; } catch {} }
-      if (!m) throw new Error(`official server: no result in event stream (HTTP ${res.status})`);
-    } else {
-      try { m = JSON.parse(text); } catch { throw new Error(`official server: HTTP ${res.status}`); }
-    }
+    const m = await readRpc(res, body.id, 'official server');
     if (body && body.method === "tools/list" && !(m && m.result && Array.isArray(m.result.tools))) {
       throw new Error(`official server tools/list failed: ${String((m && m.error && m.error.message) || "no tool list").slice(0, 200)}`);
     }
@@ -511,9 +505,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
         let once = makeCallOfficialOnce((url, opts) => fetch(url, {...opts, signal, redirect:'error'}));
         if (pager) once = pager.official(once);
         if (verbosity) once = verbosity.official(once);
-        const reply = await once(gmsUrl, token, {jsonrpc:'2.0', id:'local-health', method:'tools/list', params:{}});
-        if (reply.error || reply.id !== 'local-health') throw Error('invalid official probe');
-        return reply.result.tools;
+        return catalog(m => once(gmsUrl, token, m), 'local-health');
       },
       refresh(list) {
         // Refresh through the regular decorators, preserving hosted-only routes.
@@ -523,7 +515,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     });
     setInterval(watchdog.tick, 20000).unref();
   }
-  return { ...h, downloads: urlT, http: withRedaction(h.http, red) };
+  return { ...h, watchdog, downloads: urlT, http: withRedaction(h.http, red) };
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -567,7 +559,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const gh = makeGh(token, (url, init) => pool.fetch(url, init), { credentialKind: pool.credentialKind });
   // Files GitHub's REST blob API refuses as too large (>= ~30 MB) are pushed with git instead (big-blobs.mjs).
   setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
-  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow });
+  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow, sourceName: credential => pool.nameOf(credential) });
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   // #157: without it the log writes are internal area "audit" (INTERNAL_TOKEN), in a clean context (no caller limits).

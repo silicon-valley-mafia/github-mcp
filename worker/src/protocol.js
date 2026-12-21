@@ -116,27 +116,7 @@ export function discoverResult(serverInfo, instructions, extraCaps, requested) {
     { ttlMs: 300000, cacheScope: "public" });
 }
 
-// The runner answers as a legacy server, as a JSON object or an SSE stream. For a modern client the Worker returns
-// one JSON object: the message with the request's id (progress notifications on the stream are dropped).
-export function pickMessage(text, contentType, id) {
-  // agent review 2026-12-13: the JSON path accepted any parseable value; it now checks the same envelope and request
-  // id as the SSE path, so a reply meant for another request is never passed on as this one's.
-  if (!/text\/event-stream/i.test(contentType || "")) {
-    try {
-      const m = JSON.parse(text);
-      return m && typeof m === "object" && m.id === id && ("result" in m || "error" in m) ? m : null;
-    } catch { return null; }
-  }
-  let found = null;
-  for (const block of String(text).split(/\r?\n\r?\n/)) {
-    const data = block.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).replace(/^ /, "")).join("\n");
-    if (!data) continue;
-    try {
-      const m = JSON.parse(data);
-      if (m && m.id === id && ("result" in m || "error" in m)) found = m;
-    } catch {}
-  }
-  return found;
+export { pickMessage } from './rpc-reader.js';
 }
 
 export function modernMessage(msg, serverInfo) {

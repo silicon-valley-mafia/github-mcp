@@ -1,3 +1,4 @@
+import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
 import {signingStatus} from './signing-key.js';
@@ -26,7 +27,7 @@ import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
 import { rerunDroppedTick } from "./rerun-dropped.js";
 import { scheduleWatchTick } from "./schedule-watch.js";
-import { eraOf, checkModern, modernResult, discoverResult, pickMessage, modernMessage, MODERN_METHODS, ERR, META_CAPS, META_VERSION, answerVersion, runnerVersion } from "./protocol.js";
+import { eraOf, checkModern, modernResult, discoverResult, modernMessage, MODERN_METHODS, ERR, META_CAPS, META_VERSION, answerVersion, runnerVersion } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
 import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
@@ -1194,25 +1195,29 @@ async function handleMcp(request, env, ctx) {
   if (res.status === 401 || res.status === 403) {
     return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
   }
+  let matched;
+  try { matched = await readRpc(res, id); }
+  catch {
+    if (completion) return reply(EMPTY_COMPLETION);
+    if (method === 'tools/call' && params && effectOf(params.name, params.arguments || {}) !== 'read') return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
+    return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);
+  }
   if (completion) {
-    const text = await res.text();
-    const m = pickMessage(text, res.headers.get("content-type"), id);
+    const m = matched;
     const list = m && !m.error ? parseList(m.result) : null;
     if (!list) return reply(EMPTY_COMPLETION);
     storeList(list);
     return reply(suggest(completion.plan, list, readable(conn)));
   }
   if (resourceUri) {
-    const text = await res.text();
-    const m = pickMessage(text, res.headers.get("content-type"), id);
+    const m = matched;
     if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
     if (m.error) return json({ jsonrpc: "2.0", id, error: m.error });
     const r = resourceResult(resourceUri, m.result);
     return r.error ? json({ jsonrpc: "2.0", id, error: r.error }) : reply(r.result);
   }
   if (modern) {
-    const text = await res.text();
-    const m = pickMessage(text, res.headers.get("content-type"), id);
+    const m = matched;
     if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
     // F3: read_file_any_size for a client that declared download gets a download target in _meta (never in content).
     if (filesOn(env) && method === "tools/call" && params && params.name === "read_file_any_size" && m.result && !m.result.isError
@@ -1229,10 +1234,7 @@ async function handleMcp(request, env, ctx) {
     }
     return json(modernMessage(m, SERVER_INFO), res.status === 200 ? 200 : res.status);
   }
-  return new Response(res.body, {
-    status: res.status,
-    headers: { "content-type": res.headers.get("content-type") || "application/json", "cache-control": "no-store" },
-  });
+  return json(matched, res.status);
 }
 
 // F3: <MCP address>/files/u/<token> (PUT, upload) and /files/d/<token> (GET, download). Same keys as /mcp; the signed
