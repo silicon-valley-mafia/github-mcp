@@ -45,7 +45,7 @@ function tracker() {
 test("config: off by default; numbers validated with safe fallbacks", () => {
   assert.equal(queueConfig({}).enabled, false);
   assert.deepEqual(queueConfig({ QUEUE: "ON", QUEUE_CONCURRENCY: "2", QUEUE_MAX_PENDING: "5", QUEUE_MAX_WAIT_MS: "1000" }),
-    { enabled: true, branchLock: true, mode: "queue", concurrency: 2, maxPending: 5, maxWaitMs: 1000 });
+    { enabled: true, branchLock: true, mode: "queue", concurrency: 2, maxPending: 5, shareMax: 50, maxWaitMs: 1000 });
   const bad = queueConfig({ QUEUE: "on", QUEUE_CONCURRENCY: "0", QUEUE_MAX_WAIT_MS: "999999" });
   assert.equal(bad.concurrency, 4);
   assert.equal(bad.maxWaitMs, 60000);
@@ -53,7 +53,7 @@ test("config: off by default; numbers validated with safe fallbacks", () => {
 
 test("config: unset workflow variables arrive as empty strings -> defaults (live bug 2026-12-01: '' became maxPending 0)", () => {
   const c = queueConfig({ QUEUE: "on", QUEUE_CONCURRENCY: "", QUEUE_MAX_PENDING: "", QUEUE_MAX_WAIT_MS: "  " });
-  assert.deepEqual(c, { enabled: true, branchLock: true, mode: "queue", concurrency: 4, maxPending: 100, maxWaitMs: 60000 });
+  assert.deepEqual(c, { enabled: true, branchLock: true, mode: "queue", concurrency: 4, maxPending: 100, shareMax: 50, maxWaitMs: 60000 });
   assert.equal(queueConfig({ QUEUE: "on", QUEUE_MAX_PENDING: "0" }).maxPending, 0, "an explicit 0 is still allowed");
 });
 
@@ -204,4 +204,25 @@ test("withQueue: off returns the same handler; on replays the body and answers r
   const r3 = fakeRes();
   await h(fakeReq(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })), r3);
   assert.match(r3.body, /tools\/list/, "non-call methods pass through");
+});
+
+test('same key writes in arrival order across agents',async()=>{
+  const q=makeQueue(queueConfig({QUEUE:'on',QUEUE_CONCURRENCY:'1'}));
+  const order=[];
+  await Promise.all(['A','A','A','B','C'].map((id,i)=>q.run([2,3].includes(i)?'branch':null,()=>order.push(i),undefined,id)));
+  assert.deepEqual(order,[0,1,4,2,3]);
+});
+
+test('share reduction never evicts existing waiters, abort releases share',async()=>{
+  const q=makeQueue(queueConfig({QUEUE:'on',QUEUE_CONCURRENCY:'1',QUEUE_MAX_PENDING:'4'}));
+  let done; const gate=new Promise(r=>done=r);
+  const holder=q.run(null,()=>gate);
+  const c=new AbortController();
+  const queued=q.run(null,()=>1,c.signal,'A');
+  const other=q.run(null,()=>2,undefined,'A');
+  await assert.rejects(q.run(null,()=>3,undefined,'A',25),{code:'QUEUE_FULL'});
+  c.abort();await assert.rejects(queued,{code:'CLIENT_GONE'});
+  const last=q.run(null,()=>4,undefined,'A');
+  done(); await holder;
+  assert.deepEqual(await Promise.all([other,last]),[2,4]);
 });

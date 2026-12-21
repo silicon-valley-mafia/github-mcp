@@ -26,6 +26,7 @@ export function cleanEvent(e) {
   }
   if (Number.isFinite(Number(e.ms)) && e.ms !== null && e.ms !== undefined) out.ms = Math.max(0, Math.round(Number(e.ms)));
   if (e.gh !== null && e.gh !== undefined && e.gh !== "" && Number.isFinite(Number(e.gh)) && Number(e.gh) >= 0) out.gh = Math.round(Number(e.gh)); // 0 kept (PR #410): "no GitHub request", not "unknown"
+  if (Number.isSafeInteger(e.in_flight) && e.in_flight >= 0) out.in_flight = e.in_flight;
   if (out.risk && !/^[1-5]$/.test(out.risk)) delete out.risk; // full_app risk level (usage batch 2)
   if (out.trace && !/^[0-9a-f]{32}$/.test(out.trace)) delete out.trace; // F6: a W3C trace id or nothing
   if (!out.tool || !out.decision) return null;

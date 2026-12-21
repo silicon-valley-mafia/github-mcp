@@ -1,3 +1,4 @@
+import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 // custom GitHub MCP - idempotency keys for write tools (write-safety work after TODO #77).
 // Problem: the Worker gives up after ~110 s, but the write may still finish; an agent that repeats the call then makes
@@ -53,7 +54,8 @@ export function idempotencyConfig(env = process.env) {
 
 export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date.now()) {
   const done = new Map();     // key -> { hash, body, at }   (insertion order = age)
-  const running = new Map();  // key -> { hash, promise }
+  const running = new Map();  // key -> { hash, promise, at }
+  let meanMs = 5000, samples = 0; // initial estimate until a keyed call finishes
   const MAX_RUNNING = 500;
   const stats = { stored: 0, replayed: 0, conflicts: 0, joined: 0 };
   const sweep = () => {
@@ -80,13 +82,20 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
         stats.joined++;
         return { kind: "wait", promise: r.promise };
       }
-      if (running.size >= MAX_RUNNING) return { kind: "busy" };
+      if (running.size >= MAX_RUNNING) {
+        const age = Math.max(0, now() - running.values().next().value.at);
+        return { kind: 'busy', seconds: retrySeconds(meanMs - age) };
+      }
       let resolve;
       const promise = new Promise((res) => { resolve = res; });
-      running.set(key, { hash, promise });
+      const at = now();
+      running.set(key, { hash, promise, at });
       return {
         kind: "run",
         finish(body, ok, unknown = false, download = null) {
+          // Running mean, then smooth at 1/32 so old timings age out.
+          samples = Math.min(32, samples + 1);
+          meanMs += (Math.max(0, now() - at) - meanMs) / samples;
           running.delete(key);
           if (download) { done.set(key,{hash,download,at:now()}); sweep(); }
           else if (ok) { done.set(key, { hash, body, at: now() }); stats.stored++; sweep(); }
@@ -177,8 +186,8 @@ export function withIdempotency(httpHandler, store) {
     // low list: per connection (x-mcp-conn from the Worker), so two connections never share a key
     const scope = String(req.headers && req.headers["x-mcp-conn"] || "").slice(0, 100);
     const id = msg.id;
-    const toolErr = (text) => send(res, 200, { "content-type": "application/json", "cache-control": "no-store" },
-      JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text }] } }));
+    const toolErr = (text, seconds) => send(res, 200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" },
+      JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: retryText(text, seconds) }] } }));
     if (!KEY_RE.test(key)) return toolErr(`IDEMPOTENCY_KEY_INVALID: ${ARG} must be 1-200 printable characters without spaces. Nothing was read or changed.`);
 
     const { [ARG]: _drop, ...rest } = args;
@@ -187,7 +196,7 @@ export function withIdempotency(httpHandler, store) {
     if (b.kind === "conflict") {
       return toolErr(`IDEMPOTENCY_CONFLICT: ${ARG} "${key}" was already used with different arguments or another tool. Use a new key for a different write. Nothing was read or changed.`);
     }
-    if (b.kind === "busy") return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`);
+    if (b.kind === "busy") return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`, b.seconds);
     if (b.kind === "unknown") return toolErr(`IDEMPOTENCY_OUTCOME_UNKNOWN: the first call with ${ARG} "${key}" ended without a clear result, so the change MAY have been made. Check the current state; if it is not there, retry with a NEW key. This call did nothing.`);
     // A repeat may inspect the original job, never restart an unconfirmed save.
     if (b.kind === 'poll') {

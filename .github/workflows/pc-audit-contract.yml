@@ -5,7 +5,14 @@ name: "pc: audit contract (Linux / Windows / macOS)"
 
 on:
   pull_request:
-    paths: ["runner/**", ".github/workflows/pc-audit-contract.yml", "runner/test/local-repo-audit.test.mjs"]
+    paths:
+      - 'runner/**'
+      - '.github/workflows/pc-audit-contract.yml'
+      - 'worker/src/index.js'
+      - 'worker/src/burst.js'
+      - 'worker/test/audit-worker.test.mjs'
+      - 'worker/test/bulk-budget.test.mjs'
+      - 'worker/test/bulk-budget.json'
   workflow_dispatch:
 
 permissions:
