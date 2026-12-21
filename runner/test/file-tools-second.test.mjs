@@ -89,3 +89,25 @@ test('folder conditional write advertises a process-local key',()=>{
   assert.match(tool.inputSchema.properties.idempotency_key.description,/process-local/);
   assert.equal(effectOf(tool.name,{}),'read');assert.equal(effectOf(tool.name,{save_to:base}),'write');
 });
+
+test('split inventory checks the pinned directory beyond 1000 entries and refuses incomplete trees', async () => {
+  const {splitInventory, rebuild} = await import('../download-state.mjs');
+  const root='1'.repeat(40), sub='2'.repeat(40);
+  let truncated=false;
+  const gh=async(m,p)=>{
+    assert.equal(m,'GET');
+    if(p.endsWith('/contents/d?ref='+id)) return {status:200,data:Array(1000).fill({name:'unrelated'})};
+    if(p.endsWith('/git/commits/'+id)) return {data:{tree:{sha:root}}};
+    if(p.endsWith('/git/trees/'+root)) return {data:{truncated:false,tree:[{type:'tree',path:'d',sha:sub}]}};
+    if(p.endsWith('/git/trees/'+sub)) return {data:{truncated,tree:[{type:'blob',mode:'100644',path:'x.part04',sha:id}]}};
+    throw Error(p);
+  };
+  const target={...base,path:'d/x'};
+  const result=await splitInventory(gh,target,id);
+  assert.equal(result.entries[0].name,'x.part04');
+  assert.throws(()=>obsolete(target.path,2,result,true),/collision/);
+  truncated=true;
+  await assert.rejects(splitInventory(gh,target,id),/cannot verify/);
+  const cmd=rebuild({files:[{path:'d/x.part01'}],sha_file:'d/x.parts.sha256'},target.path);
+  assert.ok(cmd.endsWith("head -n 1 './x.parts.sha256' | sha256sum -c -"));
+});
