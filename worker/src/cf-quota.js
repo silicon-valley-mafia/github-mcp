@@ -45,13 +45,14 @@ export function summarize(kind, rows, day) {
 async function query(env,send,kind,start,end,byScript) {
   const [table,fields]=sets[kind];
   const dims=[kind==='kv'?'actionType':'',byScript?'scriptName':''].filter(Boolean).join(' ');
-  const query=`query FreeQuota($account:String!,$from:Time!,$to:Time!){ viewer { accounts(filter:{accountTag:$account}) { sample:${table}(limit:1000,filter:{datetime_geq:$from,datetime_lt:$to}) { ${dims?'dimensions { '+dims+' }':''} sum { ${fields} } } } } }`;
+  const query=`query FreeQuota($account:string!,$from:Time!,$to:Time!){ viewer { accounts(filter:{accountTag:$account}) { sample:${table}(limit:1000,filter:{datetime_geq:$from,datetime_lt:$to}) { ${dims?'dimensions { '+dims+' }':''} sum { ${fields} } } } } }`;
   const variables={account:env.CF_ANALYTICS_ACCOUNT,from:iso(start).replace('.000Z','Z'),to:iso(end).replace(/\.\d+Z$/,'Z')};
   const r=await send('https://api.cloudflare.com/client/v4/graphql',{method:'POST',redirect:'error',signal:AbortSignal.timeout(6000),headers:{authorization:'Bearer '+env.CF_ANALYTICS_TOKEN,'content-type':'application/json'},body:JSON.stringify({query,variables})});
   if([401,403].includes(r.status)) throw Error(permission);
   const result=await r.json();
   if(result?.errors?.some(x=>/forbidden|not authori[sz]ed|permission|access denied|does not have access/i.test(x.message))) throw Error(permission);
   if(!r.ok||result?.errors?.length) throw Error(unavailable);
+  if(result?.data?.viewer?.accounts?.length===0) throw Error(permission);
   return result?.data?.viewer?.accounts?.[0]?.sample;
 }
 export async function collectDay(env,send,start,end) {
@@ -83,7 +84,7 @@ export function quotaView(snapshot,enabled=false,now=Date.now()) {
     if(threshold) alerts.push({level:threshold===80?'warn':'info',text:`Cloudflare Free: ${labels[key]} reached ${threshold}% (${used} of ${limit} today, UTC).`});
     return {key,label:labels[key],limit,used,percent,projected:used!==null&&elapsed>0?Math.ceil(used*DAY/elapsed):null};
   });
-  const saver=enabled && fresh && day.used?.workers>=90000;
+  const saver=enabled && fresh && Number.isFinite(day.used?.workers) && day.used.workers>=90000;
   return {today,at:day?.at,rows,alerts,saver,enabled,days:snapshot?.days||[],error:snapshot?.error||day?.error||(!fresh?'Waiting for a fresh UTC snapshot.':null)};
 }
 
@@ -99,7 +100,8 @@ async function file(env,send,now) {
   const repo=(await variable.json()).value;
   if(!/^[\w-]+\/[\w-][\w.-]*$/.test(repo)||repo.split('/')[0].toLowerCase()!==env.GH_REPO.split('/')[0].toLowerCase()||repo.toLowerCase()===env.GH_REPO.toLowerCase()) throw Error(storage);
   const meta=await gh(repo);
-  if(!meta.ok||(await meta.json()).private!==true) throw Error(storage);
+  const identity=meta.ok ? await meta.json() : null;
+  if(identity?.private!==true || identity.visibility!=='private' || identity.full_name?.toLowerCase()!==repo.toLowerCase()) throw Error(storage);
   const path=repo+'/contents/usage/cloudflare/'+date(now)+'.json';
   const r=await gh(path);
   if(!r.ok&&r.status!==404) throw Error(storage);
@@ -132,7 +134,11 @@ export async function quotaStatus(env,now=Date.now(),send=fetch) {
   try {return quotaView(data,env.CF_QUOTA_SAVER==='on',now);} catch {return quotaView({error:storage},false,now);}
 }
 export async function saverOn(env) {
-  return env.CF_QUOTA_SAVER==='on' && (await quotaStatus(env)).saver;
+  if(env.CF_QUOTA_SAVER!=='on') return false;
+  // Never hold up registration recovery or authorization polling during a GitHub outage.
+  let timer;
+  try {return await Promise.race([quotaStatus(env).then(q=>q.saver),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),1200);})]);}
+  finally {clearTimeout(timer);}
 }
 export async function quotaTick(env,net,now=Date.now()) {
   if(!configured(env)||net.left()<14) return;
@@ -145,15 +151,20 @@ export async function quotaTick(env,net,now=Date.now()) {
   if(prior[0]?.at>=now-600000) return;
   const current=await collectDay(env,send,start,now);
   if(current.error && prior[0]?.date===current.date && Object.keys(current.used).length===0) {
-    remember(env,now,{days:prior,error:current.error}); console.warn(current.error); return;
+    const failed={days:prior,error:current.error};
+    remember(env,now,failed); console.warn(current.error);
+    if(target.data?.error!==current.error && net.left()>4) await target.save(failed);
+    return;
   }
   const days=[current];
+  const missing=Array.from({length:7},(_,i)=>date(start-(i+1)*DAY)).some(d=>!prior.some(p=>p.date===d));
   for(let i=1;i<=7;i++) {
     const from=start-i*DAY, old=prior.find(d=>d.date===date(from));
-    if(old&&!old.error) { days.push(old); continue; }
+    if(old && (!old.error || missing)) { days.push(old); continue; }
     if(net.left()<14||current.error===permission) {if(old)days.push(old); continue;}
     days.push(await collectDay(env,send,from,from+DAY));
   }
+  if(!(net.left()>4)) return;
   const data={days};
   if(current.error) console.warn(current.error);
   await target.save(data);

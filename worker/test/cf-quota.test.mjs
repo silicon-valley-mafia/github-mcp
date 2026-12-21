@@ -57,16 +57,20 @@ test('daily private log file, no KV; seven days before today cross the year; nev
     if(url.includes('cloudflare.com')) return analytics(url,init);
     assert.equal(init.headers.authorization,'Bearer fixture-gh');
     if(url.endsWith('/LOG_KEEP_REPO')) return Response.json({value:'fixture/log'});
-    if(url.endsWith('/repos/fixture/log')) return Response.json({private:privateRepo});
+    if(url.endsWith('/repos/fixture/log')) return Response.json({private:privateRepo,visibility:'private',full_name:'fixture/log'});
     assert.ok(url.endsWith('/contents/usage/cloudflare/2026-01-02.json'));
     if(init.method==='PUT') {body=JSON.parse(atob(JSON.parse(init.body).content));return Response.json({});}
-    return new Response(null,{status:404});
+    return body ? Response.json({type:'file',content:btoa(JSON.stringify(body)),sha:'abc',size:2000}) : new Response(null,{status:404});
   }};
   await quotaTick(env,net,now);
   assert.ok(left>=4);assert.equal(body.days[0].date,'2026-01-02');
   // With the Free budget, backfill can finish on the next tick.
   assert.ok(body.days.some(d=>d.date==='2025-12-31'));
   assert.doesNotMatch(JSON.stringify(body),/fixture-gh|fixture-cf/);
+  left=46;
+  await quotaTick(env,net,now+1800000);
+  assert.equal(body.days.length,8);
+  assert.equal(body.days[7].date,'2025-12-26');
   privateRepo=false;body=null;left=46;
   await assert.rejects(quotaTick(env,net,now));assert.equal(body,null);
   left=0;await quotaTick(env,net,now);assert.equal(left,0);

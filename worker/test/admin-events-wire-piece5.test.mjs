@@ -332,7 +332,8 @@ test("S8: scheduled() hands the counting fetch to every job that calls out; the 
   const sch = idx.slice(idx.indexOf("async scheduled(event, rawEnv, ctx)"), idx.indexOf("eventsTick(env, { maxCalls:"));
   for (const line of ["adminCleanupTick(env, net.fetch)", "snapshotTick(env, net.fetch)", "housekeepingTick(env, undefined, net.fetch)", "scheduleBackstopTick(env, undefined, net.fetch)", "scheduleWatchTick(env, undefined, net.fetch)", "rerunDroppedTick(env, undefined, net.fetch)"])
     assert.ok(sch.includes(`ctx.waitUntil(${line}.catch(() => {}));`), line);
-  assert.equal(sch.split("\n").filter((l) => /^\s*ctx\.waitUntil\(/.test(l)).length, 7, "the seven older jobs, each through ctx.waitUntil as before");
+  assert.equal(sch.split("\n").filter((l) => /^\s*ctx\.waitUntil\(/.test(l)).length, 8, "the seven existing jobs plus the bounded quota sampler");
+  assert.ok(sch.includes('Promise.allSettled(jobs).then(()=>quotaTick(env,net))'), 'quota sampler shares the counting fetch after prior jobs');
   assert.deepEqual(CRON_UNCOUNTED, [], "no job is left whose calls cannot be counted");
 
   const { env, cookie } = await setup();
