@@ -20,7 +20,7 @@ import { flushPolicy, tracking } from './policy-follow.js';
 import { handleAdmin, adminCleanupTick, snapshotTick, recoverStorage, getRepoVariables } from './admin.js';
 import { coordinate,validPlan } from './storage-roles.js';
 import { lateFailure,storageCommand } from './storage-recovery.js';
-import { logLocked as storageEvent } from './admin.js';
+import { logLocked as storageEvent, quotaEvent } from './admin.js';
 import { eventsTick, eventsIdle, cronCalls } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
@@ -1458,7 +1458,7 @@ export function storageMessage(op,late) {
 async function storageCall(env,action,role,repo,layer='a') {
   const runner=await getRunner(env,true,layer);
   if(!runner || env.PC_PROVIDER==='on')return false;
-  const r=await runnerFetch(env,runner,'/storage/'+action,{method:'POST',redirect:'error',
+  const r=await runnerFetch(env,runner,'/storage/'+action,{method:'POST',redirect:'manual',
     headers:{'x-runner-key':env.RUNNER_KEY,...(role?{'x-storage-role':role,'x-storage-repo':repo}:{})},
     signal:AbortSignal.timeout(action==='rotate'?90000:10000)});
   await r.body?.cancel();
@@ -1802,7 +1802,7 @@ export default {
     ctx.waitUntil(rerunDroppedTick(env, undefined, net.fetch).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
     // Run after existing work and before events so all external calls share the same budget.
     if (env.CF_ANALYTICS_TOKEN && new Date(event.scheduledTime ?? Date.now()).getUTCMinutes() % 30 === 5) {
-      ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).catch(()=>console.warn('Cloudflare quota: check LOG_KEEP_REPO and Contents permissions.')));
+      ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).then(error=>{if(error)quotaEvent(env,error);},()=>quotaEvent(env,'Snapshot storage failed. Check LOG_KEEP_REPO and Contents permissions.')));
     }
     // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs,
     // with the calls they left. CRON_UNCOUNTED (empty today): jobs that do not take the counting fetch - while

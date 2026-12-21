@@ -1,3 +1,4 @@
+import {quotaTick, quotaStatus, collectDay} from '../src/cf-quota.js';
 // Test-only probe (see wrangler.toml here): exercises the real TimedShadow Durable Object in workerd through a stub,
 // i.e. exactly the RPC path the production binding will use later. GET /health -> "ok" (no object touched);
 // GET /run?name=<object> -> JSON of the stub calls.
@@ -9,6 +10,21 @@ export default {
   async fetch(req, env) {
     const url = new URL(req.url);
     if (url.pathname === "/health") return new Response("ok");
+    if (url.pathname === '/quota-redirect') {
+      const fixture={GH_REPO:'test/source',MCP_GH_PAT:'fixture',CF_ANALYTICS_ACCOUNT:'fixture',CF_ANALYTICS_TOKEN:'fixture'};
+      const modes=[];
+      const send=async (target,init)=>{
+        // Use the real runtime Request parser, but never contact either upstream.
+        modes.push(new Request(target,init).redirect);
+        return Response.redirect('https://invalid.example/never',307);
+      };
+      const now=Date.UTC(2026,11,21,4,5);
+      let rejected=false;
+      try {await quotaTick(fixture,{left:()=>40,fetch:send},now);} catch {rejected=true;}
+      const status=await quotaStatus(fixture,now,send);
+      const day=await collectDay(fixture,send,now-10000,now,{objects:null,sql:null});
+      return Response.json({rejected,modes,outcome:status.outcome,analyticsRejected:!!day.error});
+    }
     if (url.pathname === '/book') {
       const book = env.POLICY_BOOK.get(env.POLICY_BOOK.idFromName(crypto.randomUUID()));
       const text = ` {"connections":{"${ID}":{ "label":"local-marker", "old":1.0 }}}\r\n`;
