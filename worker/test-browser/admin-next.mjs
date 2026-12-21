@@ -433,7 +433,27 @@ async function exercise(browser, width, height, colorScheme) {
         await button('Save changes').waitFor();
         await click(button('Cancel review'));
         await click(button('Review and save'));
+        // Capture the real classic serialization without letting it change the fixture.
+        const classicPage = await page.context().newPage();
+        classicPage.setDefaultTimeout(8000);
+        const saveURL = server.base + '/admin/api/connection';
+        const isSave = req => req.url() === saveURL && req.method() === 'POST';
+        let classicBytes;
+        try {
+          await classicPage.route(saveURL, r => r.fulfill({status:400,json:{error:'fixture only'}}));
+          await classicPage.goto(server.base + '/admin/connections');
+          await classicPage.locator(`#rows tr[data-id="${entered}"] code`).first().click();
+          await classicPage.locator('#cpb [data-k=calls_per_minute]').fill('12');
+          await classicPage.locator('#cpb [data-k=listing]').selectOption({value:''});
+          const captured = classicPage.waitForRequest(isSave);
+          await classicPage.locator('#cpb [data-a=save]').click();
+          classicBytes = (await captured).postDataBuffer();
+        } finally {
+          await classicPage.close();
+        }
+        const submitted = page.waitForRequest(isSave);
         await click(button('Save changes'));
+        assert.deepEqual((await submitted).postDataBuffer(),classicBytes);
         await button('Undo').waitFor();
         assert.deepEqual(server.stored().connections[entered],{...created,label:'Changed elsewhere',calls_per_minute:12});
         await click(button('Undo'));
