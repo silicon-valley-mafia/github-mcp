@@ -24,8 +24,10 @@ async function recentProfile(env) {
     const ns = env.AUTH_GUARD;
     const stub = ns.get(ns.idFromName('auth'));
     const r = await stub.fetch('https://auth-guard/', {method:'POST',
-      signal:AbortSignal.timeout(1500),body:JSON.stringify({op:'doc_get',name:'profiles'})});
-    return r.ok ? await r.json() : null;
+      signal:AbortSignal.timeout(1500),body:JSON.stringify({op:'doc_get',name:'profiles',hot:true})});
+    if (!r.ok) return null;
+    if (r.headers.get('x-profile-text') === '1') return {has:true,text:await r.text()};
+    return await r.json();
   } catch { return null; }
 }
 export async function callPolicy(env, id, load) {
@@ -41,17 +43,22 @@ export async function callPolicy(env, id, load) {
     throw Error('Cannot confirm current connection policy. Retry shortly.');
   }
   let value = project(snapshot.data);
+  if (doc.required && (!value?.updated_at || value.updated_at < doc.required)) throw Error('Profile synchronization pending');
   if (doc.has && doc.text !== snapshot.text) {
     if (typeof doc.text !== 'string') throw Error('Invalid guarded profile');
     const saved = old?.guardText === doc.text ? old.guardValue : project(JSON.parse(doc.text));
     if (!saved) throw Error('Invalid guarded profile');
     if (!value || !value.updated_at || saved.updated_at >= value.updated_at) value = saved;
+    if (old?.saved && old.value.updated_at > value.updated_at) throw Error('Profile synchronization pending');
     if (current === old) policies.set(raw,{value,at,guardText:doc.text,guardValue:saved});
-  } else if (value && current === old) policies.set(raw,{value,at});
+  } else {
+    if (old?.value?.updated_at && (!value?.updated_at || old.value.updated_at > value.updated_at)) throw Error('Profile synchronization pending');
+    if (value && current === old) policies.set(raw,{value,at});
+  }
   return value || snapshot.data;
 }
 
-export function catalogChangedexport function catalogChanged(env, value) {
+export function catalogChanged(env, value) {
   const raw = binding(env);
   catalogs.delete(raw);
   if (value?.hash && Array.isArray(value.tools)) catalogs.set(raw, {at: Date.now(), value});

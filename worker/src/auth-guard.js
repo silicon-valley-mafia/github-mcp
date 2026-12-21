@@ -360,11 +360,23 @@ export class AuthGuard {
     if (b.op === "unlock") return Response.json({ ok: this.locks.release(String(b.name || ""), b.token) });
     if (b.op === "doc_get" && DOC_KEYS.includes(b.name)) {
       const d = await this.state.storage.get(`doc:${b.name}`);
+      // Only the hot profile reader understands revision-only markers. The
+      // locked writer must still use KV when a full copy would not fit.
+      if (b.name === 'profiles' && d && now - d.at < DOC_FRESH_MS) {
+        if (d.required) return Response.json(b.hot ? {has:false,required:d.required} : {has:false});
+        if (b.hot && typeof d.text === 'string') return new Response(d.text,{headers:{'x-profile-text':'1'}});
+      }
       return Response.json(d && now - d.at < DOC_FRESH_MS ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
     }
     if (b.op === "doc_put" && DOC_KEYS.includes(b.name)) {
       if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
       else if (typeof b.text === "string" && b.text.length <= DOC_MAX) await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
+      else if (b.name === 'profiles' && typeof b.text === 'string') {
+        // Stop/disable must not silently fall back to an older edge copy.
+        const required = JSON.parse(b.text)?.updated_at;
+        if (required) await this.state.storage.put('doc:profiles',{required,at:now});
+        else await this.state.storage.delete('doc:profiles');
+      }
       else await this.state.storage.delete(`doc:${b.name}`); // too big / unknown: KV only
       return Response.json({ ok: true });
     }
