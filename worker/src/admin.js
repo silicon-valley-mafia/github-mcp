@@ -1407,7 +1407,7 @@ async function handleAdminLocked(request, env, path, deps) {
       deps.runnerUsage ? deps.runnerUsage(env, period, sp.get("tests") === "1", { conn: sp.get("conn") || "", compare: sp.get("compare") === "1" }) : { error: "not available" },
       quotaStatus(env)
     ]);
-    return j({...usage, cloudflare});
+    return j(env.CF_ANALYTICS_TOKEN ? {...usage, cloudflare} : usage);
   }
 
   // gaAA01 usage review idea 2 (2026-12-15): the usage page reads through the runner; a button wakes one (uses
@@ -1446,7 +1446,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const rerun = { on: rcfg.on, minutes: rcfg.minutes, state: rerunState };
     return j({
       status: statusView({ version: deps.version || null, health, live, now }),
-      cloudflare: cfQuota,
+      ...(env.CF_ANALYTICS_TOKEN ? {cloudflare: cfQuota} : {}),
       alerts: [...cfQuota.alerts, ...adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
         ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null))],
       rerun_dropped: rcfg.on ? { checked_at: (rerunState && rerunState.checked_at) || null, total: (rerunState && Number(rerunState.total)) || 0,
@@ -1606,7 +1606,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 </section>
 <section id="vusage" data-v="usage"${hid("usage")}>
-<article class="card"><h2>Cloudflare daily quota</h2><p class="muted">Free account · resets at 00:00 UTC. Estimates include all scripts. End-of-day projections assume the same pace.</p><div id="cfquota">Waiting for the latest sample…</div></article>
+<article class="card"><h2>Cloudflare daily quota</h2><p class="muted">Free account · resets at 00:00 UTC. Estimates include all scripts. End-of-day projections assume the same pace.</p><div id="cfquota">${env.CF_ANALYTICS_TOKEN ? 'Waiting for the latest sample…' : 'Set CF_ANALYTICS_TOKEN with Account Analytics:Read to enable measurement.'}</div></article>
 <h2>Usage statistics</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Opening this page loads the last 7 days once; after that only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
 <p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <select id="uconn" title="one agent (connection) only"><option value="">all agents</option></select> <label title="the same number of days just before (periods up to 92 days)"><input type="checkbox" id="ucmp" checked> compare with the days before</label> <label title="reloads while this tab is open and visible (today is re-read at most once a minute)"><input type="checkbox" id="uauto"> refresh every minute</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <button id="ujson" disabled title="everything on this page, as loaded">Download all (JSON)</button> <button id="uwake" hidden>Wake runner and load</button> <span id="umsg"></span> <span id="uat" class="muted"></span></p>
 <div id="uout"></div>
@@ -1717,7 +1717,7 @@ ${usageView.toString()}
 $("rwno").onclick=()=>{pend=null;$("rwarn").style.display="none"};
 $("rwyes").onclick=()=>{const t=pend;pend=null;$("rwarn").style.display="none";if(t){t.tr.dataset.ok=t.k;t.tr.querySelector('[data-a="save"]').click()}};
 function showQuota(q){
-  const box=$('cfquota');if(!box||!q)return;
+  const box=$('cfquota');if(!box||!Array.isArray(q?.rows)||!Array.isArray(q.days))return;
   const fmt=n=>Number.isFinite(n)?n.toLocaleString('en-US'):'—';
   const stamp=q.at?'Measured '+new Date(q.at).toISOString():'No measurement yet';
   const state=q.saver?'Saver active':q.enabled?'Saver armed at 90% of Worker requests':'Saver off';
