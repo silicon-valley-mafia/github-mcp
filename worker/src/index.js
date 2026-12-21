@@ -1666,7 +1666,7 @@ async function healthBody(env, detailed) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN"];
+export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_session_minutes", "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }

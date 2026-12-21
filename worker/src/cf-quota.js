@@ -181,9 +181,20 @@ export function cachedQuota(env, now = Date.now()) {
   const settings = quotaSettings(env);
   return quotaView(entry.data, settings.enabled, now, settings);
 }
+// Only today's counters cross isolates, on the existing diagnostics write.
+export async function homeQuota(env, now=Date.now()) {
+  if (!configured(env)) return null;
+  const record=await latest(env);
+  const warm=cachedQuota(env,now);
+  const day=record?.sample;
+  if (record?.sampleScope!==scope(env) || day?.date!==date(now) || (warm?.at||0)>=day.at) return warm;
+  const settings=quotaSettings(env);
+  return quotaView({days:[day],error:record.attemptError},settings.enabled,now,settings);
+}
 export async function quotaStatus(env,now=Date.now(),send=fetch) {
   const [view,record]=await Promise.all([snapshotStatus(env,now,send),configured(env)?latest(env):null]);
-  return {...view,...record};
+  const {sample,sampleScope,...diagnostics}=record||{};
+  return {...view,...diagnostics};
 }
 async function snapshotStatus(env,now,send) {
   const settings=quotaSettings(env);
@@ -207,8 +218,13 @@ export async function saverOn(env) {
 }
 export async function quotaTick(env,net,now=Date.now()) {
   const previous=await latest(env);
-  const record=async(outcome,error=null)=>{
+  const record=async(outcome,error=null,day=null)=>{
     const next={lastAttempt:now,lastSuccess:outcome==='published'?now:previous?.lastSuccess??null,outcome,attemptError:error};
+    const sample=day || (previous?.sampleScope===scope(env) && previous.sample);
+    if (sample?.date===date(now)) {
+      next.sampleScope=scope(env);
+      next.sample={date:sample.date,at:sample.at,used:Object.fromEntries(Object.keys(limits).filter(k=>Number.isFinite(sample.used?.[k])).map(k=>[k,sample.used[k]])),unsupported:Object.keys(limits).filter(k=>sample.unsupported?.includes(k))};
+    }
     if(attempts.size>=8)attempts.delete(attempts.keys().next().value);
     attempts.set(scope(env),next);
     await quotaRecord(env,next).catch(()=>console.warn('Quota diagnostics temporarily unavailable.'));
@@ -228,14 +244,14 @@ async function sample(env,net,now,record) {
   if(now-start<1000) return record('skipped','UTC day has just started.');
   const target=await file(env,net.fetch,now);
   const prior=target.data?.days||[];
-  if(prior[0]?.at>=now-600000) return record('recent');
+  if(prior[0]?.at>=now-600000) return record('recent',null,prior[0]);
   const schema=await discover(env,send);
   const current=await collectDay(env,send,start,now,schema);
   if(current.error && prior[0]?.date===current.date && Object.keys(current.used).length===0) {
     const failed={days:prior,error:current.error};
     remember(env,now,failed); console.warn(current.error);
     if(target.data?.error!==current.error && net.left()>4) await target.save(failed);
-    return record('failed',current.error);
+    return record('failed',current.error,prior[0]);
   }
   const days=[current];
   const missing=Array.from({length:7},(_,i)=>date(start-(i+1)*DAY)).some(d=>!prior.some(p=>p.date===d));
@@ -257,5 +273,5 @@ async function sample(env,net,now,record) {
   for(const alert of quotaView(data,false,now,settings).alerts) {
     if(!previous.alerts.some(a=>a.text.split(' (')[0]===alert.text.split(' (')[0])) console.warn(alert.text);
   }
-  return current.error?record(Object.keys(current.used).length?'partial':'failed',current.error):record('published');
+  return current.error?record(Object.keys(current.used).length?'partial':'failed',current.error,current):record('published',null,current);
 }

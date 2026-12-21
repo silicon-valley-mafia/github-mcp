@@ -2,9 +2,13 @@
 
 ## New admin page (/admin/next, in progress)
 
-Select **Try the new page** in classic admin, or open `/admin/next` while admin is enabled. Both pages share one session. At login, follow the configured passcode and master password mode. Choose System, Light or Dark on this device. Home, Agents, GitHub access, Commands and More link to their classic sections. **Stop** opens directions to Emergency stop; it does not stop anything itself. Use **Log out** in either page to close the shared session. Navigation between new sections stays on the current document, and browser Back and Forward work. Use classic to change server settings.
+Select **Try the new page** in classic admin or open `/admin/next` while admin is enabled. Both pages share one login. Use the configured passcode/password mode at login only. Choose System, Light or Dark on this device. Navigation supports Back and Forward. Unfinished sections link to classic.
 
-Home shows a read-only Cloudflare daily quota snapshot if the Worker has one cached. A missing measurement is not zero. **Refresh** loads `/admin/api/status` on demand, which can contact GitHub. No background polling.
+**Home** reads `/admin/api/home` once, with no GitHub or analytics requests. Runner shows registration, not a live probe. Select a tile or a Needs you action to open classic. Recent changes shows the latest 10 admin events. Checks shows results cached by this Worker isolate from classic checks, not a new run. Refresh and Retry reread Home without polling. Cloudflare shows UTC usage, limits, percentages, projected midnight totals and saver state. The existing cron diagnostics write now carries today's counters. Until a sample arrives, missing is not zero. Check **Edit quota settings** or wait for cron. `/admin/api/quota` reads this snapshot; `/admin/next-data/quota` remains the older memory-only view.
+
+**Stop** opens one sheet. Cancel or Escape closes it. By default Stop now switches off enabled agents only. Save scope to include switching off App commands and/or locking workflows and guarded code. Stop now also saves changed options. Stop again catches newly enabled agents without losing the original list. Resume ends the stop and turns on only the ticked remembered agents; clear every tick to leave all off. Restore App commands and code access separately if needed. Classic Resume still requests all remembered agents. Calls already running continue; allow about 60 seconds for KV propagation. On an unknown outcome, check Home and App commands before repeating: the App switch is a separate write. API clients can add `again:true` to a confirmed Stop, or `ids` (an array) to Resume. `/admin/api/stop-scope` accepts boolean `commands` and `code`.
+
+**Session** shows time remaining. Edit session length and Save length to change the default 60 minutes (5–480 whole minutes) for future logins and renewals. Stay logged in renews from now, never beyond admin auto-off. Log out ends this login on both pages; Log out everywhere ends all admin logins, not MCP or OAuth sessions. `/admin/api/session` supports GET and POST actions `length`, `stay` and `everywhere`.
 
 The unlisted `/admin/next/more/components` gallery shows example inputs, chips, a review sheet, and Undo. Gallery interactions are local demos and never change server settings.
 
@@ -120,6 +124,7 @@ concurrency slot.
 **Emergency stop.** This switches **every enabled connection off** in one step (one storage write) and remembers which
 ones it switched off. **Resume** switches exactly those back on; connections that were already off stay off. Use it
 when an agent misbehaves and you are not sure which key it uses.
+- The Stop scope saved on the new page also applies to the classic Emergency stop button.
 - A confirmed Emergency stop or connection disable applies immediately in the saving Worker isolate and within **5 seconds** in other isolates while AuthGuard responds. Calls already dispatched are not cancelled. If AuthGuard fails or does not answer within 1.5 seconds at refresh, the Worker reads KV for that call only. It never serves the stale cache or caches the fallback. KV propagation can delay a stop beyond 5 seconds during an outage. If KV is behind a known revision or the profile cannot be validated, the Worker returns HTTP 503 with “retry shortly”.
 - OAuth sign-ins are covered the same way: their calls are refused while they are stopped.
 - A new `MCP_KEY` with no profile cannot use `DEFAULT_TIER` during a stop. The Worker checks KV again for an unknown connection before applying any default.

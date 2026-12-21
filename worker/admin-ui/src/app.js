@@ -1,7 +1,7 @@
 import { request } from "./core/api.js";
 import { routes, route } from "./core/router.js";
-import { appearance, stopButton, element, link } from "./ui/components.js";
-import { quota } from "./pages/home.js";
+import { appearance, element, link } from "./ui/components.js";
+import { dashboard, sessionButton, stopButton } from "./pages/home.js";
 import { gallery } from "./pages/gallery.js";
 
 function start() {
@@ -27,29 +27,8 @@ function start() {
     return;
   }
   const header = element("header");
-  const logout = element("button", "Log out");
-  logout.type = "button";
-  const notice = element("p", "", "banner");
-  notice.setAttribute("role", "status");
-  notice.hidden = true;
-  logout.onclick = async () => {
-    logout.disabled = true;
-    notice.hidden = true;
-    try {
-      await request("/admin/logout", {});
-      location.reload();
-    } catch (error) {
-      if (error.message === "401") location.reload();
-      else {
-        notice.textContent = "Could not log out. Try again.";
-        notice.hidden = false;
-      }
-    } finally {
-      logout.disabled = false;
-    }
-  };
   const actions = element("div", "", "header-actions");
-  actions.append(logout, stopButton());
+  actions.append(sessionButton(), stopButton());
   header.append(element("strong", "github-mcp"), actions);
   const nav = element("nav");
   nav.setAttribute("aria-label", "Admin");
@@ -61,7 +40,6 @@ function start() {
     nav.append(tab);
   }
   main.before(header, nav);
-  let home;
   function render(moveFocus) {
     const [key, title, classic, summary] = route(location.pathname);
     const componentPage = ["/admin/next/more/components", "/admin/next/more/components/"].includes(location.pathname);
@@ -72,15 +50,10 @@ function start() {
     }
     const heading = element("h1", componentPage ? "Components" : title);
     heading.tabIndex = -1;
-    main.replaceChildren(notice, heading);
+    main.replaceChildren(heading);
     if (componentPage) main.append(gallery());
-    else {
-      main.append(element("p", summary), link("Use the classic page for this now", classic));
-      if (key === "home") {
-        home ??= quota();
-        main.append(home);
-      }
-    }
+    else if (key === "home") main.append(dashboard());
+    else main.append(element("p", summary), link("Use the classic page for this now", classic));
     main.append(choices);
     if (moveFocus) {
       window.scrollTo(0, 0);
