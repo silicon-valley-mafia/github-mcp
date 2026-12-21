@@ -1,5 +1,11 @@
 # Using the custom GitHub MCP
 
+## File write integrity and retries
+
+- `upload_chunk`: only a new sequence 0 without an ID creates a directory. Expired, empty or missing uploads cannot be continued. A replacement is verified in a temporary sibling before rename. A delayed commit marks only the generation it consumed as spent.
+- `append_text`: use an idempotency key. A lost ref response is checked against the tip and its history. If the result is unknown, inspect the candidate commit before any new write. The runner does not replay an ambiguous append while its key is retained. Records are process-local (defaults: 86,400,000 ms and 2,000 entries); they cannot guarantee deduplication after eviction, expiry or handover.
+- `patch_text`: a branch retry may proceed if the target blob is unchanged. For changed blobs every positional replacement must have a matching `expect`; `at_line` has no such guard and requires a fresh read. Multi-file edits fail together.
+- `fetch_url`: one target ref update publishes a split save. A running job is not confirmation: poll the same `download_id`. A terminal failure is an MCP error, not a successful save. Check the target history on uncertain outcomes. All integrity checks are runner-side, with no new Worker calls or KV receipts.
 ### Upload errors
 
 Upload successes retain the runner response body. Failures use safe JSON instead of runner diagnostics. Check `reason`: `invalid_or_expired` (request a fresh target), `bad_size` (known Content-Length mismatch), `bad_request` (unspecified runner HTTP 400), `too_large`, `bad_id`, `expired`, `conflict`, `unauthorized`, `forbidden`, `rate_limited`, `unavailable` or `refused`. A target belonging to another connection gets the same response as an unknown or expired target.
