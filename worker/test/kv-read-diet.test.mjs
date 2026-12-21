@@ -88,7 +88,9 @@ test('KV: settings DO covers propagation; catalog generation replaces a warm ent
   const get=()=>callCatalog(wrapState(f.env));
   assert.equal((await get()).hash,'first');catalogChanged(f.env,{tools:[],hash:'second'});
   assert.equal((await get()).hash,'second');assert.deepEqual(f.reads,['tools']);
-  f.db.set('tools',JSON.stringify({hash:'third',tools:[]}));now+=30000;assert.equal((await get()).hash,'third');
+  f.db.set('tools',JSON.stringify({hash:'third',tools:[]}));
+  now+=5000;assert.equal((await get()).hash,'second');assert.deepEqual(f.reads,['tools']);
+  now+=25000;assert.equal((await get()).hash,'third');
   f.storage.set('cron:runtime_settings',{updated_at:new Date(now).toISOString(),values:{PROFILES:'off'}});
   _resetSettings();const r=await f.run('/health',{headers:{'x-runner-key':f.env.RUNNER_KEY}});
   assert.equal(r.configured.profiles,false);assert.deepEqual(f.puts,[]);
@@ -144,6 +146,19 @@ test('KV: warm missing ID must reread before a permissive default; newly disable
   f.db.set('profiles',JSON.stringify(f.policy));f.reads.length=0;
   assert.equal((await f.mcp('tools/call')).result.isError,true);
   assert.deepEqual(f.reads,['profiles']);assert.equal(f.forwards(),1);
+});
+
+test('KV: unknown connection during a stop cannot inherit full default access',async t=>{
+  const f=await rig(t);f.env.DEFAULT_TIER='full';
+  f.policy.paused={ids:[]};f.policy.connections={};f.db.set('profiles',JSON.stringify(f.policy));
+  for(let i=0;i<2;i++)assert.equal((await f.mcp('tools/call')).result.isError,true);
+  assert.deepEqual(f.reads,['settings','profiles','profiles']);assert.equal(f.forwards(),0);
+});
+
+test('KV: ten known-ID calls spaced 1 s apart use four reads',async t=>{
+  const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
+  for(let i=0;i<10;i++){await f.mcp('tools/call');now+=1000;}
+  assert.deepEqual(f.reads,['settings','profiles','runner','profiles']);assert.equal(f.forwards(),10);
 });
 
 test('KV: unchanged text parses once across refills; 10 requests spaced 1 s apart',async t=>{

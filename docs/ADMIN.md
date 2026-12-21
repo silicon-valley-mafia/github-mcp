@@ -114,7 +114,7 @@ ones it switched off. **Resume** switches exactly those back on; connections tha
 when an agent misbehaves and you are not sure which key it uses.
 - A confirmed Emergency stop or connection disable applies immediately in the saving Worker isolate and within **5 seconds** in other guarded isolates. Calls already dispatched are not cancelled. If the guard cannot confirm current permissions at refresh, the Worker refuses profile-dependent calls rather than extending cached access.
 - OAuth sign-ins are covered the same way: their calls are refused while they are stopped.
-- A key added to `MCP_KEY` *after* the stop is not stopped. It starts at `DEFAULT_TIER`, normally read-only.
+- A new `MCP_KEY` with no profile cannot use `DEFAULT_TIER` during a stop. The Worker checks KV again for an unknown connection before applying any default.
 - If you tick **on** for a stopped connection's row and Save, that connection is switched on again early.
 
 ## Usage
