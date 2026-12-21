@@ -1521,8 +1521,10 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, e.message)}` }], isError: true } };
       }
     }
+    let routeHosted = false;
     if (method === 'tools/call' && params && remote) {
       const known = await officialTools();
+      routeHosted = state.remoteNames.has(params.name);
       if (!state.incomplete && !known.some(t=>t.name===params.name)) {
         const near=closestNames(params.name,[...known.map(t=>t.name),...custom.keys()]);
         return {jsonrpc:'2.0',id,error:{code:-32602,message:`unknown tool "${String(params.name).slice(0,128)}"${near.length?`; did you mean ${near.join(', ')}?`:''} (github {find: "words"} searches every tool)`}};
@@ -1560,7 +1562,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
       const routed = await officialCommitRoute(params.name, params.arguments || {});
       if (routed) return { jsonrpc: "2.0", id, result: routed };
     }
-    if (method === "tools/call" && params && state.remoteNames.has(params.name)) {
+    if (method === "tools/call" && params && routeHosted) {
       try {
         return await remote.call(msg);
       } catch (e) {

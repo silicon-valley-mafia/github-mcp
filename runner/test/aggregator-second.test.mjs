@@ -99,12 +99,16 @@ test('A14/15: valid multi-cut JSON and one shared text budget; unrelated structu
   assert.ok(shaped.result.content.reduce((n,c)=>n+c.text.length,0)<=10000);assert.deepEqual(shaped.result.structuredContent,structuredContent);
   for(const block of shaped.result.content.slice(0,2))assert.doesNotThrow(()=>JSON.parse(block.text));
 });
-test('A16: multiline SSE stops at matching ID before EOF; reject non-RPC errors',async()=>{
+test('A16: multiline SSE stops at matching ID before EOF; reject non-RPC errors',{timeout:3000},async()=>{
   let cancelled=false;
   const stream=new ReadableStream({start(c){c.enqueue(new TextEncoder().encode('data: {"id":9,"result":{}}\r\n\r\ndata: {"jsonrpc":"2.0",\r\ndata: "id":1,"result":{"ok":true}}\r\n\r\ndata: {"id":2,"result":{}}\n\n'));},cancel(){cancelled=true;}});
   const run=makeCallOfficial(async()=>new Response(stream,{headers:{'content-type':'text/event-stream'}}));
   const r=await run('fixture','fixture',call('get_me'));assert.equal(r.id,1);assert.ok(r.result.ok);assert.ok(cancelled);
   await assert.rejects(makeCallOfficial(async()=>Response.json({message:'bad'},{status:500}))('fixture','fixture',call('get_me')),/HTTP 500/);
+});
+test('A16: malformed wire response on a write remains unknown',async()=>{
+  const r=await makeCallOfficial(async()=>Response.json({id:1,error:'invalid'}))('fixture','fixture',call('add_issue_comment'));
+  assert.equal(r.result._meta.outcome_unknown,true);
 });
 test('A17: captured first execution records two calls and replay records none',async()=>{
   const counts=[];const handler=withIdempotency(withCallContext(async(req,res)=>{noteRequest('primary');noteRequest('primary');res.writeHead(200);res.end(JSON.stringify(rpc(1,{content:[]})));}),makeIdempotencyStore());

@@ -4,7 +4,7 @@ export async function catalog(send,id) {
   for(let page=0;page<20;page++) {
     const req={jsonrpc:'2.0',id:page?`${id}-${page}`:id,method:'tools/list',params:cursor?{cursor}:{}};
     const r=await send(req);
-    if (!r || r.error || r.result?.isError || (r.id!==undefined && r.id!==req.id) || !Array.isArray(r.result?.tools)) throw Error('invalid tools/list response');
+    if (!r || r.error || r.result?.isError || r.id!==req.id || !Array.isArray(r.result?.tools)) throw Error('invalid tools/list response');
     for(const t of r.result.tools) {
       if(typeof t?.name!=='string'||!t.name||names.has(t.name)||tools.length>=512)throw Error('invalid tool list');
       names.add(t.name);tools.push(t);
@@ -40,6 +40,7 @@ export function discovery({local,hosted,custom,state,now=Date.now}) {
     if(b)state.remoteNote=b.failures?'hosted server unavailable':`ok: ${extra.length} hosted-only tools`;
     state.incomplete=!!(a.failures||b?.failures||!a.tools||(b&&!b.tools));
     const available=[...list,...extra];
+    if (available.length + custom.size > 512) state.incomplete=true;
     state.officialTools=available.length ? available : null;
     return available;
   }
@@ -51,7 +52,7 @@ export function discovery({local,hosted,custom,state,now=Date.now}) {
     return flight;
   }
   function refresh(localTools) {
-    if(!a.tools && !state.officialTools)return;
+    if(!a.tools && !state.officialTools && state.incomplete===undefined)return;
     if(!b && state.remoteNames.size) {
       const keep=state.officialTools.filter(t=>state.remoteNames.has(t.name));
       a.tools=localTools;publish();
