@@ -18,7 +18,7 @@ function setup({ body = Buffer.from("hello world"), headers = {}, redirects = []
     return new Response(status === 200 ? body : null, { status, headers: { "content-length": String(body.length), ...headers } });
   };
   const commits = [];
-  const commit = async (gh, o) => { const files = await o.build("head0"); commits.push({ ...o, files }); return { commit: `c${commits.length}`, files: Object.fromEntries(files.map((f) => [f.path, { blob_sha: "b" + f.path.length }])) }; };
+  const commit = async (gh, o) => { const files = (await o.build('head0')).map(f=>f.loadBytes?{path:f.path,bytes:f.loadBytes()}:f); commits.push({ ...o, files }); return { commit: `c${commits.length}`, files: Object.fromEntries(files.map((f) => [f.path, { blob_sha: "b" + f.path.length }])) }; };
   const kindOf = async (gh, owner, repo, p) => (existing.has(p) ? "file" : "none");
   const gh = async () => ({ data: { default_branch: "main" } });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "fu-"));
@@ -69,7 +69,8 @@ test("save split: parts + .parts.sha256, joined bytes match", async () => {
   const { t, commits } = setup({ body });
   const r = await t.tools.fetch_url({ url: "https://ex.com/big.bin", owner: "me", repo: "r", branch: "b", path: "x/big.bin", split_over: 2000000, part_bytes: 1000000 });
   assert.equal(r.status, "done", r.error);
-  assert.equal(commits.length, 3);
+  assert.equal(commits.length, 1, 'T-01: every part and checksum publish together');
+  assert.deepEqual(r.saved.commits,['c1']);
   const files = commits.flatMap((c) => c.files);
   assert.deepEqual(files.map((f) => f.path), ["x/big.bin.part01", "x/big.bin.part02", "x/big.bin.part03", "x/big.bin.parts.sha256"]);
   assert.ok(Buffer.concat(files.slice(0, 3).map((f) => f.bytes)).equals(body));
@@ -153,6 +154,7 @@ test("bug hunt 2026-12-13: overwrite of a split download removes stale higher pa
   const { t, commits } = setup({ body, existing });
   const r = await t.tools.fetch_url({ url: "https://ex.com/big.bin", owner: "me", repo: "r", branch: "b", path: "x/big.bin", split_over: 2000000, part_bytes: 1000000, overwrite: true });
   assert.equal(r.status, "done", r.error);
+  assert.equal(commits.length,1,'obsolete parts removed with all replacements');
   const last = commits[commits.length - 1].files;
   assert.deepEqual(last.filter((f) => f.delete).map((f) => f.path), ["x/big.bin.part04", "x/big.bin.part05"]);
   assert.deepEqual(r.saved.removed_stale_parts, ["x/big.bin.part04", "x/big.bin.part05"]);

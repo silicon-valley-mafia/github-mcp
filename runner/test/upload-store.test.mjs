@@ -31,7 +31,9 @@ test("idle uploads are deleted; a read keeps an upload alive", async () => {
   const b = await t.upload_chunk({ seq: 0, data_base64: b64(10) });
   const old = Date.now() - 2 * 3600000;
   fs.utimesSync(path.join(ROOT, a.upload_id), new Date(old), new Date(old));
-  fs.utimesSync(path.join(ROOT, b.upload_id), new Date(old), new Date(old));
+  // T-02: reading a still-live session extends its life; expired IDs are never revived.
+  const live = Date.now() - 1800000;
+  fs.utimesSync(path.join(ROOT, b.upload_id), new Date(live), new Date(live));
   A.readUpload(b.upload_id); // reading refreshes b
   assert.equal(S.sweepUploads(ROOT), 1);
   assert.equal(fs.existsSync(path.join(ROOT, a.upload_id)), false);
@@ -82,6 +84,42 @@ test("uploadStats reports the pool", async () => {
 });
 
 // ---- #79 part 7 (live 2026-12-02): committed uploads no longer block new ones ----
+test('T-02: sweep precedes continuation checks for replacement and append, including quota accounting',async()=>{
+  for(const seq of [0,2]) {
+    reset({UPLOAD_MAX_OPEN:'1'});
+    const {upload_id}=await t.upload_chunk({seq:0,data_base64:b64(5)});
+    await t.upload_chunk({upload_id,seq:1,data_base64:b64(7)});
+    const dir=path.join(ROOT,upload_id), old=new Date(Date.now()-7200000);
+    fs.utimesSync(dir,old,old);
+    await assert.rejects(t.upload_chunk({upload_id,seq,data_base64:b64(2)}),/not found|expired/);
+    assert.equal(fs.existsSync(dir),false);
+    const fresh=await t.upload_chunk({seq:0,data_base64:b64(4)});
+    assert.equal(fresh.total_bytes,4);assert.equal(S.uploadStats(ROOT).bytes,4);
+    fs.mkdirSync(dir);assert.throws(()=>A.readUpload(upload_id),/not found/);
+  }
+});
+
+test('T-07: late write_binary and commit_files completions cannot spend a replacement generation',async()=>{
+  const prev=process.env.ALLOWED_OWNERS;process.env.ALLOWED_OWNERS='o';
+  try {
+    for(const tool of ['write_binary','commit_files']) {
+      reset();
+      let resume,entered;
+      const gate=new Promise(r=>{resume=r;}), started=new Promise(r=>{entered=r;});
+      const backend=commitGh();
+      const tc=A.makeTools({gh:async(...args)=>{if(args[0]==='PATCH'){entered();await gate;}return backend(...args);}});
+      const {upload_id}=await tc.upload_chunk({seq:0,data_base64:b64(6)});
+      const file={path:'x.bin',upload_id};
+      const pending=tc[tool]({owner:'o',repo:'r',branch:'late-'+tool,message:'fixture',...(tool==='commit_files'?{files:[file]}:file)});
+      await Promise.race([started,pending]);
+      try {await tc.upload_chunk({upload_id,seq:0,data_base64:b64(6,'b')});} finally {resume();}
+      assert.equal((await pending).written,true);
+      assert.equal(S.uploadStats(ROOT).spent,0);
+      assert.equal(A.readUpload(upload_id).toString(),'bbbbbb');
+    }
+  } finally {if(prev===undefined)delete process.env.ALLOWED_OWNERS;else process.env.ALLOWED_OWNERS=prev;}
+});
+
 function commitGh() {
   return async (method, url, body) => {
     if (url.includes("/git/ref/heads/")) return { status: 200, data: { object: { sha: "h" } } };

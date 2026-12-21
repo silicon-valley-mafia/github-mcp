@@ -142,7 +142,7 @@ export function makeReleaseTools({ gh, fetchImpl = fetch, sleep = pause, retryMs
               `Rename it: github_api PATCH /repos/${a.owner}/${a.repo}/releases/assets/${asset.id} {"name": "${name}"}`);
           }
         }
-        if (sources[0] === "upload_id") markUploadSpent(a.upload_id);
+        if (sources[0] === "upload_id") markUploadSpent(a.upload_id,bytes);
         uploaded++; bytesTotal += bytes.length;
         return {
           uploaded: true,

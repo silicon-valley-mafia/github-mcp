@@ -49,9 +49,14 @@ function entries(root) {
   return out;
 }
 
+// Only in-flight consumers in this process can mark an upload spent.
+const versions=new Map();
+let serial=0;
+export const generation=dir=>versions.get(dir) ?? 0;
+export function advanceGeneration(dir) { versions.set(dir,++serial); }
 export function markSpent(dir) { try { fs.writeFileSync(`${dir}.spent`, ""); } catch {} }
 export function unmarkSpent(dir) { try { fs.rmSync(`${dir}.spent`, { force: true }); } catch {} }
-function removeUpload(dir) { fs.rmSync(dir, { recursive: true, force: true }); fs.rmSync(`${dir}.spent`, { force: true }); }
+function removeUpload(dir) { fs.rmSync(dir, { recursive: true, force: true }); versions.delete(dir); fs.rmSync(`${dir}.spent`, { force: true }); }
 
 // delete_upload tool: delete named uploads (ids) or every upload idle for at least idleMinutes. Finished, spent and
 // unfinished uploads alike - this is how a client clears an upload a failed run left behind without waiting for the
@@ -111,10 +116,11 @@ export function freeMb(root, statfs = fs.statfsSync) {
 }
 
 // Called before a piece is written. Throws (piece not stored) when a limit would be crossed.
-export function checkUploadPiece(root, { id, isNew, addBytes, replacesBytes = 0, env = process.env, now = Date.now(), statfs } = {}) {
-  sweepUploads(root, { env, now });
+export function checkUploadPiece(root, { id, isNew, addBytes, replacesBytes = 0, swept = false, env = process.env, now = Date.now(), statfs } = {}) {
+  if(!swept) sweepUploads(root,{env,now});
   const cfg = uploadConfig(env);
   let all = entries(root);
+  if (!isNew && id && !all.some(e=>e.id===id && now-e.last<=cfg.idleMs)) throw Error('upload not found or expired');
   // Make room by deleting spent uploads (oldest first, never the one being written) before refusing anything.
   const over = (list) => (isNew && list.length >= cfg.maxOpen) || list.reduce((s, e) => s + e.bytes, 0) - replacesBytes + addBytes > cfg.maxTotalMb * MB;
   if (over(all)) {
