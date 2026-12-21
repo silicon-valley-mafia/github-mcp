@@ -69,7 +69,7 @@ async function preflight() {
     let info;
     for (let attempt = 0; attempt < 6; attempt++) {
       info = await callTool('github_api', { method: 'GET', path: `/repos/${backupRepo}`, fields: ['private', 'visibility'] });
-      if (!info.error || !/RUNNER_STARTING|retryable|^queue full\n/i.test(info.error)) break;
+      if (!info.error || !/RUNNER_STARTING|retryable/i.test(info.error)) break;
       await sleep(Number(process.env.RETRY_MS) || 20000);
     }
     const meta = info.data?.data ?? info.data;
@@ -145,7 +145,7 @@ async function batch(request, failures) {
     if (!error && !cold && data) return data;
     if (error && /permission|refus|unauthori[sz]ed|\b401\b|\b403\b/i.test(error))
       throw Error('Cleanup refused or permission denied');
-    if (!cold && !/RUNNER_STARTING|OUTCOME_UNKNOWN|retryable|QUEUE_TIMEOUT|^queue full\n|HTTP 5\d\d/i.test(error))
+    if (!cold && !/RUNNER_STARTING|OUTCOME_UNKNOWN|retryable|QUEUE_TIMEOUT|HTTP 5\d\d/i.test(error))
       throw Error('Cleanup request failed');
     if (attempt === 3) throw Error(`${cold ? archiveFailure : 'Worker unavailable'} after 3 attempts`);
     await pause(cold ? 2000 : 20000);

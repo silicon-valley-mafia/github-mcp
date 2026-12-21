@@ -171,15 +171,30 @@ function restorePresets(rows, problems, at) {
   return out;
 }
 async function restoreApprovals(env, rows, problems, at) {
-  const [old,status] = await Promise.all([loadApprovals(env),loadConnectStatus(env)]);
+  const [old,status] = await Promise.all([
+    loadApprovals(env).catch(() => null), loadConnectStatus(env).catch(() => null)
+  ]);
+  if (!old) {
+    problems.push('connect: cannot read current approvals; left unchanged. Retry restore later.');
+    return {old:null,added:[],removed:[]};
+  }
   const reported = new Map();
   for (const row of status?.installations || []) {
     const pair = installation(row);
     if (pair) reported.set(pair.id,pair.account);
   }
-  const approved = {}, added = [], removed = [];
+  // Without a report, never replace the live list with an unverifiable backup.
+  const approved = status ? {} : {...old.approved}, added = [], removed = [];
   for (const [i,row] of rows.entries()) {
     const pair = installation(row);
+    if (pair && String(old.approved[pair.id]?.account ?? '').toLowerCase() === pair.account) {
+      if (status) approved[pair.id] = {...old.approved[pair.id],account:pair.account};
+      continue;
+    }
+    if (pair && !status) {
+      problems.push(`connect: skipped installation ${pair.id}; restore again after the runner has reported`);
+      continue;
+    }
     if (!pair || reported.get(pair.id) !== pair.account) {
       problems.push(`connect: skipped ${pair ? 'installation '+pair.id+' (not reported for this account)' : 'invalid entry '+(i+1)}`);
       continue;
@@ -193,7 +208,7 @@ async function restoreApprovals(env, rows, problems, at) {
   }
   for (const [id,row] of Object.entries(old.approved))
     if (approved[id]?.account !== row.account) removed.push(row.account);
-  return {old,approved,added,removed};
+  return {old,approved,added,removed,replace:!!status};
 }
 export async function previewState(env, b, deps, from, parts) {
   const diff = {}, problems = [];
@@ -374,9 +389,11 @@ export async function restoreState(env, b, deps) {
     const c = b.connect && Array.isArray(b.connect.approved) ? b.connect.approved : null;
     if (!c) problems.push("connect: not in this backup");
     else {
-      const {old,approved} = await restoreApprovals(env,c,problems,at);
-      await env.STATE.put(CONNECT_KV, JSON.stringify({ ...old, approved }));
-      done.connect = { approved: Object.keys(approved).length };
+      const {old,approved,replace} = await restoreApprovals(env,c,problems,at);
+      if (old) {
+        if (replace) await env.STATE.put(CONNECT_KV, JSON.stringify({ ...old, approved }));
+        done.connect = { approved: Object.keys(approved).length };
+      }
     }
   }
 

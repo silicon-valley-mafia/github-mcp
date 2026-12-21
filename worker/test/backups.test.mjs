@@ -173,7 +173,49 @@ test('S5b-01: preview and restore require the reported installation/account pair
   assert.deepEqual(Object.keys(approved),['12']);
   assert.equal(approved['12'].account,'team');
   await env.STATE.delete('connect_app_status');
-  assert.equal((await control(env,body)).d.done.connect.approved,0);
+  assert.equal((await control(env,body)).d.done.connect.approved,1);
+});
+
+for (const mode of ['no report','partial report','status read error','approvals read error']) {
+  test(`S5b-01: preserve live approvals on ${mode}`,async()=>{
+    const env=setup(); mockFetch();
+    const live={approved:{1:{account:'keep',at:'original'},2:{account:'also'}}};
+    await env.STATE.put('connect_app',JSON.stringify(live));
+    if(mode!=='no report') await env.STATE.put('connect_app_status',JSON.stringify({installations:[{id:3,account:'new'}]}));
+    const get=env.STATE.get;
+    env.STATE.get=async(k,t)=>{
+      if((mode==='status read error' && k==='connect_app_status') ||
+         (mode==='approvals read error' && k==='connect_app')) throw Error('KV unavailable');
+      return get(k,t);
+    };
+    const body={action:'restore_state',from:'latest',parts:'connect',connect:{approved:[
+      {id:1,account:'KeEp'},{id:3,account:'New'},{id:4,account:'unknown'}
+    ]}};
+    const preview=await control(env,{...body,dry_run:true});
+    assert.deepEqual(await get('connect_app','json'),live);
+    const r=await control(env,body);
+    assert.equal(r.r.status,200);
+    assert.deepEqual(r.d.problems,preview.d.problems);
+    const saved=await get('connect_app','json');
+    if(mode==='partial report'){
+      assert.deepEqual(Object.keys(saved.approved),['1','3']);
+      assert.deepEqual(saved.approved[1],live.approved[1]);
+      assert.equal(saved.approved[3].account,'new');
+      assert.ok(r.d.problems.some(p=>p.includes('installation 4')));
+    }else{
+      assert.deepEqual(saved,live);
+      assert.deepEqual(preview.d.diff.connect,{added:[],removed:[]});
+      assert.match(r.d.problems.join(' '),mode==='approvals read error'?/cannot read current approvals/:/restore again after the runner has reported/);
+    }
+  });
+}
+
+test('S5b-01: no report and empty backup cannot clear approvals',async()=>{
+  const env=setup(); mockFetch();
+  const live={approved:{1:{account:'keep'}}};
+  await env.STATE.put('connect_app',JSON.stringify(live));
+  await control(env,{action:'restore_state',from:'latest',parts:'connect',connect:{approved:[]}});
+  assert.deepEqual(await env.STATE.get('connect_app','json'),live);
 });
 
 test('S5b-02: restore normalizes wrapped and flat presets and reports invalid rows',async()=>{

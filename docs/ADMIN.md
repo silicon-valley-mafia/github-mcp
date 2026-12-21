@@ -646,7 +646,7 @@ repo. A job takes about a minute; the page re-reads the list every 20 s for 2 mi
     does not undo them.
   - token page: default preference, internal actions, repository rules and per-token preference. Tokens are never in
     a backup: a token that is not on the page now is reported; add it again, then restore once more.
-  - connect-App approvals: the list is replaced. Only installation IDs paired with the same account in the latest runner report are kept. Account names are lowercased. Preview and restore report skipped entries and new approvals in `problems` without blocking the restore. Check the report before restoring: an absent report leaves no matching approvals.
+  - connect-App approvals: With a runner report, the backup replaces the list. Matching existing ID/account pairs stay approved even if the report is partial. New pairs require runner confirmation. Without a report, current approvals remain unchanged; restore again after the runner has reported. If current approvals cannot be read, this part is skipped. Preview and restore list problems and additions in `problems`.
 - **Delete** removes a named save (it stays in the config repo's git history).
 - The line under the table shows the running job and the last result (`PROBLEM - ...` if something failed).
 - Needs `GH_REPO` and `MCP_GH_PAT` (Actions write), like the hand-over.

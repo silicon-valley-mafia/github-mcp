@@ -57,7 +57,7 @@ SAFE WRITES
   write). Repeating with the same key and arguments returns the first result instead of writing twice.
 - OUTCOME_UNKNOWN means the write MAY have happened: read the current state first, then retry with the same
   idempotency_key or with expected_head_sha / expected_blob_sha.
-- TIMEOUT (a read) and `queue full` / QUEUE_TIMEOUT: nothing changed; wait for `retry_after_s` and repeat (ask for less if it timed out).
+- TIMEOUT (a read) and QUEUE_FULL / QUEUE_TIMEOUT: nothing changed, repeat (ask for less if it timed out).
 - PERMISSION_DENIED: do not retry; tell the user which setting the message names. RATE_LIMITED: wait ~60 s.
 - Writes to owners outside the allowed list are refused by design. Writes to .github/workflows/ are refused unless the
   owner turned workflow writes on for this connection (PERMISSION_DENIED workflow_not_allowed: tell the user).

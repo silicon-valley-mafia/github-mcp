@@ -7,7 +7,7 @@
 
 export const RUN_FIELDS = ["id", "name", "path", "run_number", "run_attempt", "event", "status", "conclusion",
   "head_branch", "head_sha", "display_title", "actor", "created_at", "updated_at", "run_started_at", "html_url"];
-const RETRYABLE = /RUNNER_STARTING|OUTCOME_UNKNOWN|retryable|QUEUE_TIMEOUT|^queue full\n/i;
+const RETRYABLE = /RUNNER_STARTING|OUTCOME_UNKNOWN|retryable|QUEUE_TIMEOUT/i;
 
 // Plain records from GitHub run objects (actor may be a login string (verbosity minimal) or an object).
 export function runRecord(r) {

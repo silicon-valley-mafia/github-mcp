@@ -199,7 +199,7 @@ test("withQueue: off returns the same handler; on replays the body and answers r
   const out = JSON.parse(r2.body);
   assert.equal(out.id, 1);
   assert.equal(out.result.isError, true);
-  assert.match(out.result.content[0].text, /^queue full\n\{"retry_after_s":\d+\}$/);
+  assert.match(out.result.content[0].text, /^QUEUE_FULL \(retryable\).*Nothing was read or changed/);
   assert.equal(r2.status,200);
   release(); await busy;
   const r3 = fakeRes();
@@ -279,7 +279,7 @@ test('S5b-04/05: missing connection IDs use stable distinct principals and priva
     assert.equal(refused.status,200);
     const seconds=Number(refused.headers['retry-after']);
     assert.ok(seconds>=1 && seconds<=120);
-    assert.equal(JSON.parse(refused.body).result.content[0].text,`queue full\n{"retry_after_s":${seconds}}`);
+    assert.equal(JSON.parse(refused.body).result.content[0].text,`QUEUE_FULL (retryable): queue full. Nothing was read or changed. Wait a few seconds and repeat the same call.\n{"retry_after_s":${seconds}}`);
     const b=send('Bearer fixture-b');
     await sleep(0);
     assert.equal(q.stats().waiting,2);

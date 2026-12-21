@@ -111,7 +111,7 @@ async function fixture(t,scenario) {
     assert.equal(out.id,n);
     assert.ok(out.result && !out.error);
     const text=out.result.content?.[0]?.text || '';
-    if (/^(queue full|QUEUE_TIMEOUT|RUNNER_BUSY|RUNNER_STARTING|RATE_LIMITED|TIMEOUT)\b/.test(text)) {
+    if (/^(QUEUE_FULL|QUEUE_TIMEOUT|RUNNER_BUSY|RUNNER_STARTING|RATE_LIMITED|TIMEOUT)\b/.test(text)) {
       assert.equal(out.result.isError,true);
       const seconds=JSON.parse(text.split('\n').at(-1)).retry_after_s;
       assert.ok(Number.isInteger(seconds) && seconds>=1 && seconds<=120);
@@ -640,7 +640,7 @@ test('bulk: A=200 then B=5; B p95 within two service rounds, no extra KV/DO', {t
   const results=await Promise.all([...a,...b]);
   const refused=results.filter(r=>r.isError);
   assert.equal(refused.length,145);
-  for(const r of refused) assert.match(r.content[0].text,/^queue full\n\{"retry_after_s":\d+\}$/);
+  for(const r of refused) assert.match(r.content[0].text,/^QUEUE_FULL/);
   assert.equal(new Set(starts).size,60);
   assert.equal(q.stats().finished,60);
   assert.equal(q.stats().waiting,0);

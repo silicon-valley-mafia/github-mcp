@@ -85,12 +85,12 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
     if (runnable(key) && !waiting.some((w) => w.key === key && key !== null)) { reserve(key); return; }
     if (waiting.length >= cfg.maxPending) {
       stats.refused_full++;
-      throw new QueueError("QUEUE_FULL", "queue full");
+      throw new QueueError("QUEUE_FULL", "queue full.");
     }
     const cap = Math.ceil(cfg.maxPending * share / 100);
     if (mode === 'queue' && turns.count(id) >= cap) {
       stats.refused_full++;
-      throw new QueueError('QUEUE_FULL', 'queue full');
+      throw new QueueError('QUEUE_FULL', 'queue full.');
     }
     await new Promise((resolve, reject) => {
       const w = { id, key, start: now(), resolve, reject, timer: null };
@@ -208,7 +208,7 @@ export function withQueue(httpHandler, queue) {
       const seconds = queue.retry();
       res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text",
-        text: retryText(e.code === 'QUEUE_FULL' ? 'queue full' : `${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.`, seconds) }] } }));
+        text: retryText(`${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.`, seconds) }] } }));
     } finally {
       if (ev) res.off("close", onClose);
     }
