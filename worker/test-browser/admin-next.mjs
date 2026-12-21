@@ -10,6 +10,44 @@ const sizes = [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080]
 const controls = 'button,a[href],input,select,textarea,[tabindex="0"]';
 const out = process.env.OUT_DIR || 'admin-next-report';
 const report = [];
+const connectFixture = {installations:[{id:'21',account:'publicorg',state:'pending',permissions:{contents:'read'}}],
+  gone:[{id:'22',account:'former',state:'approved, not installed any more'}]};
+const fixturePem = 'BEGIN PRIVATE KEY fixture';
+async function classicRequests(page, base) {
+  const classic = await page.context().newPage();
+  classic.setDefaultTimeout(8000);
+  const expected = new Map();
+  try {
+    classic.on('dialog', d => d.accept());
+    await classic.route(/\/admin\/api\/(tokens|connect)$/, r => {
+      const req = r.request();
+      const connect = req.url().endsWith('/connect');
+      if (req.method() === 'POST') {
+        expected.set(req.postDataJSON().action, req.postDataBuffer());
+        return r.fulfill({status:400,json:{error:'fixture only'}});
+      }
+      return r.fulfill({json:connect ? connectFixture : keysFixture()});
+    });
+    await classic.goto(base + '/admin/tokens');
+    await classic.locator('#xrows tr[data-x=sample]').waitFor({state:'attached'});
+    const capture = async (selector, values = {}) => {
+      const sent = classic.waitForResponse(r => r.request().method() === 'POST' && /\/admin\/api\/(tokens|connect)$/.test(r.url()));
+      await classic.evaluate(({selector,values}) => {
+        for (const [id,value] of Object.entries(values)) document.getElementById(id).value = value;
+        document.querySelector(selector).click();
+      },{selector,values});
+      await sent;
+    };
+    await capture('#xadd',{xname:'fresh',xtok:'CANARY_NEW_KEY'});
+    await capture('#rsave',{rrules:'demo/* = reserve'});
+    await classic.goto(base + '/admin/apps');
+    await classic.locator('#irows [data-ib=approve_install]').waitFor({state:'attached'});
+    await classic.locator('#crows [data-ca=approve]').waitFor({state:'attached'});
+    await capture('#aadd',{aname:'second',aid:'123',akey:fixturePem});
+    for (const selector of ['[data-ib=approve_install]','[data-ib=revoke_install]','[data-ca=approve]','[data-ca=revoke]','#dusecsave','#dustart']) await capture(selector);
+    return expected;
+  } finally { await classic.close(); }
+}
 await mkdir(out, {recursive:true});
 async function scan(page) {
   const snapshot = await page.evaluate(() => [document.documentElement.outerHTML, location.href,
@@ -148,12 +186,37 @@ async function exercise(browser, width, height, colorScheme) {
           return route.fulfill({json:{enabled:true,filter:{conn},totals:{calls:17,refused:2},series:{points:[{t:'2026-12-20',calls:17}]}}});
         });
       }
+      const compared = new Set();
+      let expected, polls = 0, replacements = 0, confirmed = false;
       if (id === 'access') {
+        expected = await classicRequests(page,server.base);
+        const compare = req => {
+          if (req.method() !== 'POST') return;
+          const kind = req.postDataJSON().action;
+          if (!expected.has(kind)) return;
+          if (!req.postDataBuffer().equals(expected.get(kind))) errors.push('wire mismatch: ' + kind);
+          compared.add(kind);
+        };
+        await page.route('**/admin/api/connect', r => {
+          compare(r.request());
+          return r.fulfill({json:{ok:true,...connectFixture}});
+        });
         await page.route('**/admin/api/tokens', r => {
           const req = r.request();
+          compare(req);
+          const post = req.method() === 'POST' ? req.postDataJSON() : {};
+          if (post.action === 'class' && post.name === 'extra' && !post.confirm)
+            return r.fulfill({status:409,json:{confirm:true,error:'Confirm wider App access'}});
+          if (post.action === 'class' && post.name === 'extra') confirmed = post.confirm === true;
+          if (post.action === 'device_start') return r.fulfill({json:{ok:true,user_code:'PAIR-TEST',verification_uri:'https://github.com/login/device',expires_in:900,interval:5}});
+          if (post.action === 'device_poll') {
+            if (!polls++) return r.fulfill({json:{pending:true,interval:6}});
+            return r.fulfill({json:{...keysFixture(),login:'example'}});
+          }
           if (req.method() === 'POST' && req.postDataJSON().action === 'replace') {
             const body = req.postDataJSON();
             if (Object.keys(body).join(',') !== 'action,name,token' || body.name !== 'sample' || body.token !== 'CANARY_NEW_KEY') errors.push('replacement body');
+            if (++replacements > 1) return r.fulfill({status:replacements === 2 ? 400 : 404,json:{error:'Refusal ' + replacements}});
             return r.fulfill({json:{ok:true,replaced:{name:'sample',account:'fixture',expires:'2030-01-01'}}});
           }
           return r.fulfill({json:keysFixture()});
@@ -550,6 +613,8 @@ async function exercise(browser, width, height, colorScheme) {
         await page.locator('dialog').waitFor({state:'hidden'});
         await checkKeys();
         await click(button('Replace token'));
+        await click(button('Show Replacement value'));
+        await click(button('Hide Replacement value'));
         await click(button('Cancel replacement'));
         await click(button('Replace token'));
         assert.match(await page.locator('dialog[open]').innerText(), /Eligible profiles:/);
@@ -562,6 +627,13 @@ async function exercise(browser, width, height, colorScheme) {
         await checkKeys();
         await click(button('Save change'));
         await page.getByText(/Expires: 2030-01-01/).waitFor();
+        for (const n of [2,3]) {
+          await click(button('Replace token'));
+          await replacement.fill('CANARY_NEW_KEY');
+          await click(button('Review and save'));
+          await click(button('Save change'));
+          await page.getByText('Refused, nothing changed. Refusal ' + n,{exact:true}).waitFor();
+        }
         await checkKeys();
         for (const label of ['Save preference','Save scope and class','Remove token']) {
           await click(button(label));
@@ -579,6 +651,79 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Save change'));
         await click(button('Undo'));
         await click(button('Cancel review'));
+        await click(button('Apps'));
+        await button('Approve publicorg #21').waitFor();
+        await scan(page);
+        await visitFields();
+        const saveKey = async label => {
+          await click(button(label));
+          await click(button('Save change'));
+          await page.locator('dialog[open]').waitFor({state:'hidden'});
+        };
+        const refreshed = page.waitForResponse(r => r.url().endsWith('/admin/api/tokens') && r.request().method() === 'GET');
+        await click(button('Refresh installations'));
+        await refreshed;
+        await button('Approve team #11').waitFor();
+        for (const title of ['PEM key','Client secret']) {
+          await click(button('Show ' + title));
+          await click(button('Hide ' + title));
+        }
+        await page.locator('[name="App name"]').fill('second');
+        await page.locator('[name="App ID"]').fill('123');
+        await page.locator('[name="PEM key"]').fill(fixturePem);
+        await saveKey('Add App');
+        await page.locator('[name="Class for extra"]').selectOption('read');
+        await click(button('Save scope and class'));
+        await click(button('Save change'));
+        await page.getByText('Confirm wider App access').waitFor();
+        await click(button('Confirm access'));
+        await page.locator('dialog[open]').waitFor({state:'hidden'});
+        assert.ok(confirmed);
+        for (const label of ['Approve team #11','Revoke past #12','Approve publicorg #21','Revoke former #22','Save client secret','Disable sign-in','Remove example']) await saveKey(label);
+        for (const label of ['Install','Settings','Create a new App via classic']) {
+          const anchor = page.getByRole('link',{name:label,exact:true});
+          await anchor.evaluate(a => a.addEventListener('click', e => e.preventDefault(),{once:true}));
+          await click(anchor);
+        }
+        // Advance only the synthetic device poll timers. Do not change the app clock.
+        await page.evaluate(() => {
+          const real = window.setTimeout, clear = window.clearTimeout;
+          const pending = new Map();
+          window.pollDelays = [];
+          window.setTimeout = (fn, delay, ...args) => {
+            if (delay === 5000 || delay === 6000) {
+              window.pollDelays.push(delay);
+              const id = -window.pollDelays.length;
+              pending.set(id,fn);
+              return id;
+            }
+            return real(fn, delay, ...args);
+          };
+          window.clearTimeout = id => { if (!pending.delete(id)) clear(id); };
+          window.advancePoll = async () => {
+            if (pending.size !== 1) throw Error('Expected exactly one poll timer');
+            const [[id,fn]] = pending;
+            pending.delete(id);
+            await fn();
+          };
+          window.restoreTimers = () => { window.setTimeout = real; window.clearTimeout = clear; };
+        });
+        await click(button('Sign in a user'));
+        await page.getByText('PAIR-TEST').waitFor();
+        await click(button('Cancel sign-in'));
+        await page.locator('dialog[aria-label^="Device sign-in"]').waitFor({state:'detached'});
+        await click(button('Sign in a user'));
+        await page.getByText('PAIR-TEST').waitFor();
+        const github = page.getByRole('link',{name:'Open GitHub'});
+        await github.evaluate(a => a.addEventListener('click',e=>e.preventDefault(),{once:true}));
+        await click(github);
+        await page.evaluate(async () => { await window.advancePoll(); await window.advancePoll(); });
+        await page.getByText('example signed in',{exact:true}).waitFor();
+        assert.deepEqual(await page.evaluate(() => { window.restoreTimers(); return window.pollDelays; }),[5000,5000,6000]);
+        assert.equal(polls,2);
+        assert.equal(expected.size,9);
+        assert.deepEqual(compared,new Set(expected.keys()));
+        await page.unroute('**/admin/api/connect');
         await click(button('Tokens'));
         await checkKeys();
         await page.unroute('**/admin/api/tokens');
