@@ -6,7 +6,7 @@ on:
     branches: [main]
     paths: ["worker/**", "runner/**", "scripts/**", ".github/workflows/deploy.yml"]
   pull_request:
-    paths: ['**', '!**/*.md']
+    paths: ['**', '!**/*.md', 'docs/ADMIN.md']
   workflow_dispatch:
 permissions:
   contents: read

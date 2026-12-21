@@ -9,6 +9,7 @@ on:
       - 'runner/**'
       - 'worker/src/**'
       - '!worker/src/admin-next/**'
+      - 'worker/test/**'
       - 'worker/package*.json'
       - 'scripts/git-devnull-probe.mjs'
       - 'scripts/git-user-ci.mjs'

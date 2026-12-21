@@ -36,13 +36,13 @@ This table used snapshot mode: Actions REST run metadata joined by run ID to bat
 
 | Workflow | Matching PR | Matching main push | Sunday UTC / full dispatch |
 |---|---|---|---|
-| deploy | Every non-Markdown change: existing tests, dry run and workerd | Original push paths, tests and deployment unchanged | No new schedule or inputs |
-| local-mode | Runner, Worker source except admin-next, Worker packages, platform scripts or attributes: Ubuntu + Windows, Node 20 and 22; add macOS for platform changes | Ubuntu 22 (Node version), full test steps | 04:07, all 6 legs |
+| deploy | Every non-Markdown change or `docs/ADMIN.md`: existing tests, dry run and workerd | Original push paths, tests and deployment unchanged | No new schedule or inputs |
+| local-mode | Runner, Worker source except admin-next, `worker/test/**`, Worker packages, platform scripts or attributes: Ubuntu + Windows, Node 20 and 22; add macOS for platform changes | Ubuntu, Node 22, full test steps | 04:07, all 6 legs |
 | pc-audit-contract | Runner, platform changes, Worker index, burst and audit/budget fixtures: Ubuntu + Windows, plus macOS for platform changes | No push trigger | 04:17, all 3 OSes on Node 22 |
 | container | Dockerfiles, dockerignore, HTTP smoke script, packages, runner and Worker source except admin-next: all 3 images | node-slim with existing mirror fallback | 04:27, all 3 images |
 | admin-browser | Admin UI, admin-next, browser fixtures, admin-next tests, Worker packages, index and admin/OAuth dependencies | browser and click-all (bundle, all) | 04:37, both suites and all 4 click shards |
 
-Every workflow watches its own YAML. Markdown-only PRs skip these workflows. Keep the explicit admin import list in sync with `admin.js` and `oauth.js` when adding dependencies. The existing browser classifier selects next-only for next UI/assets, classic for classic fixtures and both for shared code. Classic PRs keep source and bundle × pages and all. Platform detection uses a NUL-delimited three-dot diff with renames split into old and new paths: `runner/**`, `.gitattributes`, `scripts/git-devnull-probe.mjs`, `scripts/git-user-ci.mjs`, `scripts/e2e-local.mjs`. If the diff fails it keeps macOS.
+Every workflow watches its own YAML. Markdown-only PRs skip these workflows except `docs/ADMIN.md`, which the unit gate checks via `admin-events-wire-piece10.test.mjs`. Run `node --test worker/test/ci-admin-paths.test.mjs` to check the browser workflow against transitive admin imports. The existing browser classifier selects next-only for next UI/assets, classic for classic fixtures and both for shared code. Classic PRs keep source and bundle × pages and all. Platform detection uses a NUL-delimited three-dot diff with renames split into old and new paths: `runner/**`, `.gitattributes`, `scripts/git-devnull-probe.mjs`, `scripts/git-user-ci.mjs`, `scripts/e2e-local.mjs`. If the diff fails it keeps macOS.
 
 To force coverage, select **Actions → Run workflow → full: true** (default) on each of the four matrix workflows, or use `gh workflow run local-mode.yml --ref BRANCH -f full=true` and substitute the other workflow filenames. False requests smoke. This does not require dispatching deploy. Sunday coverage is staggered, not a substitute for relevant PR tests.
 
@@ -60,6 +60,6 @@ Sum of omitted job medians from successful PR runs in the snapshot, before class
 | Worker core (`skills.js`, outside admin imports) | 2 local macOS legs plus browser classifier, browser, next and 4 click shards | 67:24.5 |
 | Runner only | None before merge; savings come on main | 0:00 |
 | Markdown under `worker/` outside source/UI | 6 local legs and unit gate | 19:08 |
-| `docs/` Markdown only | Already skipped | 0:00 |
+| `docs/` Markdown except `ADMIN.md` | Already skipped | 0:00 |
 
 Local medians in seconds (20/22): Ubuntu 98/111, Windows 158/237, macOS 160/178. Browser classifier 3, browser 67, next 218.5, click shards 840, 881, 817 and 880. Unit gate 206. Shared admin dependencies still run browser tests; a Worker-only index change instead avoids the 2 local macOS legs and the 21-second macOS audit leg.
