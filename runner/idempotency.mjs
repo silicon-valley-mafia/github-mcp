@@ -69,6 +69,7 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
       if (d) {
         if (d.hash !== hash) { stats.conflicts++; return { kind: "conflict" }; }
         if (d.unknown) return { kind: "unknown" };
+        if (d.download) return {kind:'poll',download:d.download};
         stats.replayed++;
         return { kind: "replay", body: d.body };
       }
@@ -84,9 +85,10 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
       running.set(key, { hash, promise });
       return {
         kind: "run",
-        finish(body, ok, unknown = false) {
+        finish(body, ok, unknown = false, download = null) {
           running.delete(key);
-          if (ok) { done.set(key, { hash, body, at: now() }); stats.stored++; sweep(); }
+          if (download) { done.set(key,{hash,download,at:now()}); sweep(); }
+          else if (ok) { done.set(key, { hash, body, at: now() }); stats.stored++; sweep(); }
           else if (unknown) { done.set(key, { hash, body: "", unknown: true, at: now() }); stats.unknown = (stats.unknown || 0) + 1; sweep(); }
           resolve({ body, ok, unknown });
         },
@@ -183,6 +185,12 @@ export function withIdempotency(httpHandler, store) {
     }
     if (b.kind === "busy") return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`);
     if (b.kind === "unknown") return toolErr(`IDEMPOTENCY_OUTCOME_UNKNOWN: the first call with ${ARG} "${key}" ended without a clear result, so the change MAY have been made. Check the current state; if it is not there, retry with a NEW key. This call did nothing.`);
+    // A repeat may inspect the original job, never restart an unconfirmed save.
+    if (b.kind === 'poll') {
+      const {offset,length,max_inline_bytes,wait_s,owner,repo}=rest;
+      const poll={download_id:b.download,offset,length,max_inline_bytes,wait_s,owner,repo};
+      return httpHandler(replay(Buffer.from(JSON.stringify({...msg,params:{...msg.params,arguments:poll}}))),res);
+    }
     if (b.kind === "replay") return send(res, 200, { "content-type": "application/json", "cache-control": "no-store" }, replayBody(b.body, id));
     if (b.kind === "wait") {
       const r = await b.promise;
@@ -200,7 +208,14 @@ export function withIdempotency(httpHandler, store) {
     // dropped in the queue because the caller hung up: nothing ran, so the key stays free (not "outcome unknown")
     if (out.body === "" && (res.destroyed || res.writableEnded)) { b.finish("", false, false); return; }
     const ok = out.status === 200 && okReply(out.body);
-    b.finish(out.body, ok, !ok && unclearReply(out.body));
+    let download=null;
+    if(ok && name==='fetch_url') {
+      try {
+        const job=JSON.parse(JSON.parse(out.body).result.content[0].text);
+        if(job.status==='running' && typeof job.download_id==='string') download=job.download_id;
+      } catch { /* ordinary reply */ }
+    }
+    b.finish(out.body, ok, !ok && unclearReply(out.body),download);
     return send(res, out.status, out.headers, out.body);
   };
 }

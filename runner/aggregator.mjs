@@ -1104,7 +1104,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       }
       const piece = path.join(dir, String(seq).padStart(6, "0"));
       const old = fs.existsSync(piece) ? fs.statSync(piece).size : 0;
-      const own = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n !== String(seq).padStart(6, "0"))
+      const own = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => /^\d{6}$/.test(n) && n !== String(seq).padStart(6, "0"))
         .reduce((s, n) => s + fs.statSync(path.join(dir, n)).size, 0) : 0;
       const total = own + bytes.length;
       if (total > MAX_FILE) throw new Error("upload would be over 100 MB");
@@ -1483,7 +1483,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         // A tool that declares an outputSchema (search / fetch) also returns the value as structuredContent (MCP spec).
         if (custom.get(params.name).outputSchema && out && typeof out === "object") result.structuredContent = out;
         // #83 item 33: information-flow label (runner/ifc.mjs), same schema as the official server's ifc_labels.
-        if (ifcLabel) { try { const l = await ifcLabel(params.name, params.arguments || {}, out); if (l) result._meta = { ifc: l }; } catch {} }
+        if (ifcLabel) { try { const l = await ifcLabel(params.name, params.arguments || {}, out); if (l) result._meta = { ...result._meta, ifc: l }; } catch {} }
         return { jsonrpc: "2.0", id, result };
       } catch (e0) {
         if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:e0.message}]}};

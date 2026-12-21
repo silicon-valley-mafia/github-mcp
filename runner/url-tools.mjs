@@ -279,7 +279,7 @@ export function makeUrlTools({ gh, io=fs, fetchImpl = guardedFetch, liveStorage,
         job.removed_stale_parts=stale.map(x=>x.path);
         return [...files,...stale];
       }});
-    if(r.failed || r.refused || !r.commit) {
+    if(r.failed || r.refused || r.partly_saved || r.outcome_unknown || !r.commit) {
       if(r.partly_saved) job.partial=r.partly_saved;
       throw Object.assign(Error(r.error || 'save not confirmed'),{outcome_unknown:r.outcome_unknown});
     }
@@ -301,7 +301,9 @@ export function makeUrlTools({ gh, io=fs, fetchImpl = guardedFetch, liveStorage,
       if (job.mode !== "send") {
         try { await save(job); }
         catch(e) {
-          if(job.followStorage && !e.outcome_unknown) await liveStorage.failed(`${job.target.owner}/${job.target.repo}`,e).catch(()=>{});
+          if(job.followStorage && !e?.outcome_unknown) {
+            try {await liveStorage.failed(`${job.target.owner}/${job.target.repo}`,e);} catch { /* preserve original failure */ }
+          }
           throw e;
         }
       }
@@ -342,7 +344,12 @@ export function makeUrlTools({ gh, io=fs, fetchImpl = guardedFetch, liveStorage,
       out.next_offset = start;
       return out;
     }
-    const slice = readRange(job, start, n);
+    let slice;
+    try { slice=readRange(job,start,n); }
+    catch {
+      job.state='failed'; job.error='staged download could not be read completely'; stats.failed++;
+      return answer(job,a);
+    }
     out.slice = { offset: start, length: slice.length, sha256: crypto.createHash("sha256").update(slice).digest("hex") };
     out.content_base64 = slice.toString("base64");
     if (off > 0 && off >= job.size) out.offset_note = `offset ${off} is past the end (${job.size} bytes)`;
