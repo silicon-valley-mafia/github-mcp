@@ -52,6 +52,20 @@ async function loggedIn(env) {
 const reg = (env, extra = {}) => env.STATE.m.set("runner", JSON.stringify({ url: TUNNEL, run_id: "7", at: Date.now() - 3600000, ...extra }));
 const dispatches = () => calls.filter((c) => c.url.includes("/dispatches"));
 
+test('admin wake error is scrubbed before being truncated', async () => {
+  const {handleAdmin}=await import('../src/admin.js');
+  const env=setup(), cookie=await loggedIn(env);
+  const path='/admin/api/wake';
+  const request=new Request('https://x.workers.dev'+path,{method:'POST',body:'{}',headers:{cookie,'content-type':'application/json','x-admin':'1'}});
+  const response=await handleAdmin(request,env,path,{
+    safeEqual:(a,b)=>a===b,clientKeys:()=>[],
+    wake:async()=>{throw Error('offline hidden.trycloudflare.com key='+ 'private'.repeat(50)+' retry');}
+  });
+  assert.equal(response.status,502);
+  const {error}=await response.json();
+  assert.doesNotMatch(error,/hidden|private|trycloudflare/);
+  assert.match(error,/offline .* retry$/);
+});
 test("status: needs a session; shows Worker + live runner data and alerts; never wakes a runner", async () => {
   const env = setup();
   assert.equal((await call(env, "/admin/api/status", { method: "GET" })).r.status, 404, "page off");

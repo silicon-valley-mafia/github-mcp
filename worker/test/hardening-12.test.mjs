@@ -45,7 +45,11 @@ test('Durable Object: known digest bypasses full address window, not a parsed-on
   const guard=Object.create(AuthGuard.prototype);
   guard.ensureSeed=async()=>{};
   guard.store={get:async()=>structuredClone(data)};
-  const get=async digest=>(await (await guard.fetch(Request.json ? new Request('https://guard.invalid/',{method:'POST',body:JSON.stringify({op:'authorize_get',caller:'a',digest})}) : {json:async()=>({op:'authorize_get',caller:'a',digest})})).json()).ok;
+  const get=async digest=>{
+    const request=new Request('https://guard.invalid/',{method:'POST',body:JSON.stringify({op:'authorize_get',caller:'a',digest})});
+    const result=await guard.fetch(request);
+    return (await result.json()).ok;
+  };
   for(let i=0;i<60;i++) assert.equal(await get(other),true);
   assert.equal(await get(other),false);
   assert.equal(await get(digest),true);
