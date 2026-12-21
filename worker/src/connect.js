@@ -1,3 +1,4 @@
+import { tokenStatusGate } from './cron-state.js';
 import { scrubEvent } from './admin-events.js';
 // TODO #187: approval list for the "connect" GitHub App (runner/connect-app.mjs). Anyone can install a public App, so an
 // installation is used only after the owner approves exactly that installation id for that account on the admin page.
@@ -33,7 +34,13 @@ export async function saveConnectStatus(env, b, now = () => new Date()) {
     repos: Number.isFinite(Number(x.repos)) && x.repos !== null ? Math.max(0, Math.round(Number(x.repos))) : null,
     permissions: perms(x.permissions), suspended: !!x.suspended, created_at: str(x.created_at, 40), reason: x.reason == null ? null : scrubEvent(x.reason).slice(0, 200),
   }));
-  await env.STATE.put(CONNECT_STATUS_KV, JSON.stringify({ at: now().toISOString(), installations }));
+  const date = now();
+  const gate = await tokenStatusGate(env, JSON.stringify({ installations }), date.getTime(), 'connect');
+  if (gate.decision === 'defer') return { ok: true, saved: 0, deferred: true };
+  if (gate.decision === 'write') {
+    await env.STATE.put(CONNECT_STATUS_KV, JSON.stringify({ at: date.toISOString(), installations }));
+    await gate.confirm();
+  }
   return { ok: true, saved: installations.length };
 }
 

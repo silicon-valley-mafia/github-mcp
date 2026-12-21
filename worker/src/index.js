@@ -1832,6 +1832,7 @@ export default {
         let b;
         try { b = JSON.parse(txt); } catch { return json({ error: "bad json" }, 400); }
         const r = await saveConnectStatus(env, b);
+        if (r.deferred) return json(r, 202);
         return r.error ? json({ error: r.error }, r.status) : json(r);
       }
       if (path === "/wake" && request.method === "POST") {

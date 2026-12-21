@@ -34,7 +34,7 @@ test("approve takes the account from the runner's report; revoke removes it; run
   assert.equal(v.installations.find((x) => x.id === "22").state, "approved");
   assert.equal(v.installations.find((x) => x.id === "33").state, "pending");
   // uninstalled after approval: shown as gone
-  await saveConnectStatus(env, { installations: [{ id: 33, account: "stranger" }] }, now);
+  await saveConnectStatus(env, { installations: [{ id: 33, account: "stranger" }] }, () => new Date(now().getTime() + 60000));
   assert.equal((await connectView(env)).gone[0].id, "22");
   assert.equal((await connectAdmin(env, { action: "revoke", id: "22" }, now)).revoked.account, "alice");
   assert.deepEqual((await runnerConnect(env)).approved, []);
@@ -46,7 +46,7 @@ test("same id now belonging to another account is shown pending (approval was fo
   const env = envOf();
   await saveConnectStatus(env, { installations: [{ id: 44, account: "carol" }] }, now);
   await connectAdmin(env, { action: "approve", id: "44" }, now);
-  await saveConnectStatus(env, { installations: [{ id: 44, account: "carol-renamed" }] }, now);
+  await saveConnectStatus(env, { installations: [{ id: 44, account: "carol-renamed" }] }, () => new Date(now().getTime() + 60000));
   assert.equal((await connectView(env)).installations[0].state, "pending");
   assert.ok(env.STATE.m.has(CONNECT_KV));
 });
