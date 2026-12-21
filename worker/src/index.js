@@ -1,5 +1,5 @@
 import {recentSettings} from './cron-state.js';
-import {callCatalog, catalogChanged, resetHotReads} from './hot-reads.js';
+import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
 import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
@@ -821,13 +821,18 @@ async function handleMcp(request, env, ctx) {
     params = rc.params;
     bodyOut = JSON.stringify({ jsonrpc: "2.0", id, method, params });
   }
+  const profileError = error => {
+    if (!(error instanceof ProfilePending)) throw error;
+    return rpcError(id, -32000, 'Profile synchronization pending; retry shortly.', 503);
+  };
   if (method === "completion/complete") {
     const plan = completionPlan(params);
     if (plan.error) return json({ jsonrpc: "2.0", id, error: plan.error });
     if (plan.empty) return reply(EMPTY_COMPLETION);
     const hit = cachedList();
     if (hit) {
-      const c = await connectionProfile(env, clientKey);
+      let c;
+      try { c = await connectionProfile(env, clientKey); } catch (error) { return profileError(error); }
       if (c && !checkCall(c.profile, LIST_CALL.name, LIST_CALL.arguments, Date.now(), {completionList:true}).ok)
         return reply(EMPTY_COMPLETION);
       return reply(suggest(plan, hit, readable(c)));
@@ -837,7 +842,10 @@ async function handleMcp(request, env, ctx) {
     params = LIST_CALL;
     bodyOut = JSON.stringify({ jsonrpc: "2.0", id, method, params });
   }
-  const conn = (method === "tools/list" || method === "tools/call") ? await connectionProfile(env, clientKey) : null;
+  let conn = null;
+  if (method === "tools/list" || method === "tools/call") {
+    try { conn = await connectionProfile(env, clientKey); } catch (error) { return profileError(error); }
+  }
 
   if (method === "initialize") {
     const asked = params && params.protocolVersion;

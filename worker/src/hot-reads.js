@@ -4,8 +4,14 @@
 const POLICY_MS = 5000;
 const CATALOG_MS = 30000;
 let policies = new WeakMap(), catalogs = new WeakMap();
+// Keep only the revision floor across unconfirmed reads, never their policy.
+let revisions = new WeakMap(), lastWarning = -Infinity;
+export class ProfilePending extends Error {}
+function observe(raw, revision) {
+  if (revision && revision > (revisions.get(raw) || '')) revisions.set(raw, revision);
+}
 const binding = env => env.__rawState || env.STATE;
-export function resetHotReads() { policies = new WeakMap(); catalogs = new WeakMap(); }
+export function resetHotReads() { revisions = new WeakMap(); lastWarning = -Infinity; policies = new WeakMap(); catalogs = new WeakMap(); }
 const fresh = (slot, ttl) => slot && Date.now() >= slot.at && Date.now() - slot.at < ttl;
 function project(data) {
   if (!data?.seeded || !data.connections) return null;
@@ -13,6 +19,7 @@ function project(data) {
   return {seeded, connections, code_guard, updated_at, version, paused:!!data.paused};
 }
 export function policyChanged(raw, data) {
+  observe(raw, data?.updated_at);
   policies.delete(raw);
   const value = project(data);
   if (value) policies.set(raw, {at: Date.now(), value:structuredClone(value), saved:true});
@@ -20,11 +27,17 @@ export function policyChanged(raw, data) {
 // Reuse the existing 120 s guard copy. One doc_get on a policy miss;
 // no new receipt. An unavailable guard cannot extend the lifetime of a hit.
 async function recentProfile(env) {
+  // Bound even a stub or response body that ignores cancellation.
+  const signal = AbortSignal.timeout(1500);
+  return Promise.race([fetchProfile(env, signal), new Promise(resolve =>
+    signal.addEventListener('abort', () => resolve(null), {once:true}))]);
+}
+async function fetchProfile(env, signal) {
   try {
     const ns = env.AUTH_GUARD;
     const stub = ns.get(ns.idFromName('auth'));
     const r = await stub.fetch('https://auth-guard/', {method:'POST',
-      signal:AbortSignal.timeout(1500),body:JSON.stringify({op:'doc_get',name:'profiles',hot:true})});
+      signal,body:JSON.stringify({op:'doc_get',name:'profiles',hot:true})});
     if (!r.ok) return null;
     if (r.headers.get('x-profile-text') === '1') return {has:true,text:await r.text()};
     return await r.json();
@@ -34,26 +47,38 @@ export async function callPolicy(env, id, load) {
   const raw = binding(env);
   const old = policies.get(raw);
   // Never infer the default tier from absence in a cached document.
-  if (fresh(old, POLICY_MS) && (id == null || Object.hasOwn(old.value.connections,id))) return old.value;
+  const usable = slot => fresh(slot, POLICY_MS) && (id == null || Object.hasOwn(slot.value.connections,id))
+    && (!revisions.has(raw) || slot.value.updated_at >= revisions.get(raw));
+  if (usable(old)) return old.value;
   const at = Date.now();
-  const [snapshot, doc] = await Promise.all([load(), recentProfile(env)]);
+  const [snapshot, doc] = await Promise.all([load(), recentProfile(env)]).catch(() => { throw new ProfilePending(); });
   const current = policies.get(raw);
-  if (current !== old && current?.saved && fresh(current,POLICY_MS)) return current.value;
-  if (!doc || typeof doc.has !== 'boolean' || doc.gone || Date.now()-at >= POLICY_MS) {
-    throw Error('Cannot confirm current connection policy. Retry shortly.');
-  }
-  let value = project(snapshot.data);
-  if (doc.required && (!value?.updated_at || value.updated_at < doc.required)) throw Error('Profile synchronization pending');
-  if (doc.has && doc.text !== snapshot.text) {
-    if (typeof doc.text !== 'string') throw Error('Invalid guarded profile');
-    const saved = old?.guardText === doc.text ? old.guardValue : project(JSON.parse(doc.text));
-    if (!saved) throw Error('Invalid guarded profile');
-    if (!value || !value.updated_at || saved.updated_at >= value.updated_at) value = saved;
-    if (old?.value?.updated_at && (!value.updated_at || old.value.updated_at > value.updated_at)) throw Error('Profile synchronization pending');
-    if (current === old) policies.set(raw,{value,at,guardText:doc.text,guardValue:saved});
+  let value = project(snapshot.data), saved;
+  if (!doc) {
+    const now = Date.now();
+    if (now - lastWarning >= 60000) {
+      lastWarning = now;
+      console.warn('AuthGuard unavailable on profile refresh; checking fresh KV without caching.');
+    }
+    // A miss for a new ID can happen while other IDs are still warm.
+    policies.delete(raw);
   } else {
-    if (old?.value?.updated_at && (!value?.updated_at || old.value.updated_at > value.updated_at)) throw Error('Profile synchronization pending');
-    if (value && current === old) policies.set(raw,{value,at});
+    if (typeof doc.has !== 'boolean' || doc.gone || Date.now()-at >= POLICY_MS) throw new ProfilePending();
+    observe(raw, doc.required);
+    if (current !== old && current?.saved && usable(current)) return current.value;
+    if (doc.has && doc.text !== snapshot.text) {
+      if (typeof doc.text !== 'string') throw new ProfilePending();
+      try { saved = old?.guardText === doc.text ? old.guardValue : project(JSON.parse(doc.text)); }
+      catch { throw new ProfilePending(); }
+      if (!saved) throw new ProfilePending();
+      if (!value || !value.updated_at || saved.updated_at >= value.updated_at) value = saved;
+    }
+  }
+  const floor = revisions.get(raw);
+  if (floor && (!value?.updated_at || value.updated_at < floor)) throw new ProfilePending('Profile synchronization pending');
+  observe(raw, value?.updated_at);
+  if (doc && value && current === old) {
+    policies.set(raw, saved ? {value,at,guardText:doc.text,guardValue:saved} : {value,at});
   }
   return value || snapshot.data;
 }
