@@ -331,6 +331,17 @@ export class WakeLock {
       let b = null;
       try { b = await request.json(); } catch {}
       if (!b || typeof b.gen !== "string" || !b.gen) return json({ error: "gen required" }, 400);
+      // One id per registration loop. Never let a delayed retry take back a
+      // slot from its successor, even when both use the same tunnel URL.
+      if (b.retry) {
+        const current = await this.state.storage.get('reg');
+        if (current?.retry === b.retry) return json({ok:true, duplicate:true, runner:current,
+          complete:(await this.state.storage.get('completedGen')) === current.gen});
+        const recent = (await this.state.storage.get('recentRegs')) || [];
+        if (recent.includes(b.retry)) return json({ok:true,replaced:true});
+        await this.state.storage.put({reg:b, recentRegs:[b.retry,...recent].slice(0,32)});
+        return json({ok:true});
+      }
       await this.state.storage.put("reg", b);
       return json({ ok: true });
     }
@@ -344,6 +355,13 @@ export class WakeLock {
     if (u.pathname === "/served") {
       const at = Number(u.searchParams.get("at") || 0);
       if (!(at > 0)) return json({ error: "at required" }, 400);
+      const completed = u.searchParams.get('completed');
+      if (completed) {
+        const current = await this.state.storage.get('reg');
+        if (current?.gen !== completed) return json({ok:true,replaced:true});
+        await this.state.storage.put({at,completedGen:completed});
+        return json({ok:true,at});
+      }
       await this.state.storage.put("at", at);
       return json({ ok: true, at });
     }
@@ -357,7 +375,7 @@ async function lockCall(env, op, arg, role = "a") {
   if (!env.WAKE_LOCK) return null;
   try {
     const stub = env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName(KEYS[role].lock));
-    const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : op === "served" ? `at=${Number(arg) || 0}`
+    const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : op === "served" ? `at=${Number(arg?.at ?? arg) || 0}${arg?.gen ? '&completed='+encodeURIComponent(arg.gen) : ''}`
       : op === "forget" ? `gen=${encodeURIComponent(String(arg || ""))}` : op === "reg" || op === "current" ? "" : `before=${Number(arg) || 0}`;
     const init = op === "reg" ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(arg) } : { method: "POST" };
     const r = await stub.fetch(`https://wake-lock/${op}?${q}`, init);
@@ -621,7 +639,7 @@ const INSTRUCTIONS =
   "update_ref {create_if_missing} a branch from the base commit, then patch_text (edits) or commit_files (new files, " +
   "many files, one commit), open the pull request (create_pull_request), wait_for_checks, merge_pull_request with " +
   "expectedHeadSha. (2) Risky writes: dry_run: true first, then repeat with the returned plan; pass an " +
-  "idempotency_key so a retry after a timeout never writes twice. (3) Reading: read_file_any_size lines + numbered " +
+  "idempotency_key for process-local retries only. Check the destination after timeouts or handover. (3) Reading: read_file_any_size lines + numbered " +
   "before a lines edit; grep_repo searches private repos too; list replies page with next_offset / next_page - " +
   "keep calling until it is null. (4) server_info tells which runner commit is answering. (5) Fallback: if an official tool fails " +
   "(or GitHub's hosted MCP is down), the same action is one github {api:{method, path, body}} or {gh:{args}} call; " +
@@ -1125,7 +1143,7 @@ async function handleMcp(request, env, ctx) {
     try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
     const text = effect === "read"
       ? `TIMEOUT (retryable): ${name} took too long and was stopped. Nothing was changed (it is a read). Repeat the call, or ask for less (smaller range / fewer items).`
-      : `OUTCOME_UNKNOWN (verify before retrying): ${name} took too long; the change MAY OR MAY NOT have been made. Check the current state first (e.g. read the file / branch head). To retry safely pass the same idempotency_key, or expected_head_sha / expected_blob_sha.`;
+      : `OUTCOME_UNKNOWN (verify before retrying): ${name} took too long; the change MAY OR MAY NOT have been made. Check the current state first (e.g. read the file / branch head). Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
     return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
   }
   // #79 part 7 (live 2026-12-02, 300 calls at once): a Cloudflare quick tunnel proxies at most 200 requests in flight
@@ -1152,7 +1170,7 @@ async function handleMcp(request, env, ctx) {
       try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
       const text = effect === "read"
         ? `RUNNER_BUSY (retryable): ${name} did not get through to the runner (a short network problem; the runner is up). Nothing was changed (it is a read). Repeat the same call.`
-        : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. To retry safely pass the same idempotency_key, or expected_head_sha / expected_blob_sha.`;
+        : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
       return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
     }
     await forgetRunner(env, runner, role);
@@ -1167,7 +1185,7 @@ async function handleMcp(request, env, ctx) {
       try { effect = effectOf(name, params.arguments || {}); } catch { effect = "write"; }
       if (effect !== "read") {
         const start = w.startsWith("error") ? `A new runner could not be started (${w}).` : "A new runner is starting (about 60 s; wake_runner waits for it).";
-        return tt(`OUTCOME_UNKNOWN (verify before retrying): ${name} lost its reply and the runner stopped answering; the change MAY OR MAY NOT have been made. ${start} Then check the current state first (e.g. read the file / branch head). To retry safely pass the same idempotency_key, or expected_head_sha / expected_blob_sha.`, true);
+        return tt(`OUTCOME_UNKNOWN (verify before retrying): ${name} lost its reply and the runner stopped answering; the change MAY OR MAY NOT have been made. ${start} Then check the current state first (e.g. read the file / branch head). Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`, true);
       }
     }
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
@@ -1318,8 +1336,17 @@ async function handleRegister(request, env) {
   const caps = Array.isArray(b && b.caps) ? b.caps.filter((c) => typeof c === "string" && /^[a-z0-9_-]{1,40}$/.test(c)).slice(0, 20) : [];
   const runner = { url, run_id: runId, at: Date.now(), gen: crypto.randomUUID(), ...(role === "b" ? { role } : {}), ...(caps.length ? { caps } : {}),
     ...(vpc ? { transport: "vpc", slot } : {}) };
-  await lockCall(env, "reg", runner, role); // M4: the lock first (see forgetRunner), then KV
-  await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
+  const retryId = request.headers.get('X-Registration-Id');
+  if (retryId && /^[a-zA-Z0-9_-]{1,80}$/.test(retryId)) {
+    runner.retry = Array.from(await digest(JSON.stringify([retryId,role,url,runId,caps,b.tools])),x=>x.toString(16).padStart(2,'0')).join('');
+  }
+  const claim = await lockCall(env, 'reg', runner, role);
+  if (claim?.replaced) return json({ok:true,role,replaced:true});
+  if (claim?.complete) return json({ok:true,role,duplicate:true,tools_saved:false,transport:vpc?'vpc':'quick'});
+  const previous = runner.retry && (!claim || claim.duplicate) ? await env.STATE.get(KEYS[role].runner,'json') : null;
+  const resume = claim?.duplicate ? claim.runner : previous?.retry === runner.retry && runner.retry ? previous : null;
+  if (resume) Object.assign(runner,resume);
+  if (!resume || previous?.gen !== runner.gen) await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
   // PR #402 review: two registrations overlapping - the older one's KV write may land last. The lock knows the order.
   if (runner.gen && env.WAKE_LOCK) {
     const c = await lockCall(env, "current", 0, role);
@@ -1328,7 +1355,13 @@ async function handleRegister(request, env) {
       return json({ ok: true, role, replaced: true, note: "a newer runner registered at the same time; it is the current one" });
     }
   }
-  if (runId) { try { await env.STATE.put(role === "b" ? "last_reg_b" : "last_reg", runId, { expirationTtl: 86400 }); } catch {} }
+  let lastRecorded = true;
+  if (runId) {
+    const lastKey = role === 'b' ? 'last_reg_b' : 'last_reg';
+    try {
+      if (!resume || await env.STATE.get(lastKey) !== runId) await env.STATE.put(lastKey,runId,{expirationTtl:86400});
+    } catch { lastRecorded = false; }
+  }
   let toolsSaved = false;
   // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
   if (Array.isArray(b.tools) && b.tools.length && (role === "a" || !(await env.STATE.get("tools", "json")))) {
@@ -1339,12 +1372,12 @@ async function handleRegister(request, env) {
       toolsSaved = true;
     }
   }
-  await env.STATE.delete(KEYS[role].waking);
+  if (!resume || await env.STATE.get(KEYS[role].waking)) await env.STATE.delete(KEYS[role].waking);
   // Keep the wake mark, stamped with this runner's time (was: released). Live 2026-12-01 (runs 47 + 48, 35 s apart;
   // earlier 37 + 38): releasing here let another Worker instance whose cache still said "no runner" (15 s) start a
   // spare run right after this one registered. The mark is freed when this runner is reported dead (forgetRunner
   // releases marks up to runner.at) or signs off, and expires after WAKE_DEDUP_MS anyway.
-  await lockCall(env, "served", runner.at, role);
+  await lockCall(env, 'served', runner.retry && lastRecorded ? runner : runner.at, role);
   wakeMem[role] = 0;
   // PR #402 review 2: a newer runner that registered on this instance meanwhile keeps the cache.
   // (Timestamps can tie within a millisecond: the lock's serialized order decides.)
