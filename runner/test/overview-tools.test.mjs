@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { OV_TOOLS, makeOverviewTools, outline, keyFiles, summarisePackage } from "../overview-tools.mjs";
 import { baseEffect } from "../../worker/src/profiles.js";
+import { selfOverviewArgs } from "../e2e-overview.mjs";
 
 process.env.ALLOWED_OWNERS = "zq-owner-7731";
 const O = "zq-owner-7731", R = "r";
@@ -76,6 +77,28 @@ test("ref is used for every part and URL-encoded", async () => {
   const raw = r.calls.filter((c) => c.opts.raw);
   assert.equal(raw.length, 2);
   assert.ok(raw.every((c) => c.opts.accept === "application/vnd.github.raw"));
+});
+
+test('E2E self-overview: runner/test/ beyond the default sorted prefix (run 50720273625)', async () => {
+  const ref = 'c'.repeat(40);
+  // Match the observed ranks, then allow for further growth after #545.
+  for (const rank of [143, 144, 145]) {
+    const tree = [dir('docs'), ...Array.from({ length: 39 }, (_, i) => blob(`docs/f${i}`)),
+      dir('runner'), ...Array.from({ length: rank - 42 }, (_, i) => blob(`runner/a${i}.mjs`)),
+      dir('runner/test'), blob('runner/test/example.test.mjs')];
+    const { call } = rig({ tree });
+    const old = await call({ owner: O, repo: R, ref, depth: 2, readme_chars: 200 });
+    assert.equal(old.tree.entries.length, 100);
+    assert.equal(old.tree.entries_truncated, rank - 100);
+    assert.ok(old.tree.entries.some(e => e.path === 'runner/'));
+    assert.ok(!old.tree.entries.some(e => e.path === 'runner/test/'));
+    const result = await call(selfOverviewArgs(O, R, ref));
+    assert.equal(result.tree.files, old.tree.files);
+    assert.equal(result.tree.entries[rank - 1].path, 'runner/test/');
+    assert.equal(result.tree.entries[rank - 1].type, 'dir');
+    assert.equal(result.tree.entries[rank - 1].files, 1);
+    assert.equal(result.tree.entries.length, rank);
+  }
 });
 
 test("outline depth 1: top-level only, folder totals cover everything below", () => {
