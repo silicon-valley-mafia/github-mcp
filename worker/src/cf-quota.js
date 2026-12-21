@@ -95,7 +95,28 @@ export async function collectDay(env,send,start,end,schema) {
   }
   return day;
 }
-export function quotaView(snapshot,enabled=false,now=Date.now()) {
+// Lowercase keys come from the existing settings overlay; uppercase is the deploy fallback.
+function alertPair(value) {
+  if (typeof value !== 'string' || !/^[1-9]\d?\s*,\s*(?:[1-9]\d?|100)$/.test(value)) return null;
+  const pair = value.split(',').map(Number);
+  return pair[0] < pair[1] ? pair : null;
+}
+export const quotaRules = {
+  cf_quota_saver: x => x === '' || x === 'on' || x === 'off',
+  cf_quota_saver_percent: x => /^[5-9]\d$/.test(x),
+  cf_quota_alert_percents: x => !!alertPair(x),
+};
+export function quotaSettings(env = {}) {
+  const override = quotaRules.cf_quota_saver(env.cf_quota_saver) ? env.cf_quota_saver : '';
+  return {
+    override, enabled: (override || env.CF_QUOTA_SAVER) === 'on',
+    saverPercent: quotaRules.cf_quota_saver_percent(env.cf_quota_saver_percent) ? Number(env.cf_quota_saver_percent) : 90,
+    alertPercents: alertPair(env.cf_quota_alert_percents) || [50, 80],
+  };
+}
+export function quotaView(snapshot,enabled=false,now=Date.now(),settings=quotaSettings()) {
+  const {saverPercent, alertPercents} = settings;
+  const [info, warn] = alertPercents;
   const today=date(now), start=Date.parse(today+'T00:00:00Z');
   const day=snapshot?.days?.find(d=>d.date===today), elapsed=day?.at-start;
   const fresh=elapsed>0 && day.at<=now && now-day.at<=3600000;
@@ -103,12 +124,12 @@ export function quotaView(snapshot,enabled=false,now=Date.now()) {
   const rows=Object.entries(limits).map(([key,limit])=>{
     const n=day?.used?.[key], used=Number.isFinite(n)&&n>=0?n:null;
     const percent=used===null?null:used*100/limit;
-    const threshold=percent>=80?80:percent>=50?50:0;
-    if(threshold) alerts.push({level:threshold===80?'warn':'info',text:`Cloudflare Free: ${labels[key]} reached ${threshold}% (${used} of ${limit} today, UTC).`});
+    const threshold=percent>=warn?warn:percent>=info?info:0;
+    if(threshold) alerts.push({level:threshold===warn?'warn':'info',text:`Cloudflare Free: ${labels[key]} reached ${threshold}% (${used} of ${limit} today, UTC).`});
     return {key,label:labels[key],state:day?.unsupported?.includes(key)?'unsupported':used===null?'unknown':'measured',limit,used,percent,projected:used!==null&&elapsed>0?Math.ceil(used*DAY/elapsed):null};
   });
-  const saver=enabled && fresh && Number.isFinite(day.used?.workers) && day.used.workers>=90000;
-  return {today,at:day?.at,rows,alerts,saver,enabled,days:snapshot?.days||[],error:snapshot?.error||day?.error||(!fresh?'Waiting for a fresh UTC snapshot.':null)};
+  const saver=enabled && fresh && Number.isFinite(day.used?.workers) && day.used.workers*100>=limits.workers*saverPercent;
+  return {today,at:day?.at,rows,alerts,saver,enabled,saverPercent,alertPercents,days:snapshot?.days||[],error:snapshot?.error||day?.error||(!fresh?'Waiting for a fresh UTC snapshot.':null)};
 }
 
 const cache=new Map();
@@ -157,7 +178,9 @@ export async function quotaStatus(env,now=Date.now(),send=fetch) {
   return {...view,...record};
 }
 async function snapshotStatus(env,now,send) {
-  if(!configured(env)) return quotaView({error:setup},false,now);
+  const settings=quotaSettings(env);
+  const view=data=>quotaView(data,settings.enabled,now,settings);
+  if(!configured(env)) return view({error:setup});
   const cached=cache.get(cacheKey(env,now));
   let data=cached?.data;
   if(!(cached?.until>now)) {
@@ -165,10 +188,10 @@ async function snapshotStatus(env,now,send) {
     catch { data={error:storage}; }
     remember(env,now,data);
   }
-  try {return quotaView(data,env.CF_QUOTA_SAVER==='on',now);} catch {return quotaView({error:storage},false,now);}
+  try {return view(data);} catch {return view({error:storage});}
 }
 export async function saverOn(env) {
-  if(env.CF_QUOTA_SAVER!=='on') return false;
+  if(!quotaSettings(env).enabled) return false;
   // Never hold up registration recovery or authorization polling during a GitHub outage.
   let timer;
   try {return await Promise.race([snapshotStatus(env,Date.now(),fetch).then(q=>q.saver),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),1200);})]);}
@@ -221,8 +244,9 @@ async function sample(env,net,now,record) {
   if(current.error) console.warn(current.error);
   await target.save(data);
   remember(env,now,data);
-  const previous=quotaView(target.data,false,now);
-  for(const alert of quotaView(data,false,now).alerts) {
+  const settings=quotaSettings(env);
+  const previous=quotaView(target.data,false,now,settings);
+  for(const alert of quotaView(data,false,now,settings).alerts) {
     if(!previous.alerts.some(a=>a.text.split(' (')[0]===alert.text.split(' (')[0])) console.warn(alert.text);
   }
   return current.error?record(Object.keys(current.used).length?'partial':'failed',current.error):record('published');

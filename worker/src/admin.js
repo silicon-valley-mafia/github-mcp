@@ -1,5 +1,5 @@
 import {readCron} from './cron-state.js';
-import { quotaStatus } from './cf-quota.js';
+import { quotaStatus, quotaRules, quotaSettings } from './cf-quota.js';
 import {signingStatus} from './signing-key.js';
 // Admin page for per-connection permissions (TODO #76 Part B). Owner rulings 2026-12-01:
 // - Off by default. Turned on only by the workflow admin-enable.yml and off by admin-disable.yml.
@@ -291,6 +291,7 @@ async function exportState(env) {
 // the sender did not mention keep their stored value (an older sender, e.g. deploy.yml before TOOL_LISTING existed,
 // must not wipe a newer setting); a key sent as "" is cleared. Only a real change is snapshotted (#91).
 export const SETTING_RULES = {
+  ...quotaRules,
   DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
   PROFILES: (x) => ["", "on", "off"].includes(x),
   AUDIT: (x) => ["", "on", "off"].includes(x),
@@ -335,6 +336,16 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
     if (k === "LISTED_TOOLS") val = parseListed(val).value; // canonical: "", "none" or "a,b,c"
     if (workerScoped.includes(k)) val = canonicalRunnerSetting(k, val, table).value; // "", "off" or the number
     out[k] = val;
+  }
+  // A quota-only save must not overwrite unrelated settings after a failed read.
+  if (opts.quotaOnly) {
+    const current = await env.STATE.get("settings", "json");
+    const values = { ...current?.values, ...out };
+    if (!values.cf_quota_saver) delete values.cf_quota_saver;
+    const doc = { values, updated_at: new Date().toISOString(), source: "admin page" };
+    await env.STATE.put("settings", JSON.stringify(doc));
+    onSettings?.(doc);
+    return { ok: true };
   }
   const prev = await env.STATE.get("settings", "json").catch(() => null);
   const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
@@ -897,6 +908,14 @@ async function handleAdminLocked(request, env, path, deps) {
   // first, at most 300), kept in memory for 5 minutes; tool names from the runner's last tools/list (KV "tools").
   if (path === "/admin/api/suggest" && request.method === "GET") return j(await suggestions(env));
 
+  if (path === '/admin/api/quota-settings' && request.method === 'POST') {
+    const keys = Object.keys(quotaRules);
+    if (!keys.every(k => typeof postBody?.[k] === 'string') || Object.keys(postBody).length !== keys.length)
+      return j({error:'Expected saver, saver percent and alert percents.'}, 400);
+    const result = await applySettings(env, postBody, 'admin page', deps.onSettings, {quotaOnly:true});
+    return j(result, result.error ? 400 : 200);
+  }
+
   if (path === "/admin/api/listed" && request.method === "POST") {
     // "Tools listed directly" (prefix listing). Applied at once (KV) AND written to the repo variable LISTED_TOOLS so a
     // later worker-settings run / deploy keeps it. Body: { value: "" | "none" | "a,b,c" }.
@@ -1453,6 +1472,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const rerun = { on: rcfg.on, minutes: rcfg.minutes, state: rerunState };
     return j({
       status: statusView({ version: deps.version || null, health, live, now }),
+      quotaSettings: quotaSettings(env),
       ...(env.CF_ANALYTICS_TOKEN ? {cloudflare: cfQuota} : {}),
       alerts: [...cfQuota.alerts, ...adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
         ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null))],
