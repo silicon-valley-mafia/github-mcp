@@ -404,11 +404,11 @@ drain() {
   nap 30
   local i f
   for i in $(seq 1 24); do
-    f=$(curl -s -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.in_flight // 0' 2>/dev/null || echo 0)
+    f=$(curl -s --max-time 5 -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.in_flight // 0' 2>/dev/null || echo unknown)
     [ "$f" = 0 ] && return 0
     nap 5
   done
-  log "hand-over: calls still running after 120 s; stopping anyway"
+  log "hand-over: calls still running after 120 s; unresolved writes have unknown outcomes; verify before retrying"
 }
 #    A dead tunnel or server is a failure: the run ends red (exit 1) so it is visible in the Actions list.
 STOP_RC=0
@@ -421,7 +421,7 @@ case "$STATUS_MISSES" in ''|*[!0-9]*) STATUS_MISSES=3 ;; esac
 [ "$STATUS_MISSES" -ge 1 ] || STATUS_MISSES=1
 MISSED=0
 status_check() {
-  IDLE=$(curl -s -m 10 -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r '.idle_seconds // empty' 2>/dev/null)
+  IDLE=$(curl -s -m 10 -H "X-Runner-Key: $RUNNER_KEY" "http://127.0.0.1:$AGG_PORT/status" | jq -r 'if (.in_flight // 0) > 0 then 0 else .idle_seconds // empty end' 2>/dev/null)
   if [ -n "$IDLE" ]; then MISSED=0; return 0; fi
   MISSED=$(( MISSED + 1 ))
   [ "$MISSED" -ge "$STATUS_MISSES" ] && return 2

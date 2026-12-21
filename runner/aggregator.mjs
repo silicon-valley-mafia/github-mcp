@@ -1605,8 +1605,14 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
 
   return {
     state,
-    refreshDiscovery() {
-      officialTools().catch(() => { state.officialTools = null; });
+    refreshDiscovery(local) {
+      // Do not publish a local-only list during cold hosted discovery.
+      if (!state.officialTools) return;
+      const refreshed = local.filter(t => !custom.has(t.name));
+      const have = new Set(refreshed.map(t => t.name));
+      const hosted = state.officialTools.filter(t => state.remoteNames.has(t.name) && !have.has(t.name));
+      state.remoteNames = new Set(hosted.map(t => t.name));
+      state.officialTools = [...refreshed, ...hosted];
     },
     async http(req, res) {
       const send = (status, obj) => {
