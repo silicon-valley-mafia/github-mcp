@@ -315,6 +315,7 @@ test('audit: timer drains a returned batch then its short tail without more traf
   assert.equal(queue.length,0);
 });
 
+import {statusView} from '../src/admin-status.js';
 import {makeQueue, queueConfig, withQueue} from '../../runner/queue.mjs';
 
 test('bulk: A=200 then B=5; B p95 within two service rounds, no extra KV/DO', {timeout:15000}, async t=>{
@@ -394,7 +395,11 @@ test('bulk: held forward counts once in detailed health and audit, then releases
   const call=f.rpc(1);
   await ready;
   try {
-    assert.equal((await healthDetail(f.env)).in_flight,1);
+    const health=await healthDetail(f.env);
+    assert.equal(health.in_flight,1);
+    const view=statusView({health,live:{in_flight:3}});
+    assert.equal(view.worker_in_flight,1);
+    assert.equal(view.in_flight,3);
     assert.equal(f.events.at(-1).in_flight,1);
   } finally {release();}
   await call;

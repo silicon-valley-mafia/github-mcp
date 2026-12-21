@@ -171,6 +171,8 @@ test('KV: oversized profile marker ahead of KV returns retryable JSON-RPC 503',a
   assert.equal(r.status,503);
   const body=await r.json();
   assert.equal(body.jsonrpc,'2.0');assert.equal(body.id,42);
+  assert.equal(r.headers.get('retry-after'),'5');
+  assert.equal(body.error.data.retry_after_s,5);
   assert.equal(body.error.code,-32000);assert.match(body.error.message,/retry shortly/);
   assert.equal(f.forwards(),0);
 });
@@ -288,6 +290,7 @@ test('KV: pending profiles return plain JSON 503 for file links and wake',async 
   for(const [path,method] of [['/mcp/files/d/fixture','GET'],['/wake','POST']]){
     const r=await worker.fetch(new Request('https://test.workers.dev'+path,{method,headers}),f.env,{waitUntil(){}});
     assert.equal(r.status,503);
+    assert.equal(r.headers.get('retry-after'),'5');
     assert.deepEqual(await r.json(),{error:'Profile synchronization pending; retry shortly.'});
   }
   assert.equal(f.forwards(),0);

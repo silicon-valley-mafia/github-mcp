@@ -146,6 +146,7 @@ export function statusView({ version, health = null, live = null, now = Date.now
     runner_minutes_left: Number.isFinite(started) ? Math.round((started + maxMin * 60000 - now) / 60000) : null,
     idle_seconds: live && Number.isFinite(live.idle_seconds) ? live.idle_seconds : null,
     requests: live && Number.isFinite(live.requests) ? live.requests : null,
+    worker_in_flight: health?.in_flight ?? null,
     in_flight: live && live.in_flight !== undefined ? live.in_flight : null,
     runner_b: h.runner_b || null,
     layout: h.layout || null,
