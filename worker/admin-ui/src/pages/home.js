@@ -9,6 +9,7 @@ function section(title) {
 
 function quota(view) {
   const card = section("Cloudflare daily quota");
+  card.id = "quota";
   const toggle = action("Show limits", () => {
     toggle.setAttribute("aria-checked", String(card.classList.toggle("limits")));
   });

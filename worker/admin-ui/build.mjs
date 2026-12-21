@@ -4,6 +4,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import * as ui from './src/ui/components.js';
 import * as store from './src/core/store.js';
+import {USAGE_VIEW_CSS} from '../src/usage-view.js';
 
 if (version !== '0.28.2') throw new Error('Expected esbuild 0.28.2');
 const root = new URL('./', import.meta.url);
@@ -16,7 +17,8 @@ function add(name, body) {
 }
 const shell = await build({...options, entryPoints:['src/app.js'], format:'esm'});
 add('app.js',shell.outputFiles[0].text);
-add('app.css',(await readFile(new URL('src/app.css',root),'utf8')).replaceAll('\r\n','\n'));
+add('app.css',(await readFile(new URL('src/app.css',root),'utf8')).replaceAll('\r\n','\n')+USAGE_VIEW_CSS+
+  '\n.usage-output{overflow-x:auto}.usage-output .uv-grid2{grid-template-columns:repeat(auto-fit,minmax(min(100%,320px),1fr))}.usage-output .uv-t{display:block;overflow-x:auto}.uv .uv-verdict,.uv .uv-card,.uv .uv-track{background:var(--panel);color:var(--ink)}.uv .uv-l,.uv .uv-s,.uv .uv-key{color:var(--ink)}.uv .uv-ax{fill:var(--ink)}\n');
 
 // Each section is one independent, nonce-bearing script. Bind imports to the
 // shell's helpers on that exact script element, without globals or eval.
@@ -29,7 +31,7 @@ const shared = {name:'shell-imports', setup(ctx) {
     return {contents:names.map(n => `export const ${n}=document.currentScript.shared.${n};`).join('\n')};
   });
 }};
-for (const name of ['agents','keys','commands','server','signin','backups']) {
+for (const name of ['agents','keys','commands','server','signin','backups','checks','usage','events']) {
   const contents = `import { ${name}Page } from './src/pages/${name}.js'; document.currentScript.mount=${name}Page;`;
   const chunk = await build({...options,format:'iife',plugins:[shared],stdin:{contents,resolveDir:options.absWorkingDir}});
   add(name + '.js',chunk.outputFiles[0].text);

@@ -22,6 +22,8 @@ export function backupsPage() {
   top.append(link('Other repository targets','/admin/next/more/server'));
   const name=field(top,'save-name','Save name · 1–40 letters, digits, dot, underscore or hyphen. Start with a letter or digit.');
   const checks=parts.map((p,i)=>tick(top,p,['Connections and presets','Settings','Token preferences','Connect approvals'][i],true));
+  if(new URLSearchParams(location.search).get('parts')==='settings')
+    for(const input of checks)input.checked=input.name==='settings';
   const note=feedback(top);
   const rows=element('div');
   let timer,generation=0;

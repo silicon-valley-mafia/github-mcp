@@ -32,6 +32,9 @@ export function quotaBody(values) {
   return body;
 }
 export const repoBody=(name,value,drop_secret=false)=>({name,value:value.trim(),drop_secret});
+// Classic admin.js:2158 (rotate) and :2173–2176 (resolve / clear).
+export const rotateBody=(role,repo)=>({action:'rotate',role,repo,confirm:'rotate'});
+export const storageBody=(action,revision,confirm)=>({action,revision,confirm});
 
 function runner(box,data) {
   const inputs={},groups=new Map();
@@ -144,12 +147,12 @@ function repos(box,data) {
   if(plan?.roles) {
     box.append(element('p',`Pending ${plan.roles.join(', ')}: ${plan.source} → ${plan.next}`));
     storageButton('Resolve pending change',!!plan.active,()=>operation('Resolve storage change',
-      {action:'resolve',revision:plan.revision,confirm:'resolve'},'Commit a completed change or restore the previous variables.'));
+      storageBody('resolve',plan.revision,'resolve'),'Commit a completed change or restore the previous variables.'));
     if(plan.canClear&&!plan.active) {
       const confirm=field(box,'clear-plan','To keep current pointers type CLEAR '+plan.source);
       storageButton('Clear plan',false,()=>{
         if(confirm.value!=='CLEAR '+plan.source){status.textContent='Confirmation does not match.';return;}
-        operation('Clear plan',{action:'clear',revision:plan.revision,confirm:confirm.value},'Stop recovery even if the current pointers are inconsistent.');
+        operation('Clear plan',storageBody('clear',plan.revision,confirm.value),'Stop recovery even if the current pointers are inconsistent.');
       });
     }
   }
@@ -157,7 +160,7 @@ function repos(box,data) {
     box.append(element('p',[item.role,item.current||'Not set',item.level,item.size==null?'Size unavailable':item.size+' MB',
       'Previous: '+(item.old?.join(', ')||'none'),item.last,item.rotation_reason,item.archive_access].filter(Boolean).join(' · ')));
     storageButton('Rotate '+item.role,!item.ready,()=>operation('Rotate '+item.current,
-      {action:'rotate',role:item.role,repo:item.current,confirm:'rotate'},'Moves all roles sharing this repository to a private successor and requests runner handover.'));
+      rotateBody(item.role,item.current),'Moves all roles sharing this repository to a private successor and requests runner handover.'));
   }
 }
 export function serverPage() {
@@ -228,6 +231,6 @@ export function serverPage() {
     }));
   });
   root.append(element('p','Deployment settings: DEFAULT_TIER, PROFILES, AUDIT, TOOL_LISTING, RUNNER_LAYOUT, MCP_ALLOWED_ORIGINS and OAUTH are managed by the Worker settings workflow.'),
-    link('Restore settings from backup','/admin/next/more/backups'));
+    link('Review settings history and restore','/admin/next/more/backups?parts=settings'));
   return root;
 }
