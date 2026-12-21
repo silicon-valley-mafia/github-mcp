@@ -44,6 +44,7 @@ on:
       - 'worker/src/policy-follow.js'
       - 'worker/src/policy-writer.js'
       - 'worker/src/profiles.js'
+      - 'worker/src/read-flight.js'
       - 'worker/src/repo-settings.js'
       - 'worker/src/rerun-dropped.js'
       - 'worker/src/research-ids.js'
