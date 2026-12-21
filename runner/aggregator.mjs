@@ -1368,10 +1368,16 @@ export function strictArgsMode(v) {
 }
 export const argStats = { mode: strictArgsMode(process.env.STRICT_ARGS), refused_own: 0, refused_official: 0, last_refused: null };
 
+import { parseRunnerSetting } from '../worker/src/runner-settings.js';
+
 export function runnerMcpMaxBytes(env = process.env) {
   const raw = String(env.RUNNER_MCP_MAX_BYTES || '').trim();
   const bytes = Number(raw);
-  return /^\d+$/.test(raw) && bytes >= 1 && bytes <= 64 * 1024 * 1024 ? bytes : 8 * 1024 * 1024;
+  // Explicit local/hosted safety override takes precedence over automatic sizing.
+  if (/^\d+$/.test(raw) && bytes >= 1 && bytes <= 64 * 1024 * 1024) return bytes;
+  const {value: workerMiB} = parseRunnerSetting('MCP_MAX_BODY_MB', env.MCP_MAX_BODY_MB);
+  // Includes Infinity for off. Allow space for the Worker's forwarding envelope.
+  return Math.max(8, workerMiB + 1) * 1048576;
 }
 export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
   const maxBytes = runnerMcpMaxBytes();

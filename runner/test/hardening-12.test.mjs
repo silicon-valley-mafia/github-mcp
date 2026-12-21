@@ -9,6 +9,15 @@ test('runner MCP cap: decimal bytes from 1 through 64 MiB, fallback 8 MiB',()=>{
   for(const raw of ['1','67108864']) assert.equal(runnerMcpMaxBytes({RUNNER_MCP_MAX_BYTES:raw}),Number(raw));
 });
 
+test('runner automatic limit follows Worker settings, with 1 MiB margin, floor and off',()=>{
+  const MiB=1048576;
+  for(const [setting,expected] of [['1',8],['7',8],['8',9],['12',13],['100',101],['101',8],['off',Infinity],[' NONE ',Infinity],['unlimited',Infinity]]) {
+    assert.equal(runnerMcpMaxBytes({MCP_MAX_BODY_MB:setting}),expected*MiB,setting);
+  }
+  assert.equal(runnerMcpMaxBytes({MCP_MAX_BODY_MB:'20',RUNNER_MCP_MAX_BYTES:'invalid'}),21*MiB);
+  assert.equal(runnerMcpMaxBytes({MCP_MAX_BODY_MB:'off',RUNNER_MCP_MAX_BYTES:'1234'}),1234);
+});
+
 test('runner checks auth first and caps both declared and chunked MCP bytes before dispatch',async()=>{
   const runnerKey='fixture-only-not-a-real-key', body=Buffer.from('{"method":"ping"}');
   const old=process.env.RUNNER_MCP_MAX_BYTES;

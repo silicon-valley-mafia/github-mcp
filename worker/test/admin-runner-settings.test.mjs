@@ -149,6 +149,7 @@ test("MCP_MAX_BODY_MB (Worker row): saved to the repo variable AND applied at on
   assert.equal(row.default, 2);
   const p = await call(env, "/admin/api/runner-settings", { body: { values: { MCP_MAX_BODY_MB: "8" } }, cookie });
   assert.equal(p.r.status, 200);
+  assert.match(p.r.headers.get('x-mcp-cap-warning'), /Restart the runner.*RUNNER_MCP_MAX_BYTES.*413/);
   assert.equal(repoVars.MCP_MAX_BODY_MB, "8");
   assert.deepEqual(p.d.applied_now, ["MCP_MAX_BODY_MB"]);
   assert.equal(JSON.parse(env.STATE.m.get("settings")).values.MCP_MAX_BODY_MB, "8");
