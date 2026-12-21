@@ -173,6 +173,14 @@ async function latest(env){
   const stored=await quotaRecord(env).catch(()=>null);
   return (stored?.lastAttempt||0)>(local?.lastAttempt||0)?stored:local;
 }
+// Home is cache-only. The ordinary status endpoint remains the explicit refresh path.
+export function cachedQuota(env, now = Date.now()) {
+  if (!configured(env)) return null;
+  const entry = cache.get(cacheKey(env, now));
+  if (!entry?.data || entry.until <= now) return null;
+  const settings = quotaSettings(env);
+  return quotaView(entry.data, settings.enabled, now, settings);
+}
 export async function quotaStatus(env,now=Date.now(),send=fetch) {
   const [view,record]=await Promise.all([snapshotStatus(env,now,send),configured(env)?latest(env):null]);
   return {...view,...record};

@@ -1,5 +1,9 @@
 # custom GitHub MCP: design
 
+## Worker admin UI build
+
+From `worker/`, run `npm install --no-package-lock` then `npm run build:admin-ui` (esbuild 0.28.2). Edit modules and CSS in `admin-ui/src/`, commit `src/admin-next/assets.gen.js` with them. CI rebuilds and checks the diff. Run `node --test test/admin-next.test.mjs` for client and byte budgets. With Playwright and Chromium installed, `node test-browser/admin-next.mjs` uses local fixtures only. The first Home request uses `/admin/next-data/quota` behind the standard session check, never the full status fan-out.
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 What this file is for: how the server is built (Worker, runner, tunnel), how it wakes up, and what each workflow does.

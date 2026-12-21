@@ -1,5 +1,11 @@
 # Admin page guide
 
+## New admin page (/admin/next, in progress)
+
+Select **Try the new page** in classic admin, or open `/admin/next` while admin is enabled. Both pages share one session. At login, follow the configured passcode and master password mode. Choose System, Light or Dark on this device. Home, Agents, GitHub access, Commands and More link to their classic sections. **Stop** opens directions to Emergency stop; it does not stop anything itself. Use classic for changes and logout.
+
+Home shows a read-only Cloudflare daily quota snapshot if the Worker has one cached. A missing measurement is not zero. **Refresh** loads `/admin/api/status` on demand, which can contact GitHub. No background polling.
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 This file explains the admin web page (`/admin`) of the Worker (0.42.0): what each section shows, what each button
