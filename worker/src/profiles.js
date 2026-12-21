@@ -476,6 +476,10 @@ export function glob(pattern, value) {
   return re.test(String(value));
 }
 const anyGlob = (patterns, v) => patterns.some((p) => glob(p, v));
+export function profileAllowsRepo(repos, full) {
+  return !repos.length || (full !== '*/*' && anyGlob(repos, full) && !/\.\.|[\x00-\x1f]/.test(full)
+    && (!full.endsWith('/*') || repos.some(rule => rule.toLowerCase() === full.toLowerCase())));
+}
 
 // Canonical form for matching: no leading "./" or "/", no "//", no trailing "/".
 // Security review G5: "." and ".." parts are resolved too ("a/../secret/x" is "secret/x"); a ".." above the top stays
@@ -777,8 +781,7 @@ export function checkCall(profile, tool, args = {}, now = Date.now(), opts = {})
     const completionOnly = opts?.completionList === true && api?.method === 'GET' && api.path === '/user/repos';
     if (!targets.length && !REPO_FREE.has(tool) && !quotaOnly && !completionOnly)
       return no('repo_not_allowed', 'This connection requires a listed repository. Name an allowed repository or use a scoped search.');
-    const bad = targets.find(full => full === '*/*' || !anyGlob(p.repos, full) || /\.\.|[\x00-\x1f]/.test(full)
-      || (full.endsWith('/*') && !p.repos.some(rule => rule.toLowerCase() === full.toLowerCase())));
+    const bad = targets.find(full => !profileAllowsRepo(p.repos, full));
     if (bad) return no("repo_not_allowed", `Repository ${bad} is not in this connection's repo list (admin page → repos).`);
   }
   if (p.write_branches.length) {
