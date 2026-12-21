@@ -417,6 +417,9 @@ async function exercise(browser, width, height, colorScheme) {
         await page.keyboard.press('Escape');
         await review.waitFor({state:'hidden'});
         assert.equal(await editor.locator('[name=full_app]').inputValue(),'5');
+        await click(button('Review and save'));
+        await button('Save changes').waitFor();
+        await click(button('Cancel review'));
         await click(button('Discard draft'));
         assert.deepEqual(server.stored().connections[entered],created);
         await click(button('Edit'));
@@ -430,10 +433,6 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Use current').first());
         await click(button('Keep mine').first());
         assert.equal(await editor.locator('[name=calls_per_minute]').inputValue(),'12');
-        await click(button('Review and save'));
-        await button('Save changes').waitFor();
-        await click(button('Cancel review'));
-        await click(button('Review and save'));
         // Capture the real classic serialization without letting it change the fixture.
         const classicPage = await page.context().newPage();
         classicPage.setDefaultTimeout(8000);
@@ -454,14 +453,50 @@ async function exercise(browser, width, height, colorScheme) {
           await classicPage.close();
         }
         const submitted = page.waitForRequest(isSave);
-        await click(button('Save changes'));
+        await click(button('Review and save'));
         assert.deepEqual((await submitted).postDataBuffer(),classicBytes);
+        assert.equal(await review.count(),0);
         await button('Undo').waitFor();
         assert.deepEqual(server.stored().connections[entered],{...created,label:'Changed elsewhere',calls_per_minute:12});
         await click(button('Undo'));
         await commit('Save changes');
         await page.locator('main dl').waitFor();
         assert.deepEqual(server.stored().connections[entered],concurrent.connections[entered]);
+
+        // Synthetic OAuth profile only: no provider calls, refresh tokens or live sign-ins.
+        const oauthId = '8b8b8b8b8b8b8b8b';
+        const fixture = server.stored();
+        fixture.connections[oauthId] = {...created,label:'OAuth: Fixture',oauth_idle_days:30,
+          full_app:{max_risk:3,allow:[],deny:[]},expires_at:'2099-12-01T04:05:06.789Z'};
+        server.m.set('profiles',JSON.stringify(fixture));
+        const localExpiry = '2098-06-15T12:34';
+        const isoExpiry = await page.evaluate(value=>new Date(value).toISOString(),localExpiry);
+        const other = await context.newPage();
+        other.setDefaultTimeout(8000);
+        other.on('dialog',dialog=>dialog.accept());
+        try {
+          await other.route(saveURL,r=>r.fulfill({status:400,json:{error:'fixture only'}}));
+          await other.goto(server.base+'/admin/connections');
+          await other.locator(`#rows tr[data-id="${oauthId}"] code`).first().click();
+          await other.locator('#cpb [data-k=expires_at]').fill(localExpiry);
+          await other.locator('#cpb [data-k=full_app]').fill('2');
+          await other.locator('#cpb [data-k=oauth_idle_days]').fill('14');
+          const captured = other.waitForRequest(isSave);
+          await other.locator('#cpb [data-a=save]').click();
+          classicBytes = (await captured).postDataBuffer();
+        } finally { await other.close(); }
+        await page.goto(current+'/'+oauthId);
+        await click(button('Edit'));
+        await fill(editor,'expires_at',isoExpiry);
+        await fill(editor,'full_app','2');
+        await fill(editor,'oauth_idle_days','14');
+        const oauthSave = page.waitForRequest(isSave);
+        await click(button('Review and save'));
+        assert.deepEqual((await oauthSave).postDataBuffer(),classicBytes);
+        await button('Undo').waitFor();
+        assert.equal(await review.count(),0);
+        assert.deepEqual(server.stored().connections[oauthId],{...fixture.connections[oauthId],
+          full_app:{max_risk:2,allow:[],deny:[]},expires_at:isoExpiry,oauth_idle_days:14});
         await click(page.getByText('Back to agents',{exact:true}));
         await search.waitFor();
         const checks = page.locator('main input[type=checkbox]');
