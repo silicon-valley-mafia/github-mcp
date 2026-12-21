@@ -548,8 +548,8 @@ async function readBody(request) { try { const t = await readCapped(request.body
   }
 }
 
-async function connectionsView(env, clientKeys) {
-  const data = (await seedExistingKeys(env, clientKeys(env))).data;
+async function connectionsView(env, clientKeys, snapshot) {
+  const data = snapshot ?? (await seedExistingKeys(env, clientKeys(env))).data;
   const present = new Set();
   const rows = [];
   for (const k of clientKeys(env)) {
@@ -942,6 +942,27 @@ async function handleAdminLocked(request, env, path, deps) {
   if (timedAdminOn(env) && path === TIMED_GRANTS_PATH && request.method === "POST") return timedGrants(env, postBody);
   // 3e-3: the shadow's own feature switch (default off). Shadow only: no classic right is touched.
   if (timedAdminOn(env) && path === TIMED_FEATURE_PATH && request.method === "POST") return timedFeature(env, postBody);
+
+  if (path === "/admin/api/connection" && request.method === "GET") {
+    const query = new URL(request.url).searchParams;
+    const id = query.get("id");
+    // Reuse the classic projection, but never seed missing keys on a read.
+    const { rows, paused } = await connectionsView(env, clientKeys, await loadProfiles(env));
+    const summary = row => ({
+      id: row.id, present: row.present, oauth: !!row.oauth, stored: row.stored,
+      stopped: !!paused?.ids?.includes(row.id), last_used: row.idle?.last_used ?? null,
+      profile: { label: row.profile.label, tier: row.profile.tier, enabled: row.profile.enabled,
+        repos: row.profile.repos, expires_at: row.profile.expires_at }
+    });
+    if (id === null && query.get("list") === "1") return j({ rows: rows.map(summary) });
+    const row = rows.find(item => item.id === id);
+    if (!row) return j({ error: "Agent not found" }, 404);
+    // Old history records may carry unrecognized fields. Never spread them.
+    return j({ ...summary(row), profile: row.profile,
+      history: row.history.map(({ at, reason, profile }) => ({
+        at: typeof at === "string" ? at : null, reason: scrubEvent(reason || ""), profile: normalizeProfile(profile)
+      })) });
+  }
 
   if (path === "/admin/api/state" && request.method === "GET") {
     return j({
