@@ -26,6 +26,8 @@ test('A-01: mixed PR schema reads all files and resumes at page 3; only review t
   const first=await run({max_items:2});assert.deepEqual(first.items,files.slice(0,2));
   assert.deepEqual(first._auto_paging.next,{page:3,perPage:1});
   assert.deepEqual((await run(first._auto_paging.next)).items,['three']);
+  const over=parse(await autoPage({tool,args:{method:'get_files',perPage:3,all_pages:true},cfg:{timeMs:40000},maxChars:10000,call:async()=>reply(['a'.repeat(6000),'b'.repeat(6000)])}));
+  assert.equal(over._auto_paging.complete,false);assert.equal(over._auto_paging.items,0);assert.equal(over._auto_paging.next.page,1);
   const reviews={method:'get_review_comments'};
   const threads=await run(reviews,async a=>reply({threads:[a.after||'a'],pageInfo:{hasNextPage:!a.after,endCursor:a.after?null:'b'}}));
   assert.deepEqual(threads.threads,['a','b']);
@@ -80,6 +82,14 @@ test('A-03: malformed 200 and lost body after dispatch leave a tombstone on both
   assert.equal(sent,0);
 });
 
+test('A-02: same-key gateway error cannot dispatch push_files twice',async()=>{
+  let attempts=0;
+  const call=keyed({callOfficialImpl:async()=>{attempts++;return reply('failed to update reference: 502 Bad Gateway',true);}},'push_files');
+  assert.equal((await call())._meta.outcome_unknown,true);
+  assert.match((await call()).content[0].text,/IDEMPOTENCY_OUTCOME_UNKNOWN/);
+  assert.equal(attempts,1);
+});
+
 test('A-04: four peer strings cannot erase a failed operation, receipt or continuation',async()=>{
   const x='x'.repeat(12000), raw={a:x,b:x,c:x,d:x,failed:true,status:'failed',error:'disk',commit:'abc',receipt:{id:42},next_offset:900};
   const shaper=makeShaper({enabled:true,maxChars:10000});
@@ -122,13 +132,15 @@ test('A-06: wait_s=0 retains in-flight work through save cleanup, including fail
   for(const fail of [false,true]) {
     let release,started;
     const gate=new Promise(r=>{release=r;}), saving=new Promise(r=>{started=r;});
-    const hooks=makeMemoryGuard({env:{},read:()=>({rss:1,total:100}),onRestart:()=>{}});
+    let restarts=0;
+    const hooks=makeMemoryGuard({env:{MEM_RESTART_PCT:'90'},read:()=>({rss:99,total:100,heapUsed:99,heapLimit:100}),gc:()=>{},onRestart:()=>{restarts++;}});
     const api=makeUrlTools({dir,hooks,gh:async()=>{},lookup:async()=>[{address:'93.184.216.34',family:4}],fetchImpl:async()=>new Response('x'),
       commit:async()=>{started();await gate;if(fail)throw Error('write refused');return {commit:'ok'};}});
     t.after(api.close);
     const args={url:'https://example.org/a',mode:'save',owner:'fixture',repo:'files',branch:'main',path:'x',wait_s:0};
     const r=await api.tools.fetch_url(args);assert.equal(r.status,'running');assert.equal(hooks.stats().in_flight,1);
-    await saving;const drain=api.drain();assert.equal(api.pending()[0].outcome_unknown,true);
+    await saving;assert.equal(hooks.tick(),false);assert.equal(restarts,0);
+    const drain=api.drain();assert.equal(api.pending()[0].outcome_unknown,true);
     await assert.rejects(api.tools.fetch_url(args),/draining/);
     assert.equal((await api.tools.fetch_url({download_id:r.download_id,wait_s:0})).status,'running');
     release();await drain;assert.equal(hooks.stats().in_flight,0);assert.deepEqual(api.pending(),[]);

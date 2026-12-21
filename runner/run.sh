@@ -167,7 +167,7 @@ watch_gms() {
   if kill -0 "$GMS_PID" 2>/dev/null && [ ! -f "$GMS_WATCH_DIR/restart" ]; then return 0; fi
   log "official server degraded; restarting the binary only (no request replay)"
   rm -f "$GMS_WATCH_DIR/pid" "$GMS_WATCH_DIR/restart"
-  if kill -0 "$GMS_PID" 2>/dev/null; then
+  if kill -0 "$GMS_PID" 2>/dev/null && jobs -pr | grep -Fxq "$GMS_PID"; then
     kill -TERM "$GMS_PID" 2>/dev/null || true
     sleep 2
     if jobs -pr | grep -Fxq "$GMS_PID"; then kill -KILL "$GMS_PID" 2>/dev/null || true; fi

@@ -7,11 +7,11 @@ export function officialHealth({generation, probe, refresh, requestRestart, time
     busy=true;
     try {
       const pid=generation();
-      if (!pid) { degraded=true; return; }
+      if (!pid) throw Error('missing official generation');
       const list=await probe(AbortSignal.timeout(timeoutMs));
       if (!Array.isArray(list) || !list.length || list.some(t=>!t?.name)) throw Error('invalid tools/list');
       if (generation() !== pid) { degraded=true; return; }
-      if (current!==pid || degraded) refresh(list);
+      if (current!==pid || degraded) await refresh(list);
       current=pid; failures=0; degraded=false;
     } catch {
       degraded=true;
