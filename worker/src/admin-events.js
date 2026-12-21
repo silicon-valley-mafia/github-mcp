@@ -97,7 +97,7 @@ export const REDACTED = "[redacted]";
 const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
 const GH_TOKEN_RE = /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g;
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+\/=-]+/gi;
-const KEY_VALUE_RE = /\b([A-Za-z0-9_.-]*(?:password|passcode|secret|token|key))\s*=\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
+const KEY_VALUE_RE = /\b([A-Za-z0-9_.-]*(?:password|passcode|secret|token|key))=(?:"[^"]*"|'[^']*'|\S+)/gi;
 const MCP_TOKEN_RE = /\bgm[acrqk]\.[A-Za-z0-9._-]+/gi;
 const MCP_HEADER_RE = /\b(x-(?:runner|mcp)-key)\s*:\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
 // a runner's quick-tunnel address (whoever knows it can reach the runner) - any path after it goes too
