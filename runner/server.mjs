@@ -485,7 +485,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // run_id (#104): the Worker checks that GET /status through a Workers VPC binding reached THIS run.
   // version / started_at / max_minutes (#135): the admin page status panel shows them (no secrets).
   const startedAt = new Date().toISOString();
-  const extraStatus = () => ({ in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
+  let watchdog;
+  const extraStatus = () => ({ ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
     version: SERVER_VERSION, started_at: startedAt, max_minutes: Number(process.env.MAX_MINUTES) || null,
     ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}),
     ...(heartbeat ? { heartbeat: heartbeat.stats() } : {}), ...(liveLog ? { live_log: liveLog.stats() } : {}) });
@@ -497,6 +498,30 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge })
     : createHandler({ runnerKey, token, gmsUrl, tools, shapeResult: shaper.object, remote: shaper.remote(rem),
       callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge });
+  const watchDir = process.env.GMS_WATCH_DIR;
+  if (watchDir && gmsUrl === 'http://127.0.0.1:8082/' && !callOfficial) {
+    watchdog = officialHealth({
+      generation() {
+        const pid = Number(fs.readFileSync(`${watchDir}/pid`, 'utf8'));
+        if (!Number.isSafeInteger(pid) || pid <= 0) throw Error('missing official PID');
+        process.kill(pid, 0);
+        return pid;
+      },
+      async probe(signal) {
+        const once = makeCallOfficialOnce((url, opts) => fetch(url, {...opts, signal, redirect:'error'}));
+        const reply = await once(gmsUrl, token, {jsonrpc:'2.0', id:'local-health', method:'tools/list', params:{}});
+        if (reply.error || reply.id !== 'local-health') throw Error('invalid official probe');
+        return reply.result.tools;
+      },
+      refresh(list) {
+        // Refresh through the regular decorators, preserving hosted-only routes.
+        if (h.state.officialTools) h.state.officialTools = null;
+        h.refreshDiscovery();
+      },
+      requestRestart: () => fs.writeFileSync(`${watchDir}/restart`, 'restart')
+    });
+    setInterval(watchdog.tick, 20000).unref();
+  }
   return { ...h, http: withRedaction(h.http, red) };
 }
 

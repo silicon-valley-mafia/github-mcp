@@ -129,7 +129,9 @@ log "tools ready (github-mcp-server ${GMS_VER}, cloudflared ${CF_VER})"
 #    instead of opening an MCP Apps form (feature mcp_apps_disable_form_deferral); if this server version rejects
 #    the flag, start without it.
 export GITHUB_TOOLSETS="${GMS_TOOLSETS:-all}"
-gms_up() { for i in $(seq 1 30); do [ "$(curl -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:$GMS_PORT/" || true)" != "000" ] && return 0; sleep 1; done; return 1; }
+export GMS_WATCH_DIR=$(mktemp -d) || die "cannot prepare official supervisor"
+[ -d "$GMS_WATCH_DIR" ] || die "cannot prepare official supervisor"
+gms_up() { for i in $(seq 1 30); do [ "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$GMS_PORT/" || true)" != "000" ] && return 0; sleep 1; done; return 1; }
 # #83 item 33: also ifc_labels (result._meta.ifc integrity/confidentiality labels) unless IFC_LABELS=off.
 GMS_BASE_FEATURES="mcp_apps_disable_form_deferral"
 [ "$(printf '%s' "${IFC_LABELS:-}" | tr '[:upper:]' '[:lower:]')" = "off" ] || GMS_BASE_FEATURES="$GMS_BASE_FEATURES,ifc_labels"
@@ -143,7 +145,11 @@ start_gms() { # $1 = features ("" = none); 0 when the server answers
   fi
   GMS_PID=$!
   sleep 2
-  if kill -0 "$GMS_PID" 2>/dev/null && gms_up; then return 0; fi
+  if kill -0 "$GMS_PID" 2>/dev/null && gms_up; then
+    GMS_WORKING=$1
+    printf '%s\n' "$GMS_PID" > "$GMS_WATCH_DIR/pid.new" && mv "$GMS_WATCH_DIR/pid.new" "$GMS_WATCH_DIR/pid" || return 1
+    return 0
+  fi
   kill "$GMS_PID" 2>/dev/null || true
   return 1
 }
@@ -155,6 +161,22 @@ else
   log "official server did not start with the features flag; retrying without it"
   start_gms "" || { tail -c 400 gms.log; die "official server did not start"; }
 fi
+GMS_RESTARTS=0
+watch_gms() {
+  if kill -0 "$GMS_PID" 2>/dev/null && [ ! -f "$GMS_WATCH_DIR/restart" ]; then return 0; fi
+  log "official server degraded; restarting the binary only (no request replay)"
+  rm -f "$GMS_WATCH_DIR/pid" "$GMS_WATCH_DIR/restart"
+  if kill -0 "$GMS_PID" 2>/dev/null; then
+    kill -TERM "$GMS_PID" 2>/dev/null || true
+    sleep 2
+    kill -KILL "$GMS_PID" 2>/dev/null || true
+  fi
+  wait "$GMS_PID" 2>/dev/null || true
+  [ "$GMS_RESTARTS" -lt 5 ] || return 1
+  GMS_RESTARTS=$((GMS_RESTARTS + 1))
+  start_gms "$GMS_WORKING" || { log "official restart failed; will retry"; return 0; }
+  log "official binary restarted ($GMS_RESTARTS/5)"
+}
 log "official server toolsets: $GITHUB_TOOLSETS"
 # TODO 376b step 2: git sessions as a separate unprivileged user (runner/git-user.sh; GIT_SEPARATE_USER=off = off).
 # shellcheck source=runner/git-user.sh
@@ -376,7 +398,7 @@ reregister_if_dropped() {
   [ "$DROPPED" = 1 ] && [ "$HANDED" != 1 ] || return 0
   log "the Worker had no runner registered (it dropped this one); registering again"
   register_once
-  if [ "$code" = 200 ]; then REREGISTERED=$(( REREGISTERED + 1 )); log "registered again ($REREGISTERED so far)"; else log "registering again failed (HTTP $code)"; fi
+  if [ "$code" = 200 ]; then DROPPED=0; REREGISTERED=$(( REREGISTERED + 1 )); log "registered again ($REREGISTERED so far)"; else log "registering again failed (HTTP $code)"; fi
 }
 drain() {
   nap 30
@@ -410,6 +432,7 @@ while true; do
   nap 20
   LOOP=$(( LOOP + 1 ))
   if ! kill -0 "$CF_PID" 2>/dev/null; then log "ERROR: tunnel process ended"; STOP_RC=1; break; fi
+  watch_gms || { log "ERROR: official server restart limit exhausted"; STOP_RC=1; break; }
   status_check; SC=$?
   if [ "$SC" = 2 ]; then log "ERROR: runner server not answering ($MISSED status checks in a row)"; tail -c 400 agg.log | sed -E 's#https?://[^ ]+#<address>#g'; STOP_RC=1; break; fi
   if [ "$SC" = 1 ]; then log "runner server missed a status check ($MISSED of $STATUS_MISSES; a planned restart takes a few seconds); checking again in 20 s"; continue; fi

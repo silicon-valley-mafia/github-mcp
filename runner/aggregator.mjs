@@ -1605,6 +1605,9 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
 
   return {
     state,
+    refreshDiscovery() {
+      officialTools().catch(() => { state.officialTools = null; });
+    },
     async http(req, res) {
       const send = (status, obj) => {
         res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
