@@ -256,8 +256,8 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 | Per watched repo: 288 reads + 96 markers + 48 cron-cache reads + 4 cache refreshes in DO | 0 | 0 | 0 | 0 | 0 | 436 |
 | `registerDeferred` (writer routing off in this reference) | 0 | 0 | 0 | 0 | 0 | 0 |
 | Quota sampler, 48 opportunities inside existing cron | 0 | 0 | 0 | 0 | 0 | 0 |
-| **Planning subtotal** | **3,312** | **21,273** | **5** | **0** | **1** | **3,752** |
-| **Sustained saver cadence** | **2,352** | **11,673** | **5** | **0** | **1** | **3,752** |
+| **Planning subtotal** | **3,312** | **21,273** | **5** | **0** | **1** | **3,756** |
+| **Sustained saver cadence** | **2,352** | **11,673** | **5** | **0** | **1** | **3,756** |
 
 Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 scheduled. These are rates, not a forecast of 24 hours above 90%. Fixed writes fall from 393 to 5 (0.5% of 1,000), saving 388. `AUTH_GUARD` is required: `cron-state-v1` is a separate instance. Rerun and watch-list KV mirrors are written only for changed content, without timestamps; repo, cron and workflow markers are DO-only. Cold loads can read previous KV markers. Without the binding legacy local storage remains in KV.
 

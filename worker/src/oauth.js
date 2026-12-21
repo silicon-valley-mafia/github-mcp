@@ -709,7 +709,6 @@ export async function registerDeferred(env) {
   if (!hasWriter(env)) return;
   const scan=await deferredScan(env);
   if(!scan)return;
-  let pending=false;
   const cursorKey='policy_registration_cursor';
   const cursor=await env.STATE.get(cursorKey);
   const page = await env.STATE.list({prefix:pendingPrefix,limit:4,...(cursor?{cursor}:{})});
@@ -719,7 +718,9 @@ export async function registerDeferred(env) {
     if (!item || !/^[a-f0-9]{32}$/.test(item.gid) || await keyId(`oauth:${item.gid}`)!==conn) continue;
     const done = await withStateLock(env,e=>replayPolicy(e,async()=>{
       const grant = await currentGrant(e,item.gid);
-      if (!grant || grant.conn!==conn) return false;
+      // A revoked or not-yet-visible grant must never recreate a profile.
+      // Allow the post-notification retry and daily repair, not a hot list loop.
+      if (!grant || grant.conn!==conn) return null;
       const data = await loadForWrite(e);
       if (data.connections[conn]) return true;
       const label = String(grant.client_name || '').slice(0,120);
@@ -730,11 +731,11 @@ export async function registerDeferred(env) {
       await policyTxn(e,'sign-in',data);
       return true;
     }));
-    if (done) await env.STATE.delete(name); else pending=true;
+    if (done) await env.STATE.delete(name);
   }
   if (!page.list_complete && page.cursor) await env.STATE.put(cursorKey,page.cursor);
   else if (cursor) await env.STATE.delete(cursorKey);
-  await scan.ack(pending || !page.list_complete || !!cursor);
+  await scan.ack(!!(!page.list_complete && page.cursor));
 }
 
 export async function oauthSweep(env, now = Date.now()) {
