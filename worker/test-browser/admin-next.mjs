@@ -3,13 +3,57 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { startAdmin, CANARY, keysFixture, commandsFixture } from './click-all-server.mjs';
+import { startAdmin, CANARY, keysFixture, commandsFixture, moreFixture } from './click-all-server.mjs';
 import { routes } from '../admin-ui/src/core/router.js';
 
 const sizes = [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080],[2560,1440]];
 const controls = 'button,a[href],input,select,textarea,[tabindex="0"]';
 const out = process.env.OUT_DIR || 'admin-next-report';
 const report = [];
+const morePattern=/\/admin\/api\/(runner-settings|repos|state|listed|mode|timer|backups|session|status|home|tokens|quota-settings|stop-scope|codeguard)$/;
+async function stubMore(page,record) {
+  const answer=moreFixture();
+  await page.route(morePattern,r=>{
+    const req=r.request(),key=new URL(req.url()).pathname.split('/').pop();
+    const body=req.method()==='POST'?req.postDataJSON():null;
+    if(body)record.set(key+':'+(body.action||''),req.postDataBuffer());
+    if(key==='backups'&&body?.action==='save'&&body.name==='prior'&&!body.overwrite)
+      return r.fulfill({status:409,json:{exists:true,error:'Existing name'}});
+    return r.fulfill({json:answer(key,body)});
+  });
+}
+async function classicMore(context,base) {
+  const old=await context.newPage(), bodies=new Map();
+  old.setDefaultTimeout(8000);
+  old.on('dialog',d=>d.accept());
+  try {
+    await stubMore(old,bodies);
+    async function send(selector,path) {
+      const received=old.waitForResponse(r=>r.request().method()==='POST'&&r.url().endsWith('/admin/api/'+path));
+      await old.locator(selector).click();
+      await received;
+    }
+    await old.goto(base+'/admin/server');
+    await old.locator('[data-rs=QUEUE_SHARE_MAX]').fill('63');
+    await send('#rssave','runner-settings');
+    await send('#lnone','listed');
+    await old.locator('[data-rp=LOG_KEEP_REPO]').fill('example/logs');
+    await send('[data-rpsave=LOG_KEEP_REPO]','repos');
+    await send('#cfSave','quota-settings');
+    await old.goto(base+'/admin/maintenance');
+    await old.locator('#info').filter({hasText:'Login mode'}).waitFor({state:'attached'});
+    await old.locator('#mode').selectOption('either');
+    await send('#mset','mode');
+    await old.locator('#mins').fill('45');
+    await send('#tset','timer');
+    await old.locator('#bname').fill('sample');
+    await send('#bsave','backups');
+    await send('#bref','backups');
+    await send('[data-b=latest] [data-ba=preview]','backups');
+    await send('[data-b=latest] [data-ba=restore]','backups');
+    return bodies;
+  } finally {await old.close();}
+}
 async function stubCatalog(page, bodies, classic=false) {
   await page.route('**/admin/api/fullapp', route => {
     const req = route.request();
@@ -169,7 +213,7 @@ async function exercise(browser, width, height, colorScheme) {
   await stubCatalog(page,catalogBodies);
   page.on('pageerror', e => errors.push(e.name));
   page.on('request', req => {
-    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands)\.[a-f0-9]{20}\.js$/);
+    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands|server|signin|backups)\.[a-f0-9]{20}\.js$/);
     if (chunk) chunks.push(chunk[1]);
     if (/^\/admin\/(api|next-data)\//.test(new URL(req.url()).pathname)) api++;
   });
@@ -901,11 +945,121 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Confirm and continue'));
         await page.locator('dialog[open]').waitFor({state:'hidden'});
         await page.getByText('Request completed.',{exact:true}).nth(1).waitFor();
+        await page.route('**/admin/api/fullapp',r=>r.fulfill({status:403,json:{error:'Policy denied: token=CANARY_REFUSAL'}}),{times:1});
+        await click(button('Dry run GraphQL'));
+        await page.getByText(/Refused: Policy denied/).waitFor();
+        assert.ok(await button('Run GraphQL').isDisabled());
         assert.ok(!(await page.content()).includes('CANARY_'));
         assert.ok(chunks.includes('commands') && chunks.includes('keys'));
       }
+      if (id==='more') {
+        const reference=await classicMore(context,server.base);
+        const sent=new Map();
+        await stubMore(page,sent);
+        const control=name=>page.locator(`main [name="${name}"]`);
+        async function change(name,value) {
+          await click(control(name));
+          await control(name).fill(value);
+        }
+        async function review(label,save=true) {
+          await click(button(label));
+          await click(button(save?'Apply change':'Cancel review'));
+          await page.locator('dialog[open]').waitFor({state:'hidden'});
+        }
+        const match=key=>{
+          assert.ok(reference.has(key)&&sent.has(key),key);
+          assert.deepEqual(sent.get(key),reference.get(key));
+        };
+        assert.ok(!chunks.some(n=>['server','signin','backups'].includes(n)));
+        for(const [section,title] of [['server','Server settings'],['signin','Sign-in'],['backups','Backups']]) {
+          const before=chunks.length;
+          await click(page.getByRole('link',{name:title,exact:true}));
+          await page.waitForURL(current+'/'+section);
+          await page.getByRole('heading',{name:title,level:1}).waitFor();
+          if(section==='server') {
+            await click(page.locator('summary:text-is("Worker")'));
+            await change('QUEUE_SHARE_MAX','101');
+            await click(button('Review runner settings'));
+            await page.getByText(/QUEUE_SHARE_MAX: enter/).waitFor();
+            await change('QUEUE_SHARE_MAX','63');
+            await review('Review runner settings');
+            match('runner-settings:');
+            await click(button('Undo'));
+            await click(button('Apply change'));
+            await page.waitForFunction(()=>document.querySelector('[name=QUEUE_SHARE_MAX]')?.value==='50');
+            await click(control('read_file'));
+            await change('extras','search');
+            await review('Review tools',false);
+            await review('Use default tools',false);
+            await review('List none');
+            match('listed:');
+            await click(page.locator('summary:text-is("Runner logs")'));
+            await change('LOG_KEEP_REPO','example/logs');
+            await review('Review Runner logs');
+            match('repos:');
+            for(const name of ['cf_quota_saver','cf_quota_saver_percent','cf_quota_alert_percents'])await click(control(name));
+            await review('Review quota');
+            match('quota-settings:');
+            await change('code-spec','example/site:src');
+            await review('Review guarded paths',false);
+            await review('Reset guarded paths',false);
+            await review('Lock code');
+            await review('Unlock code',false);
+            await click(control('stop-code'));
+            await click(control('stop-commands'));
+            await review('Review stop scope');
+          } else if(section==='signin') {
+            await click(control('login-mode'));
+            await control('login-mode').selectOption('either');
+            await review('Review login mode');
+            match('mode:');
+            await change('timer-minutes','45');
+            await review('Review timer');
+            match('timer:');
+            await review('Remove timer',false);
+            await change('session-length','30');
+            await review('Review session length');
+            await click(button('Show secret'));
+            await click(button('Hide secret'));
+            await change('client-extra','a'.repeat(40));
+            await click(button('Review client secret'));
+            assert.equal(await control('client-extra').inputValue(),'');
+            assert.ok(!(await page.content()).includes('a'.repeat(40)));
+            await click(button('Cancel review'));
+            await review('Disable user sign-in',false);
+            await review('Remove example',false);
+          } else {
+            await change('save-name','sample');
+            await review('Save now');
+            match('backups:save');
+            await change('save-name','prior');
+            await review('Save now');
+            await review('Review overwrite of prior');
+            await review('Refresh list');
+            match('backups:refresh');
+            for(const part of ['profiles','settings','tokens','connect']) {
+              await click(control(part)); await click(control(part));
+            }
+            await review('Preview latest snapshot');
+            await review('Restore latest snapshot');
+            match('backups:preview');match('backups:restore');
+            for(const label of ['Restore previewed parts','Preview prior','Restore prior','Delete prior','Preview version aaaaaaaa','Restore version aaaaaaaa'])await review(label,false);
+            await click(button('Reload'));
+          }
+          assert.deepEqual(chunks.slice(before),[section]);
+          await scan(page);
+          assert.ok(!(await page.content()).includes('CANARY_'));
+          for(const anchor of await page.locator('main a:not([href="/admin/next/more"])').all()) {
+            await anchor.evaluate(a=>a.addEventListener('click',e=>e.preventDefault(),{once:true}));
+            await click(anchor);
+          }
+          await click(page.getByRole('link',{name:'Back to More'}));
+          await page.waitForURL(current);
+        }
+        await page.unroute(morePattern);
+      }
       if (classic && id !== 'home' && id !== 'agents') {
-        await click('main a');
+        await click(page.locator(`main a[href="${classic}"]`));
         await page.waitForURL(server.base + classic);
         await page.goto(current);
       }

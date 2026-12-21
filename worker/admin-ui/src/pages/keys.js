@@ -349,14 +349,15 @@ export function keysPage() {
     if (tab === 'Tokens') tokens(); else if (tab === 'Apps') apps(); else routing();
   }
   async function load() {
-    tab = 'Tokens';
+    const tabs = location.pathname.split('/')[4] === 'apps' ? ['Apps','Tokens','Routing'] : ['Tokens','Apps','Routing'];
+    tab = tabs[0];
     root.replaceChildren(element('p', 'Loading keys…', 'skeleton'));
     try {
       const [keys, state] = await Promise.all([request(keysPath), request('/admin/api/state')]);
       data = keys;
       rows = state.rows;
       if (!Array.isArray(rows)) throw new Error();
-      root.replaceChildren(segments('Keys', ['Tokens', 'Apps', 'Routing'], choice => {
+      root.replaceChildren(segments('Keys', tabs, choice => {
         if (tab === choice) return;
         tab = choice;
         draw();

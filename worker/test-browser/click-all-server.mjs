@@ -24,6 +24,35 @@ export function storageLock() {
   }})};
 }
 
+// Per-page state. All More writes stop here; no dispatch or user session changes.
+export function moreFixture() {
+  const queue={name:'QUEUE_SHARE_MAX',value:'50',default:50,lo:1,hi:100,scope:'worker',off_ok:false,unit:'%',help:'Maximum queue share'};
+  const backups={saves:[{name:'prior',connections:1,at:'2026-01-01'}],versions:[{sha:'a'.repeat(40),at:'2026-01-02',message:'fixture'}],
+    max_saves:50,parts:['profiles','settings','tokens','connect'],catalog_at:'2026-01-03',
+    preview:{from:'latest',at:'2026-01-02',parts:['settings'],diff:{settings:{changes:['QUEUE_SHARE_MAX: 50 → 40']}}}};
+  return (key,b)=>{
+    if(key==='runner-settings') {
+      if(!b)return {settings:[queue]};
+      queue.value=b.values.QUEUE_SHARE_MAX;
+      return {ok:true,values:b.values,variables:{QUEUE_SHARE_MAX:'updated'},applied_now:['QUEUE_SHARE_MAX']};
+    }
+    if(key==='backups') return {...backups,ok:true};
+    if(key==='mode')return {ok:true,mode:b.mode};
+    if(key==='timer')return {ok:true,expires_at:null};
+    if(key==='tokens') return keysFixture();
+    if(key==='session')return {minutes:b?.minutes||60,exp:Date.now()+3600000,now:Date.now()};
+    if(key==='listed')return {ok:true,value:b.value,names:[]};
+    if(key==='repos')return b?{ok:true,variables:{LOG_KEEP_REPO:'updated'}}:{choices:['example/logs'],audit_secret:[],settings:[
+      {name:'LOG_KEEP_REPO',value:'',label:'Runner logs',help:'Private target',off:true}]};
+    if(key==='status')return {status:{runner:'off'},alerts:[],code_guard:{spec:'example/site:src',lock:false},quotaSettings:{override:'off',saverPercent:90,alertPercents:[50,80]}};
+    if(key==='codeguard')return {ok:true,code_guard:{spec:b.spec||'example/site:src',lock:b.action==='lock'}};
+    if(key==='quota-settings'||key==='stop-scope')return {ok:true};
+    if(key==='home')return {scope:{commands:false,code:false}};
+    if(key==='state')return {listed:{value:'',defaults:['read_file'],names:['read_file']},default_tier:'read-only',profiles_enforced:true,
+      rows:[],tiers:['read-only'],log:[],mode:'both',mode_source:'page',master_password_set:true};
+    throw new Error('Unstubbed More action');
+  };
+}
 export function commandsFixture(body) {
   if (!body) return {cfg:{on:false,app:'fixture'},count:3,risks:{1:1,2:2},apps:['fixture'],
     permissions:[{kind:'R',key:'issues',title:'Issues'}],
