@@ -41,6 +41,7 @@ async function classicCatalog(context, base) {
     await classic.locator('#farows').getByText('list-issues',{exact:true}).waitFor();
     await classic.locator('[data-fu="list-issues"]').click();
     await classic.locator('[data-pp="owner"]').fill('example');
+    await classic.locator('[data-fqf="page"]').evaluate(node => node.closest('details').open = true);
     await classic.locator('[data-fqf="page"]').fill('2');
     await classic.locator('[data-fbf="active"]').selectOption('true');
     await classic.locator('#faracc').fill('example');
