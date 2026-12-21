@@ -1,3 +1,4 @@
+import { withModePreserve } from './filemode.mjs';
 // custom GitHub MCP - download_folder (TODO-6 #101, owner asked 2026-12-02): a whole folder (sub-folders + files) in ONE
 // call. The runner downloads the repository archive of one commit once (1 API call), keeps only `path/**` (optionally
 // filtered by include / exclude globs) and returns it as:
@@ -230,8 +231,11 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const t = now();
     for (const [k, v] of cache) if (t - v.at >= CACHE_TTL_MS) cache.delete(k);
     if ((result.total || 0) > CACHE_MAX_BYTES) return; // too big to keep: the next slice reads it again
-    cache.set(key, { at: t, result });
-    const bytes = () => [...cache.values()].reduce((n, v) => n + (v.result.total || 0), 0);
+    trimCache();
+  }
+  const cacheBytes = () => [...cache.values()].reduce((n,v)=>n+(v.result.total||0)+(v.result.zip?.length||0),0);
+  function trimCache() {
+    while (cache.size > CACHE_MAX || cacheBytes() > CACHE_MAX_BYTES) cache.delete(cache.keys().next().value);
     while (cache.size > CACHE_MAX || (cache.size > 1 && bytes() > CACHE_MAX_BYTES)) cache.delete(cache.keys().next().value);
   }
   async function collect(a, commit, folder) {
@@ -323,6 +327,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
         name: f.path, data: f.data, unixMode: f.mode === "120000" ? 0o120777 : f.mode === "100755" ? 0o100755 : 0o100644,
       })));
       res.zipSha = sha256(res.zip);
+      trimCache();
     }
     return res.zip;
   }
@@ -395,7 +400,7 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     if (a.save_to) {
       const t = a.save_to;
       if (zip.length > LIMITS.saveZip) throw new Error(`zip is ${zip.length} bytes, over GitHub's 100 MB file limit; narrow the folder or fetch it in slices`);
-      const r = await commitChanges(gh, {
+      const r = await commitChanges(withModePreserve(gh), {
         owner: t.owner, repo: t.repo, branch: t.branch,
         message: t.message || `download_folder ${a.owner}/${a.repo}:${folder || "/"} @ ${commit.slice(0, 8)}`,
         build: async (head) => {
@@ -414,12 +419,11 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     const off = intArg(a.offset, 0, 0, Number.MAX_SAFE_INTEGER, "offset");
     const want = a.length === undefined ? maxInline : intArg(a.length, 0, 0, Number.MAX_SAFE_INTEGER, "length");
     const start = Math.min(off, zip.length);
-    const slice = zip.subarray(start, Math.min(zip.length, start + want));
+    const slice = zip.subarray(start, Math.min(zip.length, start + Math.min(want,maxInline)));
     const out = { ...base, zip: zipInfo, manifest_offset: mo, manifest, manifest_next_offset: manNext,
       slice: { offset: start, length: slice.length, sha256: sha256(slice) } };
     if (off > 0 && off >= zip.length) out.offset_note = `offset ${off} is past the end of the zip (${zip.length} bytes); nothing returned - start at 0`;
-    if (slice.length > maxInline) out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; ask for a smaller length`;
-    else out.content_base64 = slice.toString("base64");
+    out.content_base64 = slice.toString('base64');
     // agent review 2026-12-13: length 0 (or max_inline_bytes 0 without length) gave an empty slice with next_offset
     // unchanged, so a client following next_offset looped forever. A continuation must always move forward.
     out.next_offset = !out.content_note && slice.length > 0 && start + slice.length < zip.length ? start + slice.length : null;
@@ -430,5 +434,5 @@ export function makeFolderTools({ gh, now = () => Date.now() }) {
     return out;
   }
 
-  return { tools: { download_folder }, stats: () => ({ ...stats, cached: cache.size }) };
+  return { tools: { download_folder }, stats: () => ({ ...stats, cached: cache.size, cached_bytes: cacheBytes() }) };
 }
