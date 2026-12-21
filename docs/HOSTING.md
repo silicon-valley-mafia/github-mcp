@@ -241,17 +241,45 @@ The existing Worker GitHub identity needs Variables read on the deployment repo 
 
 `CF_QUOTA_SAVER=on` (repository variable; deploy to apply, **off by default**) activates only for today's measured Worker requests ≥90,000, with sample age ≤60 minutes. The signal travels on existing authenticated polls. It slows normal replacement checks from 60 to 180 seconds, audit heartbeats from every 5 to every 15 minutes by default, and skips alternate healthy periodic storage checks. Initial checks, explicit checks, pending recovery, warnings, handovers, local supervision, token removals and installation approval polling keep their normal cadence. The runner timer hint expires within 180 seconds or at UTC midnight; the health loop refreshes on its next check. No user tool requests are blocked by saver mode.
 
+### KV get inventory by request (2026-12-21)
+
+Counts are namespace `get` operations, not internal Durable Object (DO) storage reads. Cold means all isolate entries expired, not a missing runner. Warm means the next request in the same isolate, within 15 seconds. The examples use a seeded classic profile, a static client key, full listing without App commands, a live runner and no faults. `worker/test/kv-read-diet.test.mjs` counts the real fetch path with synthetic KV and a stub runner, draining `waitUntil`. The control clears only the two new projections, retaining the previous settings and runner caches. These are expected counts, not account analytics.
+
+| Request | KV keys (one get each unless stated) | Before cold / warm | After cold / warm |
+|---|---|---:|---:|
+| `tools/call` forwarded | `settings`, `profiles` (includes policy and code guard), `runner` or `runner_b` | 3 / 1 | 3 / 0 |
+| `tools/list`, `github_tools` and prefix find/schema | `settings`, `profiles`, `tools` | 3 / 2 | 3 / 0 |
+| `initialize`, including background warm-up | `settings`, `runner` | 2 / 0 | 2 / 0 |
+| `ping` | `settings` | 1 / 0 | 1 / 0 |
+| Runner replacement poll | formerly detailed health; now `runner` or `runner_b` only | 10 / 9 | 1 / 1 |
+| `/runner/tokens`, `/runner/connect` | previously `settings` too; always read `extra_tokens` or `connect_app` | 2 / 1 | 1 / 1 |
+| `/runner/tokens/status`, `/runner/connect/status` | previously `settings`; writes existing status on accepted report | 1 / 0 | 0 / 0 |
+| `/runner/storage`, `/runner/storage/drill`, `/runner/task` | `settings`; coordination and task store are DO operations | 1 / 0 | 1 / 0 |
+| Detailed `/health` without poll header | `settings` overlay plus `runner`, `waking`, `tools`, `settings`, `runner_b`, `waking_b`, `branch_lock_open`, `last_wake`, `last_wake_b` | 10 / 9 | 10 / 9 |
+
+Ten same-isolate calls starting cold inside 15 s: **12 → 3** gets for `tools/call`, **21 → 3** for `tools/list`, **2 → 2** for `initialize`. A cold-only workload gets no MCP cache savings. The independent 60-second heartbeat and token poll save **14,400** budgeted gets/day for one continuously occupied slot (21,273 → 6,873 total recurring reads). No new inbound requests or KV writes. Existing runners without `X-Runner-Poll` still get full health; older Workers ignore the header.
+
+**Conditional gets.** Add one `oauth_grant:<gid>` per OAuth grant-existence miss (unchanged 5 s; no new token cache). A profile-disabled owner skips `profiles`; first-time seeding adds a writer read. A refusal before routing skips the runner unless a queued audit needs it. `full_app_cfg` stays fresh on visibility and authorization checks; add one `extra_tokens` when the selected App is enabled. A permitted App call checks again before forwarding, up to 2 of each. Missing catalogs can warm the runner. `wake_runner` forces a slot read. Each fresh wait, forget, restore or settlement check can read its slot once; wake planning can read `waking[_b]`, `last_reg[_b]` and the slot. A failed branch-lock diagnostic may read `branch_lock_open` once. Anonymous health: both slots plus one waking key per absent slot (2–4), cached for 10 s, plus settings.
+
+For routes below add `settings` once on a 30 s miss. Each conditional term is per execution, not a daily total.
+
+- `/runner/register`: 0 without tools, 1 `tools` comparison for A; B checks existence then compares only if empty (1–2). Completed retry in WakeLock: 0. No claim or duplicate plus retry ID: one slot read; repair can add `last_reg[_b]` and `waking[_b]`. `/runner/unregister`: one slot, or one waking marker for a failed start. A storage commit/failure can add both slots for refresh and `admin` for the event.
+- Admin: one `admin` session lookup unless served by the locked guard copy. Add 0–1 `runner` for usage/live panels; status adds the 9 detailed-health keys above, `extra_tokens`, `extra_tokens_status`, `profiles`, one `oauth_grant:<gid>` per indexed OAuth row, and `rerun_dropped` on a cold DO marker. Connections use the same profile and grant terms. Suggestions add `tools` and `extra_tokens`; token and Connect views read their config and status pair each; App panel reads `full_app_cfg`. Events use `events_cfg` on queue bootstrap. Settings saves read `settings` and `admin`; snapshot handling can read `profiles_snapshot`. Backup/export reads `profiles`, `settings`, `full_app_cfg`, `extra_tokens`, `connect_app` and backup configuration as applicable. Profile writes, admin edits, imports and restores deliberately bypass hot authorization entries.
+- Five-minute cron: `admin`, `admin_cleanup`, `profiles_snapshot`, `oauth_sweep_at` (4); reserve `housekeeping_backstop` and `schedule_backstop:<file>` for `e2e.yml`, `platform-e2e.yml`, `token-expiry.yml` (4). Timed mirror adds `profiles`, `timed_recon_oauth_pending`, `timed_recon_oauth`, `timed_recon_deletes` (4). With one cold settings read this is **13** before conditional work. Event replay adds `admin` every 15 min and `events_cfg` on bootstrap. Cold marker migration can read `rerun_dropped` and `schedule_watch:list`; watch repo and workflow markers are DO-only. OAuth sweep adds `profiles`, indexed grant lookups and fresh profile checks when due; approved-client seeding adds one read per grant scanned. Optional policy copy adds `profiles`; deferred repair adds `policy_registration_cursor`, one get per pending entry plus its referenced grant and writer reads. The quota sampler uses GitHub and DO, not KV.
+
+**Visibility and safety.** Only wrapped classic policy reads with AuthGuard use the 30 s projection. A successful policy transaction immediately replaces the local projection; registration primes the tool hash and an admin save primes runtime settings. A late read cannot replace a newer save. Other isolates refresh on first use after the 30 s TTL. Each policy miss checks the existing recent guard document (`updated_at`); each settings miss checks `cron-state-v1` for the validated switches saved by the admin (one DO read each; one DO update per settings save). Recent copies bridge KV lag for 120 s. Without the guard, on outage, or for oversized copies, underlying KV propagation can take longer. Routed Book writers, locked reads and unguarded profiles use the original fresh path. Authorization, expiry, limits and filtering still run per request. Neither secrets nor grant documents enter these caches. Only catalog metadata uses KV `cacheTtl:30`; a KV edge hit still counts as a get and metadata visibility also depends on propagation. Runner routing retains its existing 15 s generation-aware memo; replacement polls always bypass it.
+
 ### Planning inventory (2026-12-21)
 
-Reference model, not a live meter: one continuously occupied slot (24 runner-hours), one watched repo, enabled OAuth with one established idle KV grant, no legacy rows, one timed mirror seed batch, warm markers and a healthy ordinary weekday. No optional Connect, PC, pending grants, retries or user activity. Budget one settings lookup per incoming request even though the 30-second cache can save reads. Backstop reads reserve four keys/tick even before due. Count scheduled invocations separately from inbound HTTP, as a conservative allowance. DO means requests, not SQL rows.
+Reference model, not a live meter: one continuously occupied slot (24 runner-hours), one watched repo, enabled OAuth with one established idle KV grant, no legacy rows, one timed mirror seed batch, warm markers and a healthy ordinary weekday. No optional Connect, PC, pending grants, retries or user activity. Budget one settings lookup and one cron-state read per settings-dependent invocation even though the 30-second cache can save both. Backstop reads reserve four keys/tick even before due. Count scheduled invocations separately from inbound HTTP, as a conservative allowance. DO means requests, not SQL rows.
 
 | Recurring source per UTC day | Worker | KV reads | KV writes | KV deletes | KV lists | DO requests |
 |---|---:|---:|---:|---:|---:|---:|
-| `run.sh` authenticated health every 60 s: 7 state keys + 2 wake keys + settings | 1,440 | 14,400 | 0 | 0 | 0 | 0 |
-| `/runner/tokens` every minute: settings + extra tokens | 1,440 | 2,880 | 0 | 0 | 0 | 0 |
-| `/runner/storage` 10-minute view refresh under sustained writes | 144 | 144 | 0 | 0 | 0 | 144 |
+| `run.sh` authenticated health every 60 s: one uncached slot, formerly 14,400 reads | 1,440 | 1,440 | 0 | 0 | 0 | 0 |
+| `/runner/tokens` every minute: fresh extra tokens only | 1,440 | 1,440 | 0 | 0 | 0 | 0 |
+| `/runner/storage` 10-minute view refresh under sustained writes, including settings | 144 | 144 | 0 | 0 | 0 | 288 |
 | Local 20 s status, 10 s memory, 288 audit heartbeats, 48 log tails (storage reads above) | 0 | 0 | 0 | 0 | 0 | 0 |
-| Existing 5-minute cron, settings | 288 | 288 | 0 | 0 | 0 | 0 |
+| Existing 5-minute cron, settings and revision check | 288 | 288 | 0 | 0 | 0 | 288 |
 | Admin, cleanup marker and snapshot marker (3/tick) | 0 | 864 | 0 | 0 | 0 | 0 |
 | Events due each tick, admin replay read every 15 min | 0 | 96 | 0 | 0 | 0 | 288 |
 | Storage recovery inspect | 0 | 0 | 0 | 0 | 0 | 288 |
@@ -263,9 +291,9 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 | Schedule watch list: 288 reads + 144 timed updates in DO | 0 | 0 | 0 | 0 | 0 | 432 |
 | Per watched repo: 288 reads + 96 markers + 48 cron-cache reads + 4 cache refreshes in DO | 0 | 0 | 0 | 0 | 0 | 436 |
 | `registerDeferred` (writer routing off in this reference) | 0 | 0 | 0 | 0 | 0 | 0 |
-| Quota sampler, 48 opportunities inside existing cron | 0 | 0 | 0 | 0 | 0 | 0 |
-| **Planning subtotal** | **3,312** | **21,273** | **5** | **0** | **1** | **3,752** |
-| **Sustained saver cadence** | **2,352** | **11,673** | **5** | **0** | **1** | **3,752** |
+| Quota sampler, 48 opportunities inside existing cron, read and record outcome | 0 | 0 | 0 | 0 | 0 | 96 |
+| **Planning subtotal** | **3,312** | **6,873** | **5** | **0** | **1** | **4,280** |
+| **Sustained saver cadence** | **2,352** | **5,913** | **5** | **0** | **1** | **4,280** |
 
 Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 scheduled. These are rates, not a forecast of 24 hours above 90%. Fixed writes fall from 393 to 5 (0.5% of 1,000), saving 388. `AUTH_GUARD` is required: `cron-state-v1` is a separate instance. Rerun and watch-list KV mirrors are written only for changed content, without timestamps; repo, cron and workflow markers are DO-only. Cold loads can read previous KV markers. Without the binding legacy local storage remains in KV.
 
@@ -273,12 +301,12 @@ Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 sche
 
 | Conditional workload (add to subtotal) | Worker | KV reads | KV writes | KV deletes | KV lists | DO requests |
 |---|---:|---:|---:|---:|---:|---:|
-| Connect approval polling per enabled 24 h | 1,440 | 2,880 | 0 | 0 | 0 | 0 |
-| Token or Connect status per accepted changed report | 1 | 1 | **1** | 0 | 0 | 0 |
+| Connect approval polling per enabled 24 h | 1,440 | 1,440 | 0 | 0 | 0 | 0 |
+| Token or Connect status per accepted changed report | 1 | 0 | **1** | 0 | 0 | 0 |
 | Register + unregister per clean lifecycle (plus startup health and repair) | 2 | budget 6 | 2–3 | 2 | 0 | budget 2 |
 | Wake per dispatch; handover checks at 3/min while active | 1 | budget 5 | up to 2 | 0 | 0 | budget 2 |
 | Storage watch first after 2 min, then 360 min, per uncached check | 1 | 1 | 0 | 0 | 0 | 1 |
-| Warm tool request, settings/profile/runner; add branch lock acquire/release on guarded writes | 1 | budget 3 | **0 unconditional** | 0 | 0 | 0 or 2 |
+| Ordinary tool request, warm to cold; add 2 DO calls on guarded writes | 1 | 0–3 | **0 unconditional** | 0 | 0 | 0–2 |
 | Bearer cache miss on existing grant | 0 | 1 | 0 | 0 | 0 | 0 |
 | OAuth hourly refresh per active connection (3,600 s lifetime) | 24 | budget 72 | **24** | 0 | 0 | 48 |
 | Grant issuance (grant put only; exclude approval and policy changes) | 0 extra | up to 1 | 1 | 0 | 0 | 0 |
