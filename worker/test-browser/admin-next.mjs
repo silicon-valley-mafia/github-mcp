@@ -368,7 +368,7 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Previous'));
         await click(button('Next'));
         await inspect(setup);
-        for (const choice of ['full','read-write','read-only']) await click(button(choice));
+        for (const choice of ['full','read-write','read-only']) await click(setup.locator(`button:text-is("${choice}")`));
         await click(button('Next'));
         await fill(setup,'repos','org/one');
         await inspect(setup);
@@ -378,7 +378,7 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Add typed label'));
         await click(button('Next'));
         await inspect(setup);
-        for (const identity of ['user','reserve','auto']) await click(button(identity));
+        for (const identity of ['user','reserve','auto']) await click(setup.locator(`button:text-is("${identity}")`));
         await fill(setup,'extra_tokens','none');
         await fill(setup,'token_access','main');
         await click(button('Review setup'));
@@ -403,6 +403,7 @@ async function exercise(browser, width, height, colorScheme) {
         await fill(editor,'repos','org/two');
         await click(button('Add typed label'));
         await click(button('Remove org/two'));
+        await click(editor.locator('button:text-is("auto")'));
         await fill(editor,'full_app','5');
         await click(button('Review and save'));
         await button('Save changes').waitFor();
