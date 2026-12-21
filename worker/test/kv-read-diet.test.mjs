@@ -207,3 +207,65 @@ test('KV: unchanged text parses once across refills; 10 requests spaced 1 s apar
   assert.deepEqual(f.reads,['settings','profiles','tools','profiles']);assert.equal(parsed,1);
   assert.equal(f.objects.filter(x=>x==='doc_get').length,2);
 });
+
+test('KV: admin saver controls both runner hints without a settings KV read',async t=>{
+  const f=await rig(t);
+  const {quotaStatus}=await import('../src/cf-quota.js');
+  const {recentSettings}=await import('../src/cron-state.js');
+  const now=Date.parse('2026-12-21T12:00:00Z');
+  t.mock.method(Date,'now',()=>now);
+  Object.assign(f.env,{CF_ANALYTICS_TOKEN:'fixture',MCP_GH_PAT:'fixture'});
+  const headers={'x-runner-key':f.env.RUNNER_KEY};
+  for(const [mode,workers] of [['on',75000],['off',95000]]){
+    f.env.CF_ANALYTICS_ACCOUNT='fixture-'+mode;
+    if(mode==='off')f.env.CF_QUOTA_SAVER='on';
+    const values={cf_quota_saver:mode,cf_quota_saver_percent:'75'};
+    // Cold isolate, beyond the general 120 s propagation window.
+    await recentSettings(f.env,{updated_at:new Date(now-180000).toISOString(),values});
+    const snapshot={days:[{date:'2026-12-21',at:now,used:{workers}}]};
+    await quotaStatus(f.env,now,async url=>{
+      if(url.endsWith('/LOG_KEEP_REPO'))return Response.json({value:'test/logs'});
+      if(url.endsWith('/test/logs'))return Response.json({private:true,visibility:'private',full_name:'test/logs'});
+      return Response.json({type:'file',sha:'fixture',content:btoa(JSON.stringify(snapshot))});
+    });
+    _resetSettings();f.reads.length=0;
+    const poll=await f.run('/health',{headers:{...headers,'x-runner-poll':'runner'}});
+    assert.equal(poll.cf_quota_saver,mode==='on'?true:undefined);
+    assert.deepEqual(f.reads,['runner']);
+    f.reads.length=0;
+    const tokens=await worker.fetch(new Request('https://test.workers.dev/runner/tokens',{headers}),f.env,{waitUntil(){}});
+    assert.equal(tokens.status,200);
+    assert.equal(tokens.headers.get('x-cf-quota-saver'),mode==='on'?'on':null);
+    assert.deepEqual(f.reads,['extra_tokens']);
+  }
+});
+
+test('KV: a hanging guard that ignores cancellation falls back at the 1500 ms deadline',async t=>{
+  const f=await rig(t), deadline=new AbortController();
+  const timeout=t.mock.method(AbortSignal,'timeout',()=>deadline.signal);
+  const get=f.env.AUTH_GUARD.get;
+  f.env.AUTH_GUARD.get=()=>({fetch:()=>new Promise(()=>{})});
+  const read=()=>loadProfilesForCall(wrapState(f.env),f.id);
+  let settled=false;
+  const pending=read().finally(()=>{settled=true;});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(settled,false);
+  assert.deepEqual(timeout.mock.calls[0].arguments,[1500]);
+  deadline.abort();
+  assert.equal((await pending).connections[f.id].enabled,true);
+  timeout.mock.restore();f.env.AUTH_GUARD.get=get;
+  await read();assert.deepEqual(f.objects,['doc_get']);
+  assert.deepEqual(f.reads,['profiles','profiles']);
+});
+
+test('KV: pending profiles return plain JSON 503 for file links and wake',async t=>{
+  const f=await rig(t),get=f.env.STATE.get;
+  f.env.STATE.get=async(k,o)=>{if(k==='profiles')throw Error('offline');return get(k,o);};
+  const headers={authorization:'Bearer '+f.env.MCP_KEY};
+  for(const [path,method] of [['/mcp/files/d/fixture','GET'],['/wake','POST']]){
+    const r=await worker.fetch(new Request('https://test.workers.dev'+path,{method,headers}),f.env,{waitUntil(){}});
+    assert.equal(r.status,503);
+    assert.deepEqual(await r.json(),{error:'Profile synchronization pending; retry shortly.'});
+  }
+  assert.equal(f.forwards(),0);
+});
