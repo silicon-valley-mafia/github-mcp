@@ -45,7 +45,7 @@ function tracker() {
 test("config: off by default; numbers validated with safe fallbacks", () => {
   assert.equal(queueConfig({}).enabled, false);
   assert.deepEqual(queueConfig({ QUEUE: "ON", QUEUE_CONCURRENCY: "2", QUEUE_MAX_PENDING: "5", QUEUE_MAX_WAIT_MS: "1000" }),
-    { enabled: true, branchLock: true, mode: "queue", concurrency: 2, maxPending: 5, maxWaitMs: 1000 });
+    { enabled: true, branchLock: true, mode: "queue", concurrency: 2, maxPending: 5, shareMax: 50, maxWaitMs: 1000 });
   const bad = queueConfig({ QUEUE: "on", QUEUE_CONCURRENCY: "0", QUEUE_MAX_WAIT_MS: "999999" });
   assert.equal(bad.concurrency, 4);
   assert.equal(bad.maxWaitMs, 60000);
@@ -53,7 +53,7 @@ test("config: off by default; numbers validated with safe fallbacks", () => {
 
 test("config: unset workflow variables arrive as empty strings -> defaults (live bug 2026-12-01: '' became maxPending 0)", () => {
   const c = queueConfig({ QUEUE: "on", QUEUE_CONCURRENCY: "", QUEUE_MAX_PENDING: "", QUEUE_MAX_WAIT_MS: "  " });
-  assert.deepEqual(c, { enabled: true, branchLock: true, mode: "queue", concurrency: 4, maxPending: 100, maxWaitMs: 60000 });
+  assert.deepEqual(c, { enabled: true, branchLock: true, mode: "queue", concurrency: 4, maxPending: 100, shareMax: 50, maxWaitMs: 60000 });
   assert.equal(queueConfig({ QUEUE: "on", QUEUE_MAX_PENDING: "0" }).maxPending, 0, "an explicit 0 is still allowed");
 });
 
