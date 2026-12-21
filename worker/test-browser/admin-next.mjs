@@ -558,7 +558,7 @@ async function exercise(browser, width, height, colorScheme) {
         await replacement.fill('CANARY_NEW_KEY');
         await click(button('Review and save'));
         await page.getByText('Replace token: sample',{exact:true}).waitFor();
-        assert.equal(await page.locator('dialog input').count(),0);
+        await page.locator('dialog input').waitFor({state:'detached'});
         await checkKeys();
         await click(button('Save change'));
         await page.getByText(/Expires: 2030-01-01/).waitFor();

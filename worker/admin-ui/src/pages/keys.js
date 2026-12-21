@@ -42,7 +42,7 @@ export function keyAgents(token, rows, groups) {
   }).map(row => row.profile.label ? row.profile.label + ' (' + row.id + ')' : row.id);
 }
 
-function keyInput(parent, title, initial = '', choices) {
+function fieldFor(parent, title, initial = '', choices) {
   const label = element('label', title);
   const input = element(Array.isArray(choices) ? 'select' : choices === 'lines' ? 'textarea' : 'input');
   if (Array.isArray(choices)) for (const item of choices) input.append(element('option', item));
@@ -81,10 +81,10 @@ export function keysPage() {
           const { name, account, expires } = result.replaced;
           data.tokens = data.tokens.map(t => t.name === name ? { ...t, account, expires } : t);
         } else data = { ...result, runner: data.runner };
-        renderKeys();
-        notice.replaceChildren(reverse ? undoToast('Saved.', () => review('Undo ' + title, 'Restore the previous settings.', reverse)) : element('p', 'Saved.'));
+        draw();
+        notice.replaceChildren(reverse ? undoToast('Saved.', () => review('Undo ' + title, 'Restore prior settings.', reverse)) : element('p', 'Saved.'));
       } catch (error) {
-        notice.textContent = error.message === '409' ? 'Conflict. Check the existing name before saving.' : 'Save not confirmed. Refresh to check before trying again.';
+        notice.textContent = error.message === '409' ? 'Name conflict.' : 'Save unconfirmed. Refresh before retrying.';
       } finally {
         sheet.close();
       }
@@ -95,8 +95,8 @@ export function keysPage() {
   }
   function tokens() {
     const add = card('New personal access token');
-    const name = keyInput(add, 'Token name');
-    const secret = keyInput(add, 'New token value');
+    const name = fieldFor(add, 'Token name');
+    const secret = fieldFor(add, 'New token value');
     secret.type = 'password';
     secret.autocomplete = 'off';
     const show = action('Show token', () => {
@@ -104,18 +104,18 @@ export function keysPage() {
       show.textContent = secret.type === 'password' ? 'Show token' : 'Hide token';
     });
     add.append(show);
-    const pref = keyInput(add, 'New preference', 'default', preferences);
+    const pref = fieldFor(add, 'New preference', 'default', preferences);
     add.append(action('Add token', () => {
       const body = keyBody('add', { name: name.value, token: secret.value, prefer: pref.value });
       secret.value = '';
       secret.type = 'password';
       show.textContent = 'Show token';
       if (!body.name || !body.token || body.name === body.token || /^(gh[pousr]_|github_pat_)/i.test(body.name)) {
-        notice.textContent = 'Enter a name and a separate token value.';
+        notice.textContent = 'Check name and token.';
         return;
       }
       if (data.tokens.some(t => t.name === body.name.toLowerCase())) {
-        notice.textContent = 'Name already in use. Choose Replace token on the existing personal token.';
+        notice.textContent = 'Name taken. Use Replace token for a PAT.';
         return;
       }
       review('Add ' + body.name, 'Full class, unrestricted scope. Preference: ' + body.prefer + '. ' + impact({ name: body.name.toLowerCase(), use: 'full' }), body);
@@ -130,14 +130,14 @@ export function keysPage() {
       box.append(action('Replace token', () => {
         const sheet = agentSheet('Replace token');
         sheet.append(element('p', name + ' · ' + (token.account || 'Unknown account')), element('p', impact(token)));
-        const value = keyInput(sheet, 'Replacement value');
+        const value = fieldFor(sheet, 'Replacement value');
         value.type = 'password';
         value.autocomplete = 'off';
         const proceed = action('Review and save', () => {
           const body = keyBody('replace', { name, token: value.value });
           value.value = '';
           sheet.close();
-          review('Replace token: ' + name, impact(token) + '\nOnly a token from the same GitHub account is accepted. Name, class, scope and routing stay unchanged. This cannot be undone.', body);
+          review('Replace token: ' + name, impact(token) + '\nSame account only. Name, class, scope and routing stay. No undo.', body);
         });
         proceed.disabled = true;
         value.oninput = () => { proceed.disabled = !value.value.trim(); };
@@ -145,11 +145,11 @@ export function keysPage() {
         sheet.append(action('Cancel replacement', () => sheet.close()), proceed);
         value.focus();
       }));
-      const prefer = keyInput(box, 'Preference for ' + name, token.prefer, preferences);
+      const prefer = fieldFor(box, 'Preference for ' + name, token.prefer, preferences);
       box.append(action('Save preference', () => review('Preference for ' + name, token.prefer + ' → ' + prefer.value, keyBody('prefer', { name, prefer: prefer.value }), keyBody('prefer', token))));
-      const use = keyInput(box, 'Class for ' + name, token.use, ['full', 'read', 'off']);
-      const limit = keyInput(box, 'Owner or repository scope for ' + name, scope);
-      box.append(action('Save scope and class', () => review('Access for ' + name, token.use + ' / ' + (scope || 'all') + ' → ' + use.value + ' / ' + (limit.value || 'all') + '\nBefore: ' + impact(token) + '\nAfter: ' + impact({ name, use: use.value }), keyBody('class', { name, use: use.value, scope: limit.value }), keyBody('class', { name, use: token.use, scope }))), action('Remove token', () => review('Remove ' + name, 'These profiles may lose access. This cannot be undone. ' + impact(token), keyBody('remove', token))));
+      const use = fieldFor(box, 'Class for ' + name, token.use, ['full', 'read', 'off']);
+      const limit = fieldFor(box, 'Owner or repository scope for ' + name, scope);
+      box.append(action('Save scope and class', () => review('Access for ' + name, token.use + ' / ' + (scope || 'all') + ' → ' + use.value + ' / ' + (limit.value || 'all') + '\nBefore: ' + impact(token) + '\nAfter: ' + impact({ name, use: use.value }), keyBody('class', { name, use: use.value, scope: limit.value }), keyBody('class', { name, use: token.use, scope }))), action('Remove token', () => review('Remove ' + name, 'Access may be lost. No undo. ' + impact(token), keyBody('remove', token))));
     }
   }
   function routing() {
@@ -158,9 +158,9 @@ export function keysPage() {
       const kind = data.tokens.some(t => t.name === rule.token && t.kind === 'app') || rule.token === 'reserve' ? 'App ' : 'token ';
       box.append(element('p', 'For ' + rule.repo + (rule.only ? ', use only ' : ', prefer ') + kind + rule.token + '.'));
     }
-    box.append(element('p', 'One rule per line: owner/repo = name. Use owner/* for every repository. Add only to prevent fallback. Choices: main, reserve, ' + keyBody('rules', {}, data).known.join(', ')));
+    box.append(element('p', 'One per line: owner/repo = name. Use owner/* for all repos or append only to block fallback. Options: main, reserve, ' + keyBody('rules', {}, data).known.join(', ')));
     function editor(parent, title, kind, field, initial, options) {
-      const input = keyInput(parent, title, initial, options);
+      const input = fieldFor(parent, title, initial, options);
       const wire = value => keyBody(kind, { [field]: value }, data);
       parent.append(action('Save ' + title, () => review(title, 'Before: ' + (initial || 'none') + '\nAfter: ' + (input.value || 'none'), wire(input.value), wire(initial))));
     }
@@ -169,14 +169,14 @@ export function keysPage() {
     editor(card('Token groups'), 'groups', 'groups', 'groups', data.groups_text || '', 'lines');
     const internal = card('Internal actions');
     const old = internalChoices(data.internal_token);
-    const controls = Object.entries(old).map(([area, value]) => [area, keyInput(internal, area, value, ['auto', 'user', 'reserve'])]);
+    const controls = Object.entries(old).map(([area, value]) => [area, fieldFor(internal, area, value, ['auto', 'user', 'reserve'])]);
     internal.append(action('Save internal routing', () => {
       const before = keyBody('internal', { value: old });
       const after = keyBody('internal', { value: Object.fromEntries(controls.map(([area, input]) => [area, input.value])) });
       review('Internal routing', before.value + '\n→ ' + after.value, after, before);
     }));
   }
-  function renderKeys() {
+  function draw() {
     content.replaceChildren(element('h2', tab));
     if (tab === 'Tokens') tokens(); else routing();
   }
@@ -190,9 +190,9 @@ export function keysPage() {
       root.replaceChildren(segments('Keys', ['Tokens', 'Routing'], choice => {
         if (tab === choice) return;
         tab = choice;
-        renderKeys();
+        draw();
       }), notice, content, link('Classic tokens and Apps', '/admin/tokens'));
-      renderKeys();
+      draw();
     } catch {
       root.replaceChildren(element('p', 'Could not load keys or profiles.'), action('Retry keys', load));
     }
