@@ -146,9 +146,12 @@ async function connectionProfile(env, key) {
     if (isOAuthKey(key)) throw new Error(oauthProfileError);
     return null;
   }
-  let data = await loadProfilesForCall(env); // G17: parsed once per stored value, not on every call
-  if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
   const id = await keyId(key);
+  let data = await loadProfilesForCall(env, id);
+  if (!data.seeded) data = (await seedExistingKeys(env, clientKeys(env))).data;
+  if (data.paused && !Object.hasOwn(data.connections,id)) {
+    return {id,profile:{...profileFor(data,id,env),enabled:false},codeGuard:codeGuardOf(data,env)};
+  }
   return { id, profile: profileFor(data, id, env), codeGuard: codeGuardOf(data, env) }; // + G8
 }
 

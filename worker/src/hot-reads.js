@@ -1,23 +1,21 @@
 // No credentials, grant records, admin state or authorization decisions here.
 // A new entry object is a generation fence: a get racing a save cannot
 // repopulate the slot after invalidation. Never share pending I/O across requests.
-const TTL = 30000;
+const POLICY_MS = 5000;
+const CATALOG_MS = 30000;
 let policies = new WeakMap(), catalogs = new WeakMap();
 const binding = env => env.__rawState || env.STATE;
 export function resetHotReads() { policies = new WeakMap(); catalogs = new WeakMap(); }
-const fresh = slot => slot && Date.now() >= slot.at && Date.now() - slot.at < TTL;
+const fresh = (slot, ttl) => slot && Date.now() >= slot.at && Date.now() - slot.at < ttl;
 function project(data) {
   if (!data?.seeded || !data.connections) return null;
   const {seeded, connections, code_guard, updated_at, version} = data;
-  return {seeded, connections, code_guard, updated_at, version};
+  return {seeded, connections, code_guard, updated_at, version, paused:!!data.paused};
 }
-export function policyChanged(raw, text) {
+export function policyChanged(raw, data) {
   policies.delete(raw);
-  if (typeof text !== 'string') return;
-  try {
-    const value = project(JSON.parse(text));
-    if (value) policies.set(raw, {at: Date.now(), value});
-  } catch { /* do not cache malformed or incomplete writes */ }
+  const value = project(data);
+  if (value) policies.set(raw, {at: Date.now(), value, saved:true});
 }
 // Reuse the existing 120 s guard copy. One doc_get on a policy miss;
 // no new receipt. An unavailable guard cannot extend the lifetime of a hit.
@@ -30,35 +28,30 @@ async function recentProfile(env) {
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }
-export async function callPolicy(env, load) {
+export async function callPolicy(env, id, load) {
   const raw = binding(env);
   const old = policies.get(raw);
-  if (fresh(old)) return old.value;
-  // Concurrent cold loads share a generation, not a request-owned stream.
-  const entry = old?.loading ? old : {loading:true};
-  policies.set(raw, entry);
+  // Never infer the default tier from absence in a cached document.
+  if (fresh(old, POLICY_MS) && (id == null || Object.hasOwn(old.value.connections,id))) return old.value;
   const at = Date.now();
-  // Reconcile recent classic saves through the same guard copy used by
-  // locked writers. Never override a newer KV revision with an older copy.
-  const [data, doc] = await Promise.all([load(), recentProfile(env)]);
-  if (policies.get(raw) !== entry) {
-    const current = policies.get(raw);
-    return fresh(current) ? current.value : load();
+  const [snapshot, doc] = await Promise.all([load(), recentProfile(env)]);
+  const current = policies.get(raw);
+  if (current !== old && current?.saved && fresh(current,POLICY_MS)) return current.value;
+  if (!doc || typeof doc.has !== 'boolean' || doc.gone || Date.now()-at >= POLICY_MS) {
+    throw Error('Cannot confirm current connection policy. Retry shortly.');
   }
-  if (!doc || typeof doc.has !== 'boolean') return data;
-  let value = project(data);
-  if (doc.has) {
-    if (doc.gone) throw Error('Profile document removed; retry after synchronization.');
-    const saved = project(JSON.parse(doc.text));
-    if (!saved) return data;
-    if (!value || (saved.updated_at && (!value.updated_at || saved.updated_at > value.updated_at))) value = saved;
-  }
-  if (!value) return data;
-  if (entry.loading && at + TTL > Date.now()) policies.set(raw, {value, at});
-  return value;
+  let value = project(snapshot.data);
+  if (doc.has && doc.text !== snapshot.text) {
+    if (typeof doc.text !== 'string') throw Error('Invalid guarded profile');
+    const saved = old?.guardText === doc.text ? old.guardValue : project(JSON.parse(doc.text));
+    if (!saved) throw Error('Invalid guarded profile');
+    if (!value || !value.updated_at || saved.updated_at >= value.updated_at) value = saved;
+    if (current === old) policies.set(raw,{value,at,guardText:doc.text,guardValue:saved});
+  } else if (value && current === old) policies.set(raw,{value,at});
+  return value || snapshot.data;
 }
 
-export function catalogChanged(env, value) {
+export function catalogChangedexport function catalogChanged(env, value) {
   const raw = binding(env);
   catalogs.delete(raw);
   if (value?.hash && Array.isArray(value.tools)) catalogs.set(raw, {at: Date.now(), value});
@@ -67,7 +60,7 @@ export async function callCatalog(env) {
   const raw = binding(env);
   if (!env.AUTH_GUARD) return env.STATE.get('tools','json');
   const old = catalogs.get(raw);
-  if (fresh(old)) return old.value;
+  if (fresh(old,CATALOG_MS)) return old.value;
   const entry = {};
   catalogs.set(raw, entry);
   const at = Date.now();
@@ -77,7 +70,7 @@ export async function callCatalog(env) {
   const value = typeof result === 'string' ? JSON.parse(result) : result;
   if (catalogs.get(raw) !== entry) {
     const current = catalogs.get(raw);
-    return fresh(current) ? current.value : value;
+    return fresh(current,CATALOG_MS) ? current.value : value;
   }
   if (value?.hash && Array.isArray(value.tools)) Object.assign(entry, {value, at});
   return value;
