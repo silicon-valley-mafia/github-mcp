@@ -238,7 +238,7 @@ async function getRunner(env, fresh = false, role = "a") {
       try { await env.STATE.put(KEYS[role].runner, JSON.stringify(r)); } catch {}
     }
   }
-  if (mems[role] !== m && !fresh) return mems[role].runner;
+  if (mems[role] !== m) return fresh ? r : mems[role].runner;
   mems[role] = { runner: r || null, at: Date.now() };
   return mems[role].runner;
 }
@@ -1487,9 +1487,9 @@ async function handleHealth(request, env) {
   }
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
   if (detailed) return json(await healthBody(env, true));
-  if (healthMemo && healthMemo.kv === env.STATE && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
+  if (healthMemo && healthMemo.kv === (env.__rawState || env.STATE) && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
   const body = await healthBody(env, false);
-  healthMemo = { kv: env.STATE, at: Date.now(), body };
+  healthMemo = { kv: env.__rawState || env.STATE, at: Date.now(), body };
   return json(body);
 }
 // The admin page status panel (#135) shows the detailed health record; the page itself is behind its login.
@@ -1702,9 +1702,13 @@ export default {
       return response;
     }
     rawEnv = policyScope(rawEnv);
-    const env = wrapState(await withSettings(rawEnv)); // G9-G12 step 2: profile/admin writes also reach AuthGuard
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
+    // These routes use deployment bindings and their own fresh documents,
+    // not the settings overlay. Never apply this shortcut to MCP or admin.
+    const independent = ['/runner/tokens','/runner/connect','/runner/tokens/status','/runner/connect/status'].includes(path) ||
+      (path === '/health' && ['runner','runner_b'].includes(request.headers.get('x-runner-poll')) && await runnerKeyOk(request,rawEnv));
+    const env = wrapState(independent ? rawEnv : await withSettings(rawEnv));
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       // A broken separate configuration must never skip confirmation or use transport credentials.

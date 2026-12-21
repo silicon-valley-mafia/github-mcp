@@ -19,8 +19,8 @@ export function policyChanged(raw, text) {
     if (value) policies.set(raw, {at: Date.now(), value});
   } catch { /* do not cache malformed or incomplete writes */ }
 }
-// Reuse the existing 120 s guard copy. There is no new DO operation or
-// receipt, and an unavailable guard cannot extend the lifetime of a hit.
+// Reuse the existing 120 s guard copy. One doc_get on a policy miss;
+// no new receipt. An unavailable guard cannot extend the lifetime of a hit.
 async function recentProfile(env) {
   try {
     const ns = env.AUTH_GUARD;
@@ -51,7 +51,7 @@ export async function callPolicy(env, load) {
     if (doc.gone) throw Error('Profile document removed; retry after synchronization.');
     const saved = project(JSON.parse(doc.text));
     if (!saved) return data;
-    if (!value || (saved.updated_at && (!value.updated_at || saved.updated_at >= value.updated_at))) value = saved;
+    if (!value || (saved.updated_at && (!value.updated_at || saved.updated_at > value.updated_at))) value = saved;
   }
   if (!value) return data;
   if (entry.loading && at + TTL > Date.now()) policies.set(raw, {value, at});
