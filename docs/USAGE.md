@@ -7,6 +7,10 @@
 - `patch_text`: a branch retry may proceed if the target blob is unchanged. For changed blobs every positional replacement must have a matching `expect`; `at_line` has no such guard and requires a fresh read. Multi-file edits fail together.
 - `fetch_url`: one target ref update publishes a split save. A running job is not confirmation: poll the same `download_id`. A terminal failure is an MCP error, not a successful save. Check the target history on uncertain outcomes. All integrity checks are runner-side, with no new Worker calls or KV receipts.
 
+Use generated `read_calls` as returned: each includes its own inline budget and immutable commit or blob. For padded reads use `next_call` with `blob_sha` instead of repeating a branch. URL and ZIP slices advance by bytes delivered. The folder cache counts both extracted files and the ZIP against 256 MiB.
+
+Each runner reserves up to 6,000,000,000 bytes for downloads (running jobs reserve `max_bytes`, retained files count actual bytes). A sweep every 60 seconds expires idle send files after 60 minutes and failed jobs after 10 minutes. Startup and periodic recovery inspect up to 64 local directory entries per pass, removing only recognized jobs with a dead owner PID. Legacy unmarked folders and uncertain owners require manual inspection. Stats include `cleanup_failures`, `recovered` and `reserved_bytes`.
+
 ### Upload errors
 
 Upload successes retain the runner response body. Failures use safe JSON instead of runner diagnostics. Check `reason`: `invalid_or_expired` (request a fresh target), `bad_size` (known Content-Length mismatch), `bad_request` (unspecified runner HTTP 400), `too_large`, `bad_id`, `expired`, `conflict`, `unauthorized`, `forbidden`, `rate_limited`, `unavailable` or `refused`. A target belonging to another connection gets the same response as an unknown or expired target.
@@ -348,7 +352,7 @@ Rules:
 Every write tool accepts an optional `idempotency_key` (any unique string, e.g. a UUID, no spaces, max 200 chars).
 Use it when a write might be repeated, above all after a timeout, where you cannot tell whether the first call landed:
 
-- Repeat with the **same key and the same arguments**: you get the first result back (`_meta.idempotent_replay: true`) and nothing is written twice.
+- Repeat with the **same key and the same arguments** only after checking the destination. A retained successful result can be replayed (`_meta.idempotent_replay: true`). The cache is process-local (defaults: 86,400,000 ms and 2,000 entries); handover, restart, expiry or eviction can allow the write again. `download_folder` accepts a key for `save_to` writes.
 - Same key with **different arguments**: `IDEMPOTENCY_CONFLICT`. Use a new key for a different write.
 - A repeat that arrives while the first call is still running waits for it.
 - If the first call **failed**, nothing is remembered: the repeat really runs.

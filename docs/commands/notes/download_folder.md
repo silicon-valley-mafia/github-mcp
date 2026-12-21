@@ -1,5 +1,6 @@
 ## When to use
 
+With `save_to` this is a write and accepts `idempotency_key`; without it this is a read. ZIP slices clamp to the inline budget. Continue at the returned offset and commit.
 Getting a whole folder (or the whole repository, `path: ""`) in one go - as a zip sliced into base64 parts, as file contents (`format: "files"`), or committed as a zip into another repository (`save_to`) when the client can't hold big replies.
 
 ## Example call

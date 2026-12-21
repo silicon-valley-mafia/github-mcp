@@ -3,7 +3,7 @@ import { withModePreserve } from './filemode.mjs';
 // custom GitHub MCP - fetch_url (owner asked 2026-12-12): the runner downloads an https link (like curl) and then
 //   mode "save"          (default) commits it to a repository - files over split_over (default 100,000,000 bytes) are
 //                        split into <name>.part01, .part02 ... (part_bytes each, default 95,000,000) + <name>.parts.sha256,
-//                        the same layout as the public-toolbox size_guard.py (rebuild: cat name.part?? > name);
+//                        the same layout as the public-toolbox size_guard.py (rebuild: use saved.rebuild);
 //   mode "send"          returns the bytes to the caller in base64 slices (offset / length, like download_folder);
 //   mode "save_and_send" does both.
 // Default target: owner = the first ALLOWED_OWNERS entry, repo = FETCH_URL_REPO (default github-mcp-artifacts-1),
@@ -108,7 +108,7 @@ export const URL_TOOLS = [
       "Download a file from an https link on the server (like curl) and save it to a repository, send it back to you, " +
       "or both (mode: save (default) | send | save_and_send). Saving: a file of split_over bytes or more (default " +
       "100,000,000) is split into <name>.part01, .part02 ... of part_bytes each (default 95,000,000) plus " +
-      "<name>.parts.sha256 (rebuild: cat <name>.part?? > <name>, then sha256sum -c). Default target: the artifacts repo " +
+      "<name>.parts.sha256 (rebuild: use saved.rebuild with the exact ordered parts, then verify the checksum). Default target: the artifacts repo " +
       "(FETCH_URL_REPO, default github-mcp-artifacts-1) at downloads/<date>/<file name>; give owner/repo/branch/path to " +
       "choose. Sending: the reply carries a base64 slice (offset/length, max_inline_bytes up to 200000) - call again " +
       "with download_id and offset = next_offset until next_offset is null, join the slices, check sha256. Big files " +
