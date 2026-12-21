@@ -1,3 +1,4 @@
+import {metadataStep,metadataReservation,reserveMetadata,metadataEvent} from '../src/auth-guard.js';
 // G9-G12 step 1 (owner yes 2026-12-14): AuthGuard pure logic + the Durable Object's serialization.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -21,6 +22,40 @@ test("G11 lockout: per address (IPv6 per /64); a stranger can't lock the owner o
   assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).all, true);
   await failClear(s, "admin", "203.0.113.9");
   assert.equal((await failCheck(s, "admin", "203.0.113.9", t)).locked, false, "the owner's right password clears the wide count");
+});
+
+test('S4b: serialized metadata reservations enforce both limits, expiry and guard outage',async()=>{
+  let chain=Promise.resolve();
+  const storage=mem(), obj=new AuthGuard({storage,blockConcurrencyWhile:fn=>(chain=chain.then(fn))},{});
+  const env={AUTH_GUARD:{idFromName:name=>name,get:()=>({fetch:(url,init)=>obj.fetch(new Request(url,init))})}};
+  const batch=await Promise.all(Array.from({length:25},()=>reserveMetadata(env,'192.0.2.1')));
+  assert.equal(batch.filter(Boolean).length,20);
+  const events=await Promise.all(Array.from({length:5},()=>metadataEvent(env,'192.0.2.1')));
+  assert.equal(events.filter(Boolean).length,1);
+  assert.equal(await reserveMetadata(env,'192.0.2.2'),true);
+  let entries=[];
+  for(let i=0;i<200;i++) entries=metadataReservation(entries,String(i%10),100);
+  assert.equal(entries.length,200);
+  assert.equal(metadataReservation(entries,'new',600099),null);
+  assert.equal(metadataReservation(entries,'new',600100).length,1);
+  assert.equal(await reserveMetadata({AUTH_GUARD:{get(){throw Error('offline');},idFromName:n=>n}},'192.0.2.3'),false);
+});
+
+test('metadata: latest 100 digests expire after 30 days; event window is per address',()=>{
+  const state={}, ttl=30*86400000;
+  const digest=i=>String(i).padStart(64,'0');
+  for(let i=0;i<101;i++) metadataStep(state,{op:'metadata_accept',digest:digest(i)},0);
+  assert.equal(state.known.length,100);
+  const check=(i,at)=>{
+    state.entries=Array.from({length:200},()=>({caller:'other',at}));
+    return metadataStep(state,{op:'metadata_fetch',caller:'me',digest:digest(i)},at);
+  };
+  assert.equal(check(0,1),false);
+  assert.equal(check(1,ttl-1),true);
+  assert.equal(check(1,ttl),false);
+  const event=(caller,at)=>metadataStep(state,{op:'metadata_event',caller},at);
+  assert.equal(event('a',0),true); assert.equal(event('b',0),true);
+  assert.equal(event('a',599999),false); assert.equal(event('a',600000),true);
 });
 
 test('recent admin addresses: hashes only, latest 20, exact IP, expiry at 30 days',async()=>{

@@ -137,7 +137,8 @@ function blockObj(env, pred) { const real = env.AUTH_GUARD.get; env.AUTH_GUARD.g
 const addDown = (env) => blockObj(env, (b) => b.op === "ev" && b.args && b.args.op === "add");
 const control = (env, body) => worker.fetch(new Request("https://x.workers.dev/admin/control", { method: "POST", headers: { "content-type": "application/json", "x-runner-key": RUNNER_KEY }, body: JSON.stringify(body) }), env, ctx);
 const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf8");
-const AUTH_GUARD_SHA256 = '1fd5aef2a9a47ea7a8d9ac9a981c0a85e3eaa5b13dd498e8375cd2edb27caf48'; // PR 537, complete file at bd6d272e
+// PR 539: reviewed bounded accepted-URL digests and serialized event reservations; pin the full guard.
+const AUTH_GUARD_SHA256 = '9016759f76474f7472a9904bc601cfe7e306f96771cf1a63706be48d374f4463';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 

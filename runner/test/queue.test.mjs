@@ -141,15 +141,19 @@ test("same branch writes run one at a time in arrival order; other branches and 
 
 test("a waiting write does not block calls behind it that need other keys", async () => {
   const q = makeQueue({ enabled: true, concurrency: 3, maxPending: 100, maxWaitMs: 5000 });
-  const t = tracker();
-  const a = q.run("k", t.task("a", 40));
-  const b = q.run("k", t.task("b", 5)); // waits for a
-  await sleep(1);
-  const c = q.run("other", t.task("c", 5)); // must not wait behind b
-  await c;
-  assert.ok(!t.order.includes("end:a"), "c finished while a was still running");
-  assert.ok(!t.order.includes("start:b"), "b is still waiting for a");
-  await Promise.all([a, b]);
+  // Hold a explicitly: a slow scheduler must not let a 40 ms timer win.
+  const order=[];
+  let release, started;
+  const held=new Promise(resolve=>{release=resolve;});
+  const ready=new Promise(resolve=>{started=resolve;});
+  const a=q.run('k',async()=>{order.push('start:a'); started(); await held; order.push('end:a');});
+  await ready;
+  const b=q.run('k',async()=>{order.push('start:b');});
+  try {
+    await q.run('other',async()=>{order.push('end:c');});
+    assert.deepEqual(order,['start:a','end:c'],'c finished while a held k and b was waiting');
+  } finally { release(); await Promise.all([a,b]); }
+  assert.deepEqual(order,['start:a','end:c','end:a','start:b']);
 });
 
 test("QUEUE_FULL when too many are waiting; QUEUE_TIMEOUT after the max wait; slots freed after errors", async () => {

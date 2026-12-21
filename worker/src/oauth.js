@@ -1,3 +1,5 @@
+import {reserveMetadata, acceptMetadata, metadataEvent, evCall} from './auth-guard.js';
+import {scrubEvent} from './admin-events.js';
 // custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
 // Claude (claude.ai / Desktop / mobile, Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity only
 // connect to remote MCP servers that sign in with OAuth; they have no field for our API-key header. With OAUTH=on the
@@ -142,7 +144,8 @@ export async function readCapped(body, max = BODY_MAX) {
     const { done, value } = await rd.read();
     if (done) break;
     n += value.byteLength;
-    if (n > max) { try { await rd.cancel(); } catch {} return null; }
+    if (n > max) { // A cloned request's other stream may not be read until we return.
+      void rd.cancel().catch(()=>{}); return null; }
     chunks.push(value);
   }
   const all = new Uint8Array(n);
@@ -150,36 +153,55 @@ export async function readCapped(body, max = BODY_MAX) {
   for (const c of chunks) { all.set(c, o); o += c.byteLength; }
   return new TextDecoder().decode(all);
 }
-async function cimdClient(url) {
+const METADATA_ERROR = 'client metadata document could not be used';
+async function cimdClient(url, env, request) {
   let x;
-  try { x = new URL(url); } catch { return { error: "client_id is not a valid URL" }; }
-  if (x.protocol !== "https:" || x.pathname === "/" || x.hash || x.username || x.password || url.length > 512) {
-    return { error: "a URL client_id must be an https URL with a path (Client ID Metadata Document)" };
-  }
+  try { x = new URL(url); } catch { return {error:METADATA_ERROR}; }
+  // WHATWG URL canonicalizes short, decimal, octal and hex IPv4 forms.
+  const host = x.hostname.toLowerCase().replace(/\.+$/, '');
+  if (x.protocol !== 'https:' || x.port || x.pathname === '/' || x.hash || x.username || x.password || url.length > 512 ||
+      !host.includes('.') || /[:\[\]]/.test(host) || /^[0-9.]+$/.test(host) || /(?:^|\.)(?:localhost|local|internal)$/.test(host))
+    return {error:METADATA_ERROR};
   const c = cimdCache.get(url);
   if (c && Date.now() - c.at < 300000) return c.v;
+  const digest = await sha256hex(url);
+  if (!await reserveMetadata(env,clientIp(request),digest)) return {error:'Too many client metadata requests',status:429};
+  let detail = 'network failure';
   let v;
   try {
     // redirect:"manual", not "error": Workers reject "error" without the fetch_redirect_error compat flag.
     const r = await fetch(url, { headers: { accept: "application/json" }, redirect: "manual", signal: AbortSignal.timeout(5000) });
+    detail = `HTTP ${r.status}`;
     if (r.status >= 300 && r.status < 400) throw new Error(`redirect (HTTP ${r.status}) not followed`);
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    detail = 'document too large';
     if (Number(r.headers.get("content-length") || 0) > 20000) throw new Error("document too large");
     const text = await readCapped(r.body);
     if (text === null) throw new Error("document too large");
+    detail = 'invalid JSON';
     const d = JSON.parse(text);
+    detail = 'client identifier mismatch';
     if (!d || d.client_id !== url) throw new Error("its client_id does not equal its URL");
+    detail = 'invalid callback list';
     const uris = Array.isArray(d.redirect_uris) ? d.redirect_uris : [];
     if (!uris.length || uris.length > 10 || !uris.every(redirectOk)) throw new Error("redirect_uris missing or not allowed");
     // Auth-method negotiation (MCP SEP-3149, used by ChatGPT): the plural token_endpoint_auth_methods_supported lists every
     // method the client can use; the singular field is only its preference. We accept only "none" (+ PKCE) for
     // documents, so a document is fine when "none" is in its list. Without the plural field the singular is binding.
+    detail = 'unsupported client authentication';
     const can = Array.isArray(d.token_endpoint_auth_methods_supported)
       ? d.token_endpoint_auth_methods_supported.map(String) : [d.token_endpoint_auth_method || "none"];
-    if (!can.includes("none")) throw new Error(`token_endpoint_auth_method ${can.join(", ") || "(none listed)"} is not supported (use none + PKCE)`);
+    if (!can.includes('none')) throw new Error('unsupported authentication');
+    // Only a fully validated document earns the exemption.
     v = { id: url, name: String(d.client_name || x.hostname).slice(0, 100), uris, method: "none", kind: "cimd" };
-  } catch (e) {
-    v = { error: `client metadata document ${url}: ${String(e.message || e).slice(0, 200)}` };
+    await acceptMetadata(env,digest);
+  } catch {
+    // Never log the exception, document body, URL, or credentials. Only the
+    // locally chosen stage and numeric HTTP status can reach the event queue.
+    v = {error:METADATA_ERROR};
+    const event = {id:crypto.randomUUID().replaceAll('-',''),at:new Date().toISOString(),
+      text:scrubEvent(`OAuth client metadata: ${detail}`)};
+    if (await metadataEvent(env,clientIp(request))) await evCall(env,{op:'add',events:[event]}).catch(()=>null);
   }
   if (cimdCache.size >= CIMD_CACHE_MAX) cimdCache.delete(cimdCache.keys().next().value);
   cimdCache.set(url, { at: Date.now(), v });
@@ -187,7 +209,7 @@ async function cimdClient(url) {
 }
 export function _resetOAuth() { cimdCache.clear(); grantSeen.clear(); }
 
-async function resolveClient(env, clientId) {
+async function resolveClient(env, clientId, request) {
   const id = String(clientId || "");
   if (!id) return { error: "client_id is required" };
   if (id.startsWith("gmc.")) {
@@ -195,7 +217,7 @@ async function resolveClient(env, clientId) {
     if (!c || !Array.isArray(c.r)) return { error: "unknown client_id (registered with another key? register again)" };
     return { id, name: String(c.n || "unnamed app"), uris: c.r, method: AUTH_METHODS.includes(c.m) ? c.m : "none", kind: "dcr", registeredAt: c.t };
   }
-  if (/^https:\/\//i.test(id)) return cimdClient(id);
+  if (/^https:\/\//i.test(id)) return cimdClient(id,env,request);
   return { error: "unknown client_id" };
 }
 
@@ -308,8 +330,8 @@ function consentPage(q, req, o, error) {
 async function authorizeGet(request, env) {
   const o = originOf(request);
   const p = Object.fromEntries(new URL(request.url).searchParams);
-  const client = await resolveClient(env, p.client_id);
-  if (client.error) return htmlPage("Cannot connect", `<p class="err">${esc(client.error)}</p>`, 400);
+  const client = await resolveClient(env, p.client_id, request);
+  if (client.error) return htmlPage("Cannot connect", `<p class="err">${esc(client.error)}</p>`, client.status || 400);
   let ru = p.redirect_uri;
   if (ru === undefined && client.uris.length === 1) ru = client.uris[0];
   if (!ru || !client.uris.some((r) => redirectMatches(r, ru))) {
@@ -366,7 +388,7 @@ async function authorizePost(request, env) {
 
 // Client authentication at /token and /revoke: public clients send only client_id; DCR clients registered with a
 // secret method must send the secret (form or HTTP Basic).
-async function authClient(request, env, f) {
+async function authClient(request, env, f, existingGrant = false) {
   let id = f.client_id, secret = f.client_secret;
   const basic = /^Basic\s+(\S+)$/i.exec(request.headers.get("authorization") || "");
   if (basic) {
@@ -377,8 +399,16 @@ async function authClient(request, env, f) {
       secret = decodeURIComponent(s.slice(i + 1));
     } catch { return { error: "bad Basic authorization" }; }
   }
-  const client = await resolveClient(env, id);
-  if (client.error) return { error: client.error };
+  // URL clients are public (none + PKCE), and their complete ID fits in the
+  // grant. Refresh and revocation authenticate the token and compare the stored
+  // client_id below. Never resolve a remote URL for these operations. DCR
+  // clients still require signed registration and configured secret checks.
+  if (existingGrant && typeof id === 'string' && /^https:\/\//i.test(id)) {
+    if (id.length > 512) return {error:METADATA_ERROR};
+    return {client:{id,method:'none',kind:'cimd'}};
+  }
+  const client = await resolveClient(env, id, request);
+  if (client.error) return client;
   if (client.method !== "none") {
     const want = await clientSecretFor(env, client.id);
     if (!secret || !(await safeEqual(String(secret), want))) {
@@ -437,8 +467,8 @@ async function issueTokens(env, o, grant, data = null) {
 async function token(request, env) {
   const o = originOf(request);
   const f = await readForm(request);
-  const a = await authClient(request, env, f);
-  if (a.error) return oauthError("invalid_client", a.error, 401);
+  const a = await authClient(request, env, f, f.grant_type === 'refresh_token');
+  if (a.error) return oauthError(a.status === 429 ? 'temporarily_unavailable' : 'invalid_client', a.error, a.status || 401);
   const client = a.client;
   if (f.resource && !sameResource(f.resource, o)) return oauthError("invalid_target", `resource must be ${resourceOf(o)}`);
 
@@ -505,8 +535,8 @@ async function token(request, env) {
 // RFC 7009: always 200 (even for unknown tokens); a valid token of this client ends its whole sign-in.
 async function revoke(request, env) {
   const f = await readForm(request);
-  const a = await authClient(request, env, f);
-  if (a.error) return oauthError("invalid_client", a.error, 401);
+  const a = await authClient(request, env, f, true);
+  if (a.error) return oauthError(a.status === 429 ? 'temporarily_unavailable' : 'invalid_client', a.error, a.status || 401);
   const t = String(f.token || "");
   let gid = null;
   const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(t);
