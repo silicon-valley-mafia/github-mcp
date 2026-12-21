@@ -410,6 +410,7 @@ try {
   await page.click("nav.tabs a[href='/admin/usage']");
   step("usage page opens with the same login", await until(async () => /\/admin\/usage$/.test(page.url()) && await page.locator("#app").isVisible() && !(await page.locator("#rows").isVisible())));
   step("usage dashboard draws (loads by itself on its page)", await until(async () => (await page.locator("#uout .uv-verdict").count()) === 1));
+  step('no analytics token: quota setup hint remains visible', (await page.locator('#cfquota').innerText()).includes('Account Analytics:Read'));
   step("usage verdict in plain words", /412 tool calls .* 9% of them failed/.test(await page.locator("#uout .uv-verdict").innerText()));
   step("usage chart has bars", (await page.locator("#uout svg.uv-chart rect.uv-ok").count()) === 3);
   // gaAA01 usage review B1 (2026-12-15): a tap shows the bar's numbers under the chart (phones show no title tooltips)

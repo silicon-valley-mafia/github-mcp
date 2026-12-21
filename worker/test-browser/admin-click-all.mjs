@@ -279,10 +279,24 @@ const openLogged = async (path, retry = true) => {
     if (!ok) { if (!retry) return false; await restart("could not open " + path + " logged in"); return openLogged(path, false); }
   }
   loggedIn = true;
+  if (path === '/admin/usage') {
+    await page.locator('#cfTrend').waitFor({state:'visible', timeout:8000});
+    const trend = page.locator('#cfTrend');
+    const text = await trend.textContent();
+    if (await trend.locator('tbody td').count() !== 64 || !text.includes('85.00%') || !text.includes('unsupported'))
+      throw Error('Expected 8 UTC days for each quota counter, including high and unsupported usage');
+    const summary = page.locator('#cfquota summary');
+    await summary.click();
+    if (!(await page.locator('#cfquota details table').textContent()).includes('fixture-worker')) throw Error('Missing quota script history');
+    if (await page.locator('.quota-card').evaluate(el => el.scrollWidth > el.clientWidth + 1)) throw Error('Quota card overflow');
+    await summary.click();
+  }
   await settle(3000);
   return true;
 };
 const valueFor = (c) => {
+  if (c.id === 'cf_quota_saver_percent') return '88';
+  if (c.id === 'cf_quota_alert_percents') return '45,75';
   const hint = `${c.id} ${c.name} ${c.placeholder} ${c.label} ${c.aria_label}`.toLowerCase();
   if (c.type !== "password" && /rule/.test(`${c.id} ${c.name}`.toLowerCase())) return "me/site = main";
   if (c.type !== "password" && /group/.test(`${c.id} ${c.name}`.toLowerCase())) return "team = main, reserve";

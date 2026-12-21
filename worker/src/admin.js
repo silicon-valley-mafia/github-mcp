@@ -1758,6 +1758,7 @@ function fillQuotaSettings(config){
   $('cf_quota_saver_percent').value=config.saverPercent;
   $('cf_quota_alert_percents').value=config.alertPercents.join(',');
   fields.disabled=false;
+  if(location.hash==='#cf-settings')fields.scrollIntoView();
 }
 $('cfSave').onclick=async()=>{
   const values={};
