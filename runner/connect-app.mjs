@@ -1,3 +1,4 @@
+import { statsError } from './redact.mjs';
 // TODO #187: the "connect" GitHub App - a PUBLIC App that other accounts install on their repositories so the MCP can
 // work there (Deepesh 2026-12-11: new App, separate from the reserve App; approval list ON). The private key stays in
 // environment custom-github-mcp (GH_CONNECT_APP_ID / GH_CONNECT_APP_PRIVATE_KEY); installing never hands it out.
@@ -58,7 +59,7 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
       listedAt = now();
       stats.listed++;
       stats.last_list_error = null;
-    } catch (e) { stats.list_errors++; stats.last_list_error = String((e && e.message) || e).slice(0, 160); }
+    } catch (e) { stats.list_errors++; stats.last_list_error = statsError(e); }
   }
 
   async function pullApprovals() {
