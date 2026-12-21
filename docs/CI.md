@@ -1,5 +1,36 @@
 # CI coverage and job time
 
+## E2E lanes and Worker request budgets
+
+Choose **hybrid** (default), **worker** (original full Worker path) or **tunnel** (maximum eligible direct calls, never removes mandatory Worker checks) when dispatching smoke, tools, safety, Git, gh or load. Scheduled smoke and its schedule backstop always use **worker**; the usual 7-day health gate is unchanged. Protocol, OAuth and layout including admin/control always use the Worker.
+
+The table counts outbound requests, not KV or Durable Object operations. These are offline traffic rehearsals, **not live results**. Baseline is Worker-only. Each hybrid Worker column includes one discovery; each tunnel column excludes one authenticated status probe. Counts assume one warm runner, no retries, default sizes, no stale branches and no missing catalogue batches. The fake replies exercise transport, not GitHub semantics. In particular the matrix stub lacks real catalogue and repository data and does not complete all success branches.
+
+| Suite | Baseline Worker | Hybrid Worker | Tunnel MCP | Worker budget |
+|---|---:|---:|---:|---:|
+| Smoke | 27 | 19 | 9 | 150 |
+| Tools (fixture) | 193 | 53 | 144 | 400 |
+| Safety | 14 | 12 | 3 | 150 |
+| Git | 77 | 27 | 51 | 150 |
+| gh | 23 | 19 | 5 | 150 |
+| Load | 67 | 14 | 54 | 150 |
+| Protocol | P | P | 0 | 150 |
+| OAuth | 17–22 | 17–22 | 0 | 150 |
+| Layout | 104 + P + 2B | 104 + P + 2B | 0 | 350 |
+
+Baseline formulas for a completed run (add retries and polls):
+
+- Smoke includes 3 public checks, 4 handshake/list requests, 1 first wake attempt and 19 tool calls. Each further wake attempt adds 1.
+- B = ceiling(missing catalogue entries / 20) per suite. Add B to safety, Git and gh; layout combines Git + gh + protocol + 4 health/control requests. For tools the exact baseline is 3 + B + all `call()` invocations, including failed attempts. There are 235 `call()` sites, not a fixed 235 executions: pages, cleanup, conditional features and checks vary. Hybrid adds 3 Worker probes (unauthenticated refusal, prefix, App dry-run).
+- Load is 7 + (big MB + 2 if enabled) + (parallel uploads × pieces + 2 if enabled), plus stale branch deletes. Defaults: 24 MB, 8 × 4 pieces.
+- P varies: 79 protocol request sites counting each optional path once, including 1 server-info attempt (up to 8), 1 task poll (up to 40), and 1 resource per advertised skill. Subtract absent capabilities and add repeated calls. OAuth is 16 + 1–6 revocation checks.
+
+Set `E2E_WORKER_SAMPLE` to a comma-separated list of extra tool names or a fraction of eligible requests (default `0.1`, deterministic). The first eligible read, write and destructive action stay on the Worker, as do the prefix, guard, large-reply, identity, wake and protocol probes. The matrix also runs isolated Worker policy, audit and 429 retry tests: no live permission changes or forced overload. No suite is filtered by the lane selector.
+
+Discovery uses the existing health endpoint with both credentials, only for an unrestricted Actions connection and a registered Quick Tunnel. The harness verifies the serving run via authenticated status, never forwards client authorization to the tunnel, and uses existing runner authentication and test marking. No discovery for full Worker runs. Missing credentials, local, private, split or unavailable runners and auth refusals select Worker fallback for the rest of the run. An uncertain write is reported, not silently replayed.
+
+Each job reports actual lane counts, Worker requests, probes and fallback even on failure. `E2E_WORKER_BUDGET` overrides the table. The check fails **after** the suite so cleanup and coverage are not cut short; it is not a hard traffic cap. Counters do not include GitHub API calls made by the runner. Run `node --test worker/test/e2e-lane.test.mjs` offline.
+
 ## Baseline — 2026-12-21 UTC, through 20:55:03
 
 This is a partial day. Counts use run creation time; times are summed job **minutes:seconds**, not wall time, paid minutes or OS-weighted billing. Includes operational workflows for context, not as savings targets. The earlier 667-run count preceded this 671-run snapshot.

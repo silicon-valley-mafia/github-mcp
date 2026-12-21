@@ -1,10 +1,15 @@
 name: "dev: test - tool matrix"
-# Calls EVERY tool of this deployment through its Worker (as an MCP client), only in the throwaway repository
+# Calls EVERY tool of this deployment using the shared MCP lanes, only in the throwaway repository
 # (input "repo", default mcp-tool-sandbox, same owner). Result per tool (PASS / FAIL / LIMITED / SKIP) goes to the
 # run summary and the log; no secrets, no file contents. Never writes to this repository.
 on:
   workflow_dispatch:
     inputs:
+      lane:
+        description: "Hybrid, full Worker, or maximum eligible tunnel coverage"
+        type: choice
+        options: [hybrid, worker, tunnel]
+        default: hybrid
       repo:
         description: "Throwaway repository (same owner) the tests may write to"
         default: "mcp-tool-sandbox"
@@ -22,6 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: custom-github-mcp
+    env:
+      E2E_LANE: ${{ inputs.lane || 'hybrid' }}
+      E2E_WORKER_SAMPLE: ${{ vars.E2E_WORKER_SAMPLE }}
+      E2E_WORKER_BUDGET: ${{ vars.E2E_WORKER_BUDGET || 400 }}
+      E2E_LEDGER: ${{ github.workspace }}/.e2e-counts-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -40,13 +50,20 @@ jobs:
           echo "::add-mask::$url"
           echo "::add-mask::${url#https://}"
           echo "WORKER_URL=$url" >> "$GITHUB_ENV"
+      - name: Exercise Worker refusals and audit with isolated fixtures
+        run: |
+          node --test worker/test/{profiles-worker,workflow-writes,audit-worker,full-app-worker,e2e-lane}.test.mjs > "$RUNNER_TEMP/worker-fixtures.tap" || { echo "Worker fixture failure"; exit 1; }
       - name: "Run the tool matrix"
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
           E2E_REPO: ${{ inputs.repo }}
-        run: node runner/e2e-tools.mjs
+        run: node --import ./scripts/e2e-client.mjs runner/e2e-tools.mjs
       - name: "Summary"
         if: always()
         run: |
           [ -f e2e/tools-result.md ] && cat e2e/tools-result.md >> "$GITHUB_STEP_SUMMARY" || true
           [ -f e2e/tools-result.json ] && { echo '```json'; cat e2e/tools-result.json; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+      - name: "Report E2E lanes and enforce Worker budget"
+        if: always()
+        run: node scripts/e2e-client.mjs report

@@ -219,6 +219,8 @@ GitHub variables are separate writes. The Worker retains the previous view throu
 
 ## Cloudflare Free: daily quotas and background inventory
 
+For manual E2E checks, use [hybrid lanes and request budgets](CI.md#e2e-lanes-and-worker-request-budgets) to keep real Worker coverage while moving bulk calls to the serving runner. Select `worker` for full-path checks. Scheduled smoke, OAuth, protocol and layout remain Worker-only. Missing tunnel access falls back to Worker requests, not skipped tests. Check the run summary for actual spend. `E2E_WORKER_BUDGET` is a post-run assertion, not a daily quota or a stop switch.
+
 Account-wide, **00:00 UTC** reset. Admin → Usage → **Cloudflare daily quota** shows used / limit, percentage and projected end of day (ceiling of usage × 86,400 / elapsed UTC seconds at sample time). These are adaptive analytics estimates, not a billing ledger. The existing Status alerts show 50% and 80% levels by default (table below) based on measured use, not projection. The sampler logs threshold crossings. No new alert transport.
 
 | Resource | Free per UTC day | 50% | 80% |

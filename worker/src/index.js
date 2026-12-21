@@ -1665,6 +1665,30 @@ async function runnerSaverOn(env) {
   return saverOn(hints ? Object.assign(Object.create(env), hints) : env);
 }
 async function handleHealth(request, env) {
+  // Only an authenticated E2E job may discover a public Actions runner.
+  // Never attach this information to ordinary health, client or poll replies.
+  if (request.headers.get('x-e2e-discovery') === '1') {
+    if (!env.RUNNER_KEY || !await runnerKeyOk(request,env)) return json({available:false},401);
+    const key=await clientKeyMatch(request,env);
+    if (!key) return json({available:false},401);
+    if (env.PC_PROVIDER==='on' || layoutOf(env)!=='single') return json({available:false});
+    const runner=await getRunner(env,true);
+    if (!runner || runner.transport==='vpc' || !TUNNEL_RE.test(runner.url) ||
+        !/^\d{1,20}$/.test(runner.run_id)) return json({available:false});
+    const conn=await connectionProfile(env,key), p=conn?.profile;
+    // Narrowed, expiring or rate-limited profiles need per-call Worker decisions.
+    if (p && (!p.enabled || p.tier!=='full' || p.expires_at || p.calls_per_minute ||
+        ['allow_tools','deny_tools','repos','write_branches','deny_paths','api_rules'].some(k=>p[k].length)))
+      return json({available:false});
+    const guard=conn?.codeGuard || codeGuardOf(null,env);
+    return json({available:true,origin:runner.url,run:String(runner.run_id),context:{
+      'x-mcp-conn':await keyId(key),'x-mcp-code-guard':guard.spec || 'off',
+      'x-mcp-tokens':extraTokensHeader(p || null),'x-mcp-token-pin':tokenPinHeader(p || null),
+      'x-mcp-token-access':tokenAccessHeader(p || null),
+      ...(copyGuardHeader(p || null,!!guard.lock)?{'x-mcp-copy-guard':'1'}:{}),
+      ...(env.QUEUE_SHARE_MAX?{'x-mcp-queue-share':String(env.QUEUE_SHARE_MAX)}:{})
+    }});
+  }
   // run.sh only needs its own fresh registration and the saver hint. Do
   // not warm the routing memo here or repair missing records on a poll.
   const slot = request.headers.get('x-runner-poll');

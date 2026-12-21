@@ -8,6 +8,11 @@ name: "dev: test - end-to-end"
 on:
   workflow_dispatch:
     inputs:
+      lane:
+        description: "Hybrid, full Worker, or maximum eligible tunnel coverage"
+        type: choice
+        options: [hybrid, worker, tunnel]
+        default: hybrid
       as_schedule:
         description: "true = treat this run as the scheduled health check (HEALTH_CHECK_DAYS decides). Set by the Worker's schedule backstop."
         required: false
@@ -46,6 +51,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: custom-github-mcp
+    env:
+      E2E_LANE: ${{ (github.event_name == 'schedule' || inputs.as_schedule == 'true') && 'worker' || inputs.lane || 'hybrid' }}
+      E2E_WORKER_SAMPLE: ${{ vars.E2E_WORKER_SAMPLE }}
+      E2E_WORKER_BUDGET: ${{ vars.E2E_WORKER_BUDGET || 150 }}
+      E2E_LEDGER: ${{ github.workspace }}/.e2e-counts-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
       - name: "Fresh e2e-test branch"
@@ -64,7 +74,11 @@ jobs:
       - name: "Run"
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
         run: bash runner/e2e.sh
+      - name: "Report E2E lanes and enforce Worker budget"
+        if: always()
+        run: node scripts/e2e-client.mjs report
       - name: "Save result (summary + branch e2e-test)"
         if: always()
         run: |
