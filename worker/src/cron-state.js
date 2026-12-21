@@ -3,7 +3,8 @@
 async function rpc(env,op,key,value) {
   const ns=env.AUTH_GUARD;
   const target=ns.get(ns.idFromName('cron-state-v1'));
-  const r=await target.fetch('https://auth-guard/',{method:'POST',body:JSON.stringify({op,key,value})});
+  const r=await target.fetch('https://auth-guard/',{method:'POST',body:JSON.stringify({op,key,value}),
+    ...(key==='runtime_settings'?{signal:AbortSignal.timeout(1500)}:{})});
   if(!r.ok) throw Error('cron state unavailable');
   return r.json();
 }

@@ -226,7 +226,8 @@ const toolText = (id, text, isError) => rpcResult(id, { content: [{ type: "text"
 
 async function getRunner(env, fresh = false, role = "a") {
   const m = mems[role];
-  if (!fresh && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
+  const binding = env.__rawState || env.STATE;
+  if (!fresh && m.kv === binding && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
   let r = await env.STATE.get(KEYS[role].runner, "json");
   // M4 (PR #402 review 2): KV has no compare-and-delete, so a delete racing a registration can still lose a live
   // runner's KV record. The lock (atomic, written first on register) is the backstop: no runner in KV -> ask it once
@@ -238,8 +239,8 @@ async function getRunner(env, fresh = false, role = "a") {
       try { await env.STATE.put(KEYS[role].runner, JSON.stringify(r)); } catch {}
     }
   }
-  if (mems[role] !== m) return fresh ? r : mems[role].runner;
-  mems[role] = { runner: r || null, at: Date.now() };
+  if (mems[role] !== m) return fresh || mems[role].kv !== binding ? r : mems[role].runner;
+  mems[role] = { kv: env.__rawState || env.STATE, runner: r || null, at: Date.now() };
   return mems[role].runner;
 }
 
@@ -256,7 +257,7 @@ export function sameRunner(a, b) {
 async function forgetRunner(env, dead, role = "a") {
   // M4: forgetting a dead runner used to clear this instance's cache even when a NEWER runner had registered since.
   const m = mems[role];
-  if (!dead || !m.runner || sameRunner(m.runner, dead)) mems[role] = { runner: null, at: Date.now() };
+  if (!dead || !m.runner || sameRunner(m.runner, dead)) mems[role] = { kv: env.__rawState || env.STATE, runner: null, at: Date.now() };
   // That runner came up after our last wake, so that wake was served: allow a new one right away.
   if (dead && Number(dead.at) > wakeMem[role]) wakeMem[role] = 0;
   if (dead) await lockCall(env, "release", Number(dead.at) || 0, role);
@@ -284,17 +285,17 @@ async function forgetRunner(env, dead, role = "a") {
 async function restoreRunner(env, runner, role) {
   const r = await env.STATE.get(KEYS[role].runner, "json");
   if (!r || !sameRunner(r, runner)) await env.STATE.put(KEYS[role].runner, JSON.stringify(runner));
-  mems[role] = { runner, at: Date.now() };
+  mems[role] = { kv: env.__rawState || env.STATE, runner, at: Date.now() };
   const c = await lockCall(env, "current", 0, role);
   if (!c || (c.runner && sameRunner(c.runner, runner))) return;
   if (c.runner) {
     await env.STATE.put(KEYS[role].runner, JSON.stringify(c.runner));
-    mems[role] = { runner: c.runner, at: Date.now() };
+    mems[role] = { kv: env.__rawState || env.STATE, runner: c.runner, at: Date.now() };
     return;
   }
   const k = await env.STATE.get(KEYS[role].runner, "json");
   if (k && sameRunner(k, runner)) await env.STATE.delete(KEYS[role].runner);
-  mems[role] = { runner: null, at: Date.now() };
+  mems[role] = { kv: env.__rawState || env.STATE, runner: null, at: Date.now() };
 }
 
 // After a KV write/delete of the runner record: a registration the lock has (newer, serialized there) that KV lost
@@ -1419,8 +1420,8 @@ async function handleRegister(request, env) {
   const held = mems[role] && mems[role].runner;
   if (held && held.gen && !sameRunner(held, runner)) {
     const c = await lockCall(env, "current", 0, role);
-    mems[role] = { runner: (c && c.runner) || runner, at: Date.now() };
-  } else mems[role] = { runner, at: Date.now() };
+    mems[role] = { kv: env.__rawState || env.STATE, runner: (c && c.runner) || runner, at: Date.now() };
+  } else mems[role] = { kv: env.__rawState || env.STATE, runner, at: Date.now() };
   return json({ ok: true, role, tools_saved: toolsSaved, transport: vpc ? "vpc" : "quick" });
 }
 
@@ -1459,14 +1460,14 @@ async function handleUnregister(request, env) {
       }
     }
     await env.STATE.delete(KEYS[role].runner);
-    mems[role] = { runner: null, at: Date.now() };
+    mems[role] = { kv: env.__rawState || env.STATE, runner: null, at: Date.now() };
     await settleFromLock(env, role, r); // a registration that landed between the read and the delete
     // Free the wake mark this runner holds since it registered (a newer wake for another run is kept).
     await lockCall(env, "release", Number(r.at) || 0, role);
     return json({ ok: true, unregistered: true });
   }
   const m = mems[role];
-  if (m.runner && b.run_id && String(m.runner.run_id) === String(b.run_id)) mems[role] = { runner: undefined, at: 0 };
+  if (m.runner && b.run_id && String(m.runner.run_id) === String(b.run_id)) mems[role] = { kv: env.__rawState || env.STATE, runner: undefined, at: 0 };
   return json({ ok: true, unregistered: false, note: "not the current runner; nothing changed" });
 }
 export const _getRunner = (env) => getRunner(env);
