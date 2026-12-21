@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
+import { mkdir, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { startAdmin, CANARY } from './click-all-server.mjs';
 import { routes } from '../admin-ui/src/core/router.js';
 
 const sizes = [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080],[2560,1440]];
 const controls = 'button,a[href],input,select,textarea,[tabindex="0"]';
+const out = process.env.OUT_DIR || 'admin-next-report';
+const report = [];
+await mkdir(out, {recursive:true});
 async function scan(page) {
   const snapshot = await page.evaluate(() => [document.documentElement.outerHTML, location.href,
     JSON.stringify(localStorage), JSON.stringify(sessionStorage)].join('\n'));
@@ -12,6 +17,11 @@ async function scan(page) {
   const problems = await page.evaluate(() => {
     const errors = [];
     if (document.documentElement.scrollWidth > innerWidth) errors.push('horizontal overflow');
+    for (const target of document.querySelectorAll('button,input,select,textarea,nav a,dialog a')) {
+      if (!target.getClientRects().length) continue;
+      const {width,height} = target.getBoundingClientRect();
+      if (width < 44 || height < 44) errors.push(`small target: ${target.tagName} ${width}x${height}`);
+    }
     const lum = color => color.match(/\d+/g).slice(0,3).reduce((sum, n, i) => {
       const x = n / 255;
       return sum + [0.2126,0.7152,0.0722][i] * (x <= .04045 ? x/12.92 : ((x+.055)/1.055)**2.4);
@@ -34,7 +44,7 @@ async function exercise(browser, width, height, colorScheme) {
   const page = await browser.newPage({ viewport: {width,height}, colorScheme });
   page.setDefaultTimeout(8000);
   const errors = [], seen = new Set(), clicked = new Set();
-  const key = el => el.getAttribute('href') || el.name || el.textContent.trim();
+  const key = el => `${location.pathname}${document.querySelector('form') ? ':login' : ''} :: ${el.getAttribute('href') || el.name || el.textContent.trim()}`;
   const inventory = async () => {
     for (const el of await page.locator(controls).all()) if (await el.isVisible()) seen.add(await el.evaluate(key));
   };
@@ -57,6 +67,7 @@ async function exercise(browser, width, height, colorScheme) {
       if (!await el.isVisible() || !await el.isEnabled()) continue;
       await page.keyboard.press('Tab');
       assert.ok(await el.evaluate(e => e === document.activeElement), 'unexpected tab order');
+      assert.ok(await el.evaluate(e => e.matches(':focus-visible') && getComputedStyle(e).outlineStyle !== 'none'), 'missing focus ring');
     }
   }
   let api = 0;
@@ -70,6 +81,15 @@ async function exercise(browser, width, height, colorScheme) {
   page.on('console', msg => { if (msg.text().includes('CSP:') || msg.text().includes('CANARY')) errors.push('console'); });
   try {
     const root = server.base + '/admin/next';
+    const stop = 'header button.danger';
+    const signIn = async (password = server.password) => {
+      for (const [name,value] of [['passcode',server.passcode],['password',password]]) {
+        await click(`[name=${name}]`);
+        await page.locator(`[name=${name}]`).fill(value);
+      }
+      await click('form button');
+    };
+    const screenshot = name => page.screenshot({path:join(out, `${width}x${height}-${colorScheme}-${name}.png`)});
     const login = await page.goto(root);
     const loginBytes = (await login.body()).length;
     assert.ok(loginBytes <= 4000);
@@ -77,30 +97,57 @@ async function exercise(browser, width, height, colorScheme) {
     await tabWalk();
     await themes();
     assert.equal(api, 0);
-    for (const name of ['passcode','password']) {
-      await click(`[name=${name}]`);
-      await page.locator(`[name=${name}]`).fill(server[name]);
-    }
+    const wrong = page.waitForResponse(r => r.url().endsWith('/admin/login'));
+    await signIn('wrong fixture password');
+    assert.equal((await wrong).status(),401);
+    await page.getByText('Sign-in failed. Check your details.', {exact:true}).waitFor();
+    await page.route('**/admin/login', r => r.fulfill({status:429, json:{error:'rate limited'}}), {times:1});
+    await signIn();
+    await page.getByText('Too many attempts. Try later.', {exact:true}).waitFor();
+    await scan(page);
+    // Fields have been reset; no credential values are in the artifact.
+    await screenshot('login');
     const before = server.outbound.length;
     const shell = page.waitForResponse(r => r.url() === root && r.request().isNavigationRequest());
-    await click('form button');
+    await signIn();
     const shellBytes = (await (await shell).body()).length;
     await page.locator('.card button:enabled:not([role])').waitFor();
+    const firstViewApiCalls = api;
     const github = server.outbound.slice(before).filter(line => /github\.com/i.test(line)).length;
     console.log({width,height,colorScheme,loginBytes,shellBytes,api,github});
     assert.ok(shellBytes <= 3000 && api > 0 && api <= 3);
     assert.equal(github, 0);
     await scan(page);
-    for (const [id, label, classic] of routes()) {
-      const path = `/admin/next/${id}`;
-      await click(`nav a[href="${path}"]`);
-      await page.waitForURL(root + '/' + id);
+    await screenshot('home');
+    await page.evaluate(() => { window.phase6bMarker = true; });
+    await click('nav a[href="/admin/next/agents"]');
+    await page.waitForURL(root + '/agents');
+    assert.ok(await page.evaluate(() => window.phase6bMarker), 'navigation reloaded the document');
+    assert.equal(await page.locator('h1').textContent(),'Agents');
+    assert.equal(await page.locator('h1').evaluate(el => el === document.activeElement),true);
+    await page.goBack();
+    assert.equal(await page.locator('h1').textContent(),'Home');
+    await page.goForward();
+    assert.equal(await page.locator('h1').textContent(),'Agents');
+    assert.ok(await page.evaluate(() => window.phase6bMarker));
+    for (const [id, label, classic] of [...routes(), ['more/components','Components',null]]) {
+      const current = root + '/' + id;
+      await page.goto(current);
       assert.equal(await page.locator('h1').textContent(), label);
       if (id === 'home') await page.locator('.card button:enabled:not([role])').waitFor();
       await inventory();
       await tabWalk();
       await themes();
-      await click('header button');
+      for (const [target] of routes()) {
+        const next = '/admin/next/' + target;
+        await click(`nav a[href="${next}"]`);
+        await page.waitForURL(server.base + next);
+        if (current !== server.base + next) {
+          await page.goBack();
+          await page.waitForURL(current);
+        }
+      }
+      await click(stop);
       await inventory();
       await scan(page);
       for (const selector of ['dialog a','dialog button']) {
@@ -109,8 +156,8 @@ async function exercise(browser, width, height, colorScheme) {
       }
       await page.keyboard.press('Escape');
       await page.locator('dialog').waitFor({state:'hidden'});
-      assert.ok(await page.locator('header button').evaluate(el => el === document.activeElement));
-      await click('header button');
+      assert.ok(await page.locator(stop).evaluate(el => el === document.activeElement));
+      await click(stop);
       await click('dialog button');
       if (id === 'home') {
         await click('[role=switch]');
@@ -125,21 +172,69 @@ async function exercise(browser, width, height, colorScheme) {
         await page.locator('.metric').first().waitFor();
         await scan(page);
       }
-      await click('header button');
+      if (id === 'more/components') {
+        const control = label => `button:text-is("${label}")`;
+        for (const label of ['List','Detail','Alpha','Beta']) await click(control(label));
+        await inventory();
+        for (const label of ['Remove Alpha','Remove Beta']) await click(control(label));
+        await click('input[type=search]');
+        await page.locator('input[type=search]').fill('Custom');
+        await inventory();
+        await click(control('Add typed label'));
+        await inventory();
+        await click(control('Remove Custom'));
+        await click(control('Retry example'));
+        await click('[role=switch]');
+        await click(control('Review and save'));
+        await inventory();
+        await scan(page);
+        await click(control('Cancel review'));
+        await click(control('Review and save'));
+        await click(control('Save example'));
+        await inventory();
+        await click(control('Undo'));
+        await scan(page);
+        await screenshot('components');
+      }
+      await click(stop);
       await click('dialog a');
       await page.waitForURL(server.base + '/admin#stop');
       await page.locator('#stop').waitFor({state:'attached'});
-      await page.goto(root + '/' + id);
-      await click('main a');
-      await page.waitForURL(server.base + classic);
-      await page.goto(root + '/' + id);
+      await page.goto(current);
+      if (classic) {
+        await click('main a');
+        await page.waitForURL(server.base + classic);
+        await page.goto(current);
+      }
+      await page.route('**/admin/logout', r => r.fulfill({status:503,body:'unavailable'}), {times:1});
+      await click('header button:not(.danger)');
+      await page.getByText('Could not log out. Try again.', {exact:true}).waitFor();
     }
+    await page.goto(root + '/home');
+    await page.locator('.card button:enabled:not([role])').waitFor();
+    const admin = JSON.parse(server.m.get('admin'));
+    for (const session of admin.sessions) session.exp = Date.now() - 1;
+    server.m.set('admin', JSON.stringify(admin));
+    await click('.card button:not([role])');
+    await page.locator('form').waitFor();
+    await scan(page);
+    await signIn();
+    await page.locator('header button:not(.danger)').waitFor();
+    await click('header button:not(.danger)');
+    await page.locator('form').waitFor();
+    const afterLogout = await page.request.get(server.base + '/admin/next-data/quota');
+    assert.equal(afterLogout.status(),401);
     const missed = [...seen].filter(k => !clicked.has(k));
     console.log({inventory:[...seen],clicked:[...clicked],missed});
+    report.push({width,height,colorScheme,loginBytes,shellBytes,firstViewApiCalls,firstViewGithubCalls:github,inventory:[...seen],clicked:[...clicked],missed});
     assert.deepEqual(missed, []);
     assert.deepEqual(errors, []);
     assert.equal(server.crashes.length, 0);
+  } catch (error) {
+    report.push({width,height,colorScheme,failure:error.name,inventory:[...seen],clicked:[...clicked]});
+    throw error;
   } finally {
+    await writeFile(join(out,'report.json'),JSON.stringify(report,null,2));
     await page.close();
     server.close();
   }
