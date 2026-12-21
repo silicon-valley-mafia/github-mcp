@@ -1,4 +1,4 @@
-import {action,element,link,undoToast} from '../ui/components.js';
+import {action,element,link,undoToast,uiSwitch} from '../ui/components.js';
 import {canonicalRunnerSetting} from '../../../src/runner-settings.js';
 import {canonicalRepoSetting} from '../../../src/repo-settings.js';
 import {parseListed} from '../../../src/listing.js';
@@ -165,6 +165,7 @@ function repos(box,data) {
 }
 export function serverPage() {
   const root=element('div','','keys');
+  root.append(uiSwitch(true));
   loadPanel(root,'Runner settings',async box=>runner(box,await api('runner-settings')));
   loadPanel(root,'Direct tools',async box=>listed(box,await api('state')));
   loadPanel(root,'Repository targets',async box=>repos(box,await api('repos')));

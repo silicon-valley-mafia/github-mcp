@@ -2,7 +2,6 @@ import { request } from "./core/api.js";
 import { routes, route } from "./core/router.js";
 import { appearance, element, link } from "./ui/components.js";
 import { dashboard, sessionButton, stopButton } from "./pages/home.js";
-import { gallery } from "./pages/gallery.js";
 import * as ui from "./ui/components.js";
 import * as store from "./core/store.js";
 import { assessChange } from "../../src/assess-change.js";
@@ -79,7 +78,7 @@ function start() {
     tab.insertAdjacentHTML("afterbegin", "<svg aria-hidden='true'><use href='#icon-" + id + "'/></svg>");
     nav.append(tab);
   }
-  main.before(header, nav);
+  main.before(header, nav, ui.uiSwitch());
   function render(moveFocus) {
     const [key, title, classic, summary] = route(location.pathname);
     const componentPage = ["/admin/next/more/components", "/admin/next/more/components/"].includes(location.pathname);
@@ -91,7 +90,7 @@ function start() {
     const heading = element("h1", componentPage ? "Components" : title);
     heading.tabIndex = -1;
     main.replaceChildren(heading);
-    if (componentPage) main.append(gallery());
+    if (componentPage) main.append(section("gallery","Components"));
     else if (key === "home") main.append(dashboard());
     else if (key === "agents") main.append(section("agents",title));
     else if (key === "access") main.append(section("keys",title));

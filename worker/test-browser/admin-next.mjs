@@ -178,14 +178,17 @@ async function classicRequests(page, base) {
   } finally { await classic.close(); }
 }
 await mkdir(out, {recursive:true});
-async function scan(page) {
+async function scanCanaries(page) {
   const snapshot = await page.evaluate(() => [document.documentElement.outerHTML, location.href,
     JSON.stringify(localStorage), JSON.stringify(sessionStorage)].join('\n'));
   for (const value of Object.values(CANARY)) assert.ok(!snapshot.includes(value), 'canary exposed');
+}
+async function scan(page) {
+  await scanCanaries(page);
   const problems = await page.evaluate(() => {
     const errors = [];
     if (document.documentElement.scrollWidth > innerWidth) errors.push('horizontal overflow');
-    for (const target of document.querySelectorAll('button,input,select,textarea,nav a,dialog a,main section a')) {
+    for (const target of document.querySelectorAll('button,input,select,textarea,nav a,dialog a,main section a,.ui-choice a')) {
       if (!target.getClientRects().length) continue;
       const {width,height} = target.getBoundingClientRect();
       if (width < 44 || height < 44) errors.push(`small target: ${target.tagName} ${width}x${height}`);
@@ -242,12 +245,20 @@ async function exercise(browser, width, height, colorScheme) {
   }
   let api = 0;
   const chunks = [];
+  let perDocument = new Set(), retryDocument;
   const catalogBodies = new Map();
   await stubCatalog(page,catalogBodies);
   page.on('pageerror', e => errors.push(e.name));
   page.on('request', req => {
-    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands|server|signin|backups|checks|usage|events)\.[a-f0-9]{20}\.js$/);
-    if (chunk) chunks.push(chunk[1]);
+    if(req.isNavigationRequest() && req.frame()===page.mainFrame())perDocument=new Set();
+    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands|server|signin|backups|checks|usage|events|gallery)\.[a-f0-9]{20}\.js$/);
+    if (chunk) {
+      const name=chunk[1];
+      if(perDocument.has(name) && !(perDocument===retryDocument && name==='agents' && chunks.length===1))
+        errors.push('duplicate section in one document: '+name);
+      perDocument.add(name);
+      chunks.push(name);
+    }
     if (/^\/admin\/(api|next-data)\//.test(new URL(req.url()).pathname)) api++;
   });
   await page.addInitScript(() => {
@@ -313,6 +324,7 @@ async function exercise(browser, width, height, colorScheme) {
       };
     });
     assert.deepEqual(chunks, []);
+    retryDocument=perDocument;
     await page.route('**/admin/assets/agents.*.js', r => r.abort(), {times:1});
     await page.evaluate(() => { window.phase6bMarker = true; });
     await click('nav a[href="/admin/next/agents"]');
@@ -386,9 +398,19 @@ async function exercise(browser, width, height, colorScheme) {
       if (id === 'agents') await page.locator('input[name=agents]').waitFor();
       if (id === 'access') await page.locator('.keys input[type=password]').waitFor();
       if (id === 'commands') await page.getByText('2 of 3 commands allowed',{exact:true}).waitFor();
+      if (id === 'more/components') await page.getByRole('button',{name:'List',exact:true}).waitFor();
+      const entry={agents:'agents',access:'keys',commands:'commands','more/components':'gallery'}[id];
+      assert.deepEqual([...perDocument],entry?[entry]:[]);
       await inventory();
       await tabWalk();
       await themes();
+      await click('body > aside.ui-choice button');
+      await click('dialog[open] button:text-is("Cancel")');
+      const back=page.locator('body > aside.ui-choice a');
+      assert.equal(await back.getAttribute('href'),'/admin/classic');
+      // Exercise without discarding this page's fixtures. Follow the real link below.
+      await back.evaluate(a=>a.addEventListener('click',e=>e.preventDefault(),{once:true}));
+      await click(back);
       for (const [target] of routes()) {
         const next = '/admin/next/' + target;
         await click(`nav a[href="${next}"]`);
@@ -1010,6 +1032,10 @@ async function exercise(browser, width, height, colorScheme) {
           await page.waitForURL(current+'/'+section);
           await page.getByRole('heading',{name:title,level:1}).waitFor();
           if(section==='server') {
+            await click(control('ADMIN_UI'));
+            await control('ADMIN_UI').selectOption({label:'new'});
+            await click(button('Review default'));
+            await click(button('Cancel'));
             await click(page.locator('summary:text-is("Worker")'));
             await change('QUEUE_SHARE_MAX','101');
             await click(button('Review runner settings'));
@@ -1112,7 +1138,8 @@ async function exercise(browser, width, height, colorScheme) {
             await review('Review archive settings');match('events:config');
             await review('Write pending events');
           }
-          assert.ok(chunks.slice(before).length && chunks.slice(before).every(n=>n===section));
+          // Server explicitly reloads twice, all other sections have one document.
+          assert.deepEqual(chunks.slice(before),section==='server'?['server','server','server']:[section]);
           await scan(page);
           assert.ok(!(await page.content()).includes('CANARY_'));
           for(const anchor of await page.locator('main a:not([href="/admin/next/more"])').all()) {
@@ -1135,6 +1162,44 @@ async function exercise(browser, width, height, colorScheme) {
       await page.getByText('Outcome unknown. Check Home before repeating.',{exact:true}).waitFor();
       await click(button('Cancel'));
     }
+    // Both clients, using the same real fixture session at every size and scheme.
+    const session=async()=> (await context.cookies()).find(c=>c.name==='gm_admin')?.value;
+    const initial=await session();
+    assert.ok(initial);
+    await page.goto(server.base+'/admin/server');
+    await page.locator('#uiSwitch').waitFor();
+    await scanCanaries(page);
+    await page.getByText('Try the new admin page',{exact:true}).click();
+    await page.waitForURL(root+'/more/server');
+    await page.locator('body > aside a').click();
+    await page.waitForURL(server.base+'/admin/classic');
+    await page.click('#uiSwitch');
+    await page.click('#uiCancel');
+    await page.click('nav.tabs a[href="/admin/classic/server"]');
+    await page.selectOption('#uiChoice',{label:'new'});
+    await page.click('#uiSettings');
+    await page.click('#uiApply');
+    await page.waitForURL(root+'/more/server');
+    await page.locator('body[data-ui=new] [name=ADMIN_UI]').waitFor();
+    assert.ok(initial===await session(),'classic switch changed session');
+    const redirected=await page.goto(server.base+'/admin');
+    assert.equal((await redirected.request().redirectedFrom().response()).status(),302);
+    await page.waitForURL(root+'/home');
+    await page.locator('.metric strong').first().waitFor();
+    await scan(page);
+    await page.getByText('Back to classic',{exact:true}).click();
+    await page.locator('#uiSwitch').waitFor();
+    await scanCanaries(page);
+    await page.getByText('Try the new admin page',{exact:true}).click();
+    await page.getByRole('button',{name:'Make classic the default'}).click();
+    await scan(page);
+    await page.getByRole('button',{name:'Save default'}).click();
+    await page.waitForURL(server.base+'/admin/classic');
+    await page.locator('#uiSwitch').waitFor();
+    assert.ok(initial===await session(),'new switch changed session');
+    assert.equal((await page.goto(server.base+'/admin')).request().redirectedFrom(),null);
+    await page.locator('#app').waitFor();
+    await scanCanaries(page);
     await page.goto(root + '/home');
     await page.locator('.metric strong >> nth=0').waitFor();
     const admin = JSON.parse(server.m.get('admin'));

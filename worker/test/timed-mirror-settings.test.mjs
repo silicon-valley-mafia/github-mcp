@@ -22,7 +22,7 @@ const BASE_NAMES = ["UPLOAD_IDLE_MS", "UPLOAD_MAX_OPEN", "UPLOAD_MAX_TOTAL_MB", 
   "LOG_KEEP_RECENT", "LOG_KEEP_MAX_PER_SWEEP", "STORAGE_EVERY_MIN", "STORAGE_WARN_MB", "STORAGE_FULL_MB", "HEALTH_CHECK_DAYS", "QUEUE_SHARE_MAX"];
 const BASE_RULE_NAMES = ["DEFAULT_TIER", "PROFILES", "AUDIT", "TOOL_LISTING", "RUNNER_LAYOUT", "MCP_ALLOWED_ORIGINS", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "OAUTH",
   "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents",
-  "admin_stop_commands", "admin_stop_code", "admin_session_minutes", "QUEUE_SHARE_MAX"];
+  "admin_stop_commands", "admin_stop_code", "admin_session_minutes", "QUEUE_SHARE_MAX", "ADMIN_UI"];
 // sha256 of the GET /admin/api/runner-settings body of 63d99057 with no repo variable set (computed from that commit's
 // runner-settings.js with the route's own expression)
 // Verify the one appended row separately; keep the historic digest for every preceding byte.
