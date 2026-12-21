@@ -302,20 +302,22 @@ test("read_file_any_size: facts, slices, text vs base64, inline limit", async ()
 test("read_file_any_size: resource links (as=link, too-big slices) + fileLink", async () => {
   const big = Buffer.alloc(450000, 0x42);
   const g = fakeGitHub({ files: { "d/a b.txt": "hi", "big.txt": big.toString(), "e.txt": "" } });
-  const t = A.makeTools({ gh: g.gh });
+  // Resolve the moving name once; the fixture maps its immutable SHA to this snapshot.
+  const pin='a'.repeat(40);
+  const t = A.makeTools({gh:(m,p,...args)=>p.includes('/commits?')?{data:[{sha:pin}]}:g.gh(m,p.replace(pin,'main'),...args)});
   let r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "d/a b.txt", as: "link", ref: "main" });
   assert.equal(r.text, undefined);
   assert.match(r.content_note, /as=link/);
-  assert.deepEqual(r.resource_links, [{ uri: `github://${base.owner}/${base.repo}/d/a%20b.txt?ref=main&offset=0&length=2`, name: "a b.txt",
+  assert.deepEqual(r.resource_links, [{ uri: `github://${base.owner}/${base.repo}/d/a%20b.txt?ref=${pin}&offset=0&length=2`, name: "a b.txt",
     mimeType: "text/plain", description: "d/a b.txt bytes 0-1 of 2", size: 2 }]);
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt" });
   assert.equal(r.text, undefined);
   assert.match(r.content_note, /over max_inline_bytes 30000[\s\S]*resources\/read/);
   assert.equal(r.resource_links.length, 1);
-  assert.equal(r.resource_links[0].uri, `github://${base.owner}/${base.repo}/big.txt?offset=0&length=200000`);
+  assert.equal(r.resource_links[0].uri, `github://${base.owner}/${base.repo}/big.txt?ref=${pin}&offset=0&length=200000`);
   assert.equal(r.resource_links[0].description, "big.txt bytes 0-199999 of 450000; next part: offset=200000");
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 400000, max_inline_bytes: 100 });
-  assert.equal(r.resource_links[0].uri, `github://${base.owner}/${base.repo}/big.txt?offset=400000&length=50000`);
+  assert.equal(r.resource_links[0].uri, `github://${base.owner}/${base.repo}/big.txt?ref=${pin}&offset=400000&length=50000`);
   assert.equal(r.resource_links[0].description, "big.txt bytes 400000-449999 of 450000");
   // negative offset = from the end (was silently read from byte 0)
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "e.txt", offset: -5 });
@@ -339,14 +341,14 @@ test("read_file_any_size: resource links (as=link, too-big slices) + fileLink", 
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", ref: "main" });
   assert.equal(r.read_calls.length, 8, "capped at READ_CALLS_MAX");
   assert.equal(A.READ_CALLS_MAX, 8);
-  assert.deepEqual(r.read_calls[0], { tool: "read_file_any_size", arguments: { owner: base.owner, repo: base.repo, path: "big.txt", ref: "main", offset: 0, length: 30000 } });
+  assert.deepEqual(r.read_calls[0], { tool: "read_file_any_size", arguments: { owner: base.owner, repo: base.repo, path: "big.txt", ref: pin, offset: 0, length: 30000, max_inline_bytes: 30000 } });
   assert.deepEqual(r.read_calls[7].arguments.offset, 210000);
   assert.equal(r.read_calls_next_offset, 240000);
   let parts = [];
   for (const c of r.read_calls) { const p = await t[c.tool](c.arguments); assert.equal(p.read_calls, undefined); parts.push(p.text); }
   assert.equal(parts.join(""), "B".repeat(240000));
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 449000, as: "link" });
-  assert.deepEqual(r.read_calls, [{ tool: "read_file_any_size", arguments: { owner: base.owner, repo: base.repo, path: "big.txt", offset: 449000, length: 1000 } }]);
+  assert.deepEqual(r.read_calls, [{ tool: "read_file_any_size", arguments: { owner: base.owner, repo: base.repo, path: "big.txt", ref: pin, offset: 449000, length: 1000, max_inline_bytes: 1000 } }]);
   assert.equal(r.read_calls_next_offset, null);
   assert.match(r.content_note, /read_calls/);
   r = await t.read_file_any_size({ owner: base.owner, repo: base.repo, path: "big.txt", offset: 0, length: 500, max_inline_bytes: 200 });

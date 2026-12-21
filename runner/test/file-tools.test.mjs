@@ -49,7 +49,7 @@ function fakeGh(repos, { failPatchOnce = false, dropPatch = null, branches = ["m
     if (method === "GET" && /^\/git\/ref\/heads\//.test(rest) && branches.includes(rest.slice("/git/ref/heads/".length))) return ok({ object: { sha: head } });
     if (method === "GET" && /^\/git\/ref\/heads\//.test(rest)) return { status: 404, data: {} };
     if (method === "GET" && /^\/git\/commits\//.test(rest)) return ok({ tree: { sha: R.root } });
-    if (method === "GET" && /^\/git\/trees\//.test(rest)) return ok({ tree: R.trees.get(rest.split("/").pop()) || [] });
+    if (method === "GET" && /^\/git\/trees\//.test(rest)) return ok({ tree: R.trees.get(rest.split('?')[0].split('/').pop()) || [] });
     if (method === "GET" && /^\/git\/blobs\//.test(rest)) return R.blobs.get(rest.split("/").pop());
     if (method === "GET" && /^\/contents(\/|\?|$)/.test(rest)) {
       // Like GitHub: a folder (or the root) lists its entries; a file is raw bytes (raw accept) or JSON metadata.
@@ -220,6 +220,11 @@ test("copy_path: dropped connection, our commit already built upon -> written, n
 test("concat_parts joins in order, checks SHA-256, can delete the parts", async () => {
   const p1 = Buffer.from([1, 2, 3]), p2 = Buffer.from("tail\0");
   const whole = Buffer.concat([p1, p2]);
+  for (const existing of [false,true]) {
+    const client=fakeGh({'me/r':fakeRepo({'p1':p1,'p2':p2,...(existing?{'out':['old','100755']}:{})})});
+    await makeFileTools({gh:client}).concat_parts({owner:'me',repo:'r',branch:'main',message:'mode',parts:['p1','p2'],target:'out',overwrite:true});
+    assert.equal(client.posted.trees.at(-1).tree[0].mode,existing?'100755':'100644');
+  }
   const want = crypto.createHash("sha256").update(whole).digest("hex");
   const repos = { "me/r": fakeRepo({ "x.001": p1, "x.002": p2 }) };
   const gh = fakeGh(repos);

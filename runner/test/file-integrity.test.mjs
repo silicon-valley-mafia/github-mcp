@@ -9,6 +9,8 @@ import {makeExtraTools} from '../extra-tools.mjs';
 import {makeUrlTools} from '../url-tools.mjs';
 import {makeIdempotencyStore,withIdempotency,unclearReply} from '../idempotency.mjs';
 import {replacePiece} from '../file-integrity.mjs';
+import { checksum } from '../download-state.mjs';
+function oldParts(n){return [...Array.from({length:n-2},(_,i)=>({name:`data.part0${i+3}`,type:'file',sha:'a'.repeat(40)})),{name:'data.parts.sha256',type:'file',size:300}];}
 
 process.env.ALLOWED_OWNERS='fixture';
 const target={owner:'fixture',repo:'files',branch:'main',message:'fixture'};
@@ -24,8 +26,9 @@ function repo({failBlob=0,ambiguous=false,compare='ahead',move=false,after='X\nA
     if(p.includes('/git/ref/heads/'))return {status:200,data:{object:{sha:head}}};
     if(p.includes('/git/commits/'))return {status:200,data:{tree:{sha:'base'}}};
     if(p.includes('/contents')) {
+      if(opts?.raw && p.includes('data.parts.sha256'))return checksum('data','f'.repeat(64),Array(4).fill({git:'a'.repeat(40)}));
       if(opts?.raw)return Buffer.from(state.updates && p.includes('/data?')?after:'A\nB\nC\n');
-      return {status:200,data:[{name:'data.part03',type:'file'}]};
+      return {status:200,data:oldParts(3)};
     }
     if(p.endsWith('/git/blobs')) {
       if(++state.blobs===failBlob)throw Error('part failed');
@@ -55,7 +58,7 @@ test('T-01: every part, checksum and stale deletion go through one tree and one 
   assert.equal(r.status,'done',r.error);assert.equal(f.updates,1);assert.equal(f.trees.length,1);
   assert.deepEqual(f.trees[0].map(x=>[x.path,x.sha]),[
     ['data.part01',gitBlobSha(data.subarray(0,1000000))],['data.part02',gitBlobSha(data.subarray(1000000))],
-    ['data.parts.sha256',gitBlobSha(Buffer.from(sha256(data)+'  data\n'))],['data.part03',null]]);
+    ['data.parts.sha256',gitBlobSha(checksum('data',sha256(data),[data.subarray(0,1000000),data.subarray(1000000)].map(b=>({git:gitBlobSha(b)}))))],['data.part03',null]]);
   assert.deepEqual(r.saved.commits,['ours']);
 });
 test('T-01/06: second blob fault never publishes; poll and immediate reply report failure',async t=>{
@@ -159,7 +162,7 @@ test('T-06: keyed terminal errors are not successes; pending repeats inspect the
 test('T-01: branch race recomputes stale paths against the winning commit, never publishes an intermediate part',async t=>{
   const f=repo({move:true});
   const gh=async(method,p,...rest)=>{
-    if(p.includes('/contents')&&p.endsWith('ref=later')) return {status:200,data:[{name:'data.part03',type:'file'},{name:'data.part04',type:'file'}]};
+    if(p.includes('/contents?')&&p.endsWith('ref=later')) return {status:200,data:oldParts(4)};
     return f.gh(method,p,...rest);
   };
   const r=await download(t,gh,Buffer.alloc(1500000))({...save,branch:'retry-split'});
