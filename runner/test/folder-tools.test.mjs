@@ -339,3 +339,20 @@ test("pathKind: listing capped at 1,000 entries -> asks for the exact path (abse
   assert.equal(await pathKind(gh, "me", "t", "dl/there.zip", "main"), "file");
   assert.equal(await pathKind(gh, "me", "t", "dl/sub", "main"), "dir");
 });
+
+test('T-10/T-11: oversized ZIP budgets advance, all folder calls yield data',async()=>{
+  const {makeTools}=await import('../aggregator.mjs');
+  const body=Buffer.alloc(120001,65);
+  const t=makeFolderTools({gh:fakeGh(tarball([['docs/big.txt',body]]))}).tools;
+  const args={owner:'me',repo:'r',path:'docs'};
+  const z=await t.download_folder({...args,length:10,max_inline_bytes:5,manifest_limit:0});
+  assert.equal(z.next_offset,5);assert.equal(Buffer.from(z.content_base64,'base64').length,5);
+  const result=await t.download_folder({...args,format:'files',max_inline_bytes:50000});
+  const read=makeTools({gh:async(m,p,b,o)=>o?.raw?body:{data:[]}});
+  const chunks=[];
+  for(const c of result.files[0].read_calls){
+    assert.equal(c.arguments.ref,result.commit);assert.ok(c.arguments.max_inline_bytes>=c.arguments.length);
+    const reply=await read[c.tool](c.arguments);assert.equal(reply.read_calls,undefined);chunks.push(Buffer.from(reply.text));
+  }
+  assert.deepEqual(Buffer.concat(chunks),body);
+});
