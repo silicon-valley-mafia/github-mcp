@@ -1490,7 +1490,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // G8 (owner 2026-12-14: "swift control over the access in an emergency"): one click locks workflow files AND the
   // guarded server code for every connection (also those allowed to write workflows); one click unlocks. "set" changes
   // which repositories / folders are guarded. Stored in the profiles store like the emergency stop (snapshot too);
-  // the Worker reads it per call (KV can take up to about 60 s to reach every location).
+  // the Worker evaluates it per call with a 5-second guarded profile cache.
   if (path === "/admin/api/codeguard" && request.method === "POST") {
     const b = postBody;
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
@@ -1515,7 +1515,7 @@ async function handleAdminLocked(request, env, path, deps) {
     await policyTxn(env, "guard", data);
     await saveState(env, s);
     const snapshot = await requestSnapshot(env, "admin page: " + what);
-    return j({ ok: true, code_guard: codeGuardOf(data, env), snapshot, note: "applies to the next call of each connection (within about 60 s everywhere)" });
+    return j({ ok: true, code_guard: codeGuardOf(data, env), snapshot, note: "applies here immediately and within 5 seconds in other guarded Worker isolates" });
   }
 
   // #135 emergency stop: switch every enabled connection off in ONE profile write, remember which ones, and "resume"
@@ -1538,7 +1538,7 @@ async function handleAdminLocked(request, env, path, deps) {
       noteLifecycle(env, { kind: "stop", stop_at: data.paused.at, at: data.updated_at }); // 3d: committed Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop");
-      return j({ ok: true, stopped: ids, snapshot, note: "applies to the next call of each connection (the Worker reads permissions per call; Cloudflare KV can take up to about 60 s to reach every location)" });
+      return j({ ok: true, stopped: ids, snapshot, note: "applies here immediately and within 5 seconds in other guarded Worker isolates; calls already sent are not cancelled" });
     }
     if (b.action === "resume") {
       if (!data.paused) return j({ error: "no emergency stop is active" }, 409);
@@ -1620,7 +1620,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <div id="uout"></div>
 </section>
 <section data-v="connections"${hid("connections")}>
-<h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Changes apply on the next call.</p>
+<h2>Connections</h2><p class="muted">One line per client key in MCP_KEY (short hash id, never the key) and per OAuth sign-in. <b>Click a line</b> to open it in the side panel: every setting explained, presets, Save. Allow up to 5 seconds for profile changes in other guarded Worker isolates.</p>
 <table><thead><tr><th>id / label</th><th>tier</th><th>on</th><th>what it may do</th></tr></thead><tbody id="rows"></tbody></table>
 <h3>Presets</h3><p class="muted">To use one: click a connection above, pick the preset in the side panel's <b>Preset</b> list, press <b>Apply</b>, check the fields, then <b>Save</b>. This server has <b>no second confirmation</b> before a write, so choose the narrowest preset that does the job. Workflow-file writes are never turned on by a preset.</p>
 <table><thead><tr><th>built-in preset</th><th>what it allows</th></tr></thead><tbody id="pstab"></tbody></table>

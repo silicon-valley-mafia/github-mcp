@@ -112,7 +112,7 @@ concurrency slot.
 **Emergency stop.** This switches **every enabled connection off** in one step (one storage write) and remembers which
 ones it switched off. **Resume** switches exactly those back on; connections that were already off stay off. Use it
 when an agent misbehaves and you are not sure which key it uses.
-- It takes effect on each connection's next call. Cloudflare KV can take up to about 60 s to reach every location.
+- A confirmed Emergency stop or connection disable applies immediately in the saving Worker isolate and within **5 seconds** in other guarded isolates. Calls already dispatched are not cancelled. If the guard cannot confirm current permissions at refresh, the Worker refuses profile-dependent calls rather than extending cached access.
 - OAuth sign-ins are covered the same way: their calls are refused while they are stopped.
 - A key added to `MCP_KEY` *after* the stop is not stopped. It starts at `DEFAULT_TIER`, normally read-only.
 - If you tick **on** for a stopped connection's row and Save, that connection is switched on again early.
@@ -298,7 +298,7 @@ workflow edits, deletes and admin calls stay off unless you need them.
   they survive turning the page off and are in every permission snapshot. Your presets are also listed under the
   connection list.
 
-**Save** stores the connection; it applies on the next call. **Reset to default** returns it to the default (the
+**Save** stores the connection. Allow up to **5 seconds** for other guarded Worker isolates to pick up permission changes. **Reset to default** returns it to the default (the
 page asks first: removing stored limits can give the connection MORE access; earlier versions stay in its history).
 
 When a save gives **more** access, the page first lists those changes and asks you to confirm. A save counts as giving

@@ -69,6 +69,8 @@ editing workflow files).
 (Work item #76 = per-connection permissions. Built in Worker 0.4.0 and live today; the heading keeps its old wording
 because other pages link to it.)
 
+**Profile freshness.** A confirmed connection disable or Emergency stop takes effect immediately in the saving isolate and within **5 seconds** in every other guarded Worker isolate. This does not cancel work already sent. The 5-second profile window does not slide on hits. A connection absent from the cached document forces a fresh KV read and guard check before the default tier can apply. Unknown connections are blocked during a stop. A failed guard check refuses the call; it does not revoke a grant or require signing in again. The separate OAuth grant cache remains 5 seconds. The 30-second tool catalog contains metadata only: filtering, expiry and call authorization run for each caller.
+
 The token above is what the **server** may do. On top of it, each client key (connection) gets its own limits,
 enforced in the Worker **before** anything reaches the runner:
 
