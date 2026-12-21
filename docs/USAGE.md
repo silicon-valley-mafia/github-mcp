@@ -1,5 +1,8 @@
 # Using the custom GitHub MCP
 
+### Upload errors
+
+Upload successes retain the runner response body. Failures use safe JSON instead of runner diagnostics. Check `reason`: `invalid_or_expired` (request a fresh target), `bad_size` (check Content-Length and actual bytes), `too_large`, `bad_id`, `expired`, `conflict`, `unauthorized`, `forbidden`, `rate_limited`, `unavailable` or `refused`. A target belonging to another connection gets the same response as an unknown or expired target.
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 What this file is for: how to connect to the server and use its tools, what each setting and limit does, and which
