@@ -199,7 +199,8 @@ test("withQueue: off returns the same handler; on replays the body and answers r
   const out = JSON.parse(r2.body);
   assert.equal(out.id, 1);
   assert.equal(out.result.isError, true);
-  assert.match(out.result.content[0].text, /^QUEUE_FULL \(retryable\).*Nothing was read or changed/);
+  assert.match(out.result.content[0].text, /^queue full\n\{"retry_after_s":\d+\}$/);
+  assert.equal(r2.status,200);
   release(); await busy;
   const r3 = fakeRes();
   await h(fakeReq(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" })), r3);
@@ -211,6 +212,81 @@ test('same key writes in arrival order across agents',async()=>{
   const order=[];
   await Promise.all(['A','A','A','B','C'].map((id,i)=>q.run([2,3].includes(i)?'branch':null,()=>order.push(i),undefined,id)));
   assert.deepEqual(order,[0,1,4,2,3]);
+});
+
+test('S5b-03: declared and streamed bodies stop at the runner byte limit',async()=>{
+  const old=process.env.RUNNER_MCP_MAX_BYTES;
+  const body=JSON.stringify(call('get_me',{text:'界'})), size=Buffer.byteLength(body);
+  let handler,ran=0;
+  try {
+    process.env.RUNNER_MCP_MAX_BYTES=String(size);
+    handler=withQueue(async()=>{ran++;},makeQueue(queueConfig({})));
+  } finally {
+    if(old===undefined)delete process.env.RUNNER_MCP_MAX_BYTES;
+    else process.env.RUNNER_MCP_MAX_BYTES=old;
+  }
+  await handler(fakeReq(body),fakeRes());
+  assert.equal(ran,1);
+  for(const length of [size+1,1,undefined]){
+    let reads=0;
+    const req={...fakeReq(body),headers:{'content-length':length},async *[Symbol.asyncIterator](){
+      reads++;yield body;reads++;yield ' ';assert.fail('read past overflow');
+    }};
+    const res=fakeRes();
+    await handler(req,res);
+    assert.equal(res.status,413);
+    assert.match(JSON.parse(res.body).error,/MCP request too large/);
+    assert.equal(reads,length===size+1?0:2);
+  }
+  assert.equal(ran,1);
+});
+
+test('S5b-03: queue preserves 4 MiB inline files and 100 MiB staged writes',async()=>{
+  const piece=Buffer.alloc(4*1048576,7).toString('base64');
+  let staged=0, written=0;
+  const handler=withQueue(async req=>{
+    let text='';
+    for await(const chunk of req)text+=chunk;
+    const {name,arguments:a}=JSON.parse(text).params;
+    if(name==='upload_chunk')staged+=Buffer.from(a.data_base64,'base64').length;
+    else written=a.upload_id ? staged : Buffer.from(a.content_base64,'base64').length;
+  },makeQueue(queueConfig({QUEUE:'on'})));
+  const send=(name,args)=>handler(fakeReq(JSON.stringify(call(name,args))),fakeRes());
+  await send('write_binary',{content_base64:piece});
+  assert.equal(written,4*1048576);
+  for(let seq=0;seq<25;seq++)await send('upload_chunk',{seq,data_base64:piece,upload_id:seq?'fixture':undefined});
+  await send('write_binary',{upload_id:'fixture'});
+  assert.equal(written,100*1048576);
+});
+
+test('S5b-04/05: missing connection IDs use stable distinct principals and private refusals',async()=>{
+  const q=makeQueue(queueConfig({QUEUE:'on',QUEUE_CONCURRENCY:'1',QUEUE_MAX_PENDING:'2'}));
+  let release;
+  const busy=q.run(null,()=>new Promise(r=>{release=r;}));
+  const served=[];
+  const handler=withQueue(async(req,res)=>{served.push(req.headers.authorization);res.writeHead(200);res.end();},q);
+  const send=async auth=>{
+    const req=fakeReq(JSON.stringify(call('get_me'))),res=fakeRes();
+    req.headers.authorization=auth;
+    res.writeHead=(status,headers)=>Object.assign(res,{status,headers});
+    await handler(req,res);
+    return res;
+  };
+  const a=send('Bearer fixture-a');
+  await sleep(0);
+  try {
+    const refused=await send('Bearer fixture-a');
+    assert.equal(refused.status,200);
+    const seconds=Number(refused.headers['retry-after']);
+    assert.ok(seconds>=1 && seconds<=120);
+    assert.equal(JSON.parse(refused.body).result.content[0].text,`queue full\n{"retry_after_s":${seconds}}`);
+    const b=send('Bearer fixture-b');
+    await sleep(0);
+    assert.equal(q.stats().waiting,2);
+    assert.equal(q.stats().refused_full,1);
+    release();await Promise.all([busy,a,b]);
+    assert.deepEqual(served,['Bearer fixture-a','Bearer fixture-b']);
+  } finally {release();}
 });
 
 test('share reduction never evicts existing waiters, abort releases share',async()=>{

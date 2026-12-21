@@ -12,9 +12,10 @@
 //   pending: { op, arg, at }, last: { op, arg, ok, at, detail } }.
 import { loadProfiles, loadForWrite, policyTxn, normalizeProfile, profileFor, seedExistingKeys } from "./profiles.js";
 import { pushHistory, PRESETS_MAX, wideningChanges } from "./admin-status.js";
-import { TIERS } from "./profiles.js";
+import { TIERS, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess } from "./profiles.js";
+import { BUILTIN_PRESETS, PRESET_FIELDS, presetFields } from "./admin-status.js";
 import { loadExtra, extraAdmin, loadRunnerStatus } from "./extra-tokens.js";
-import { CONNECT_KV } from "./connect.js";
+import { CONNECT_KV, installation, loadConnectStatus, loadApprovals } from "./connect.js";
 
 export const BACKUPS_KV = "profiles_backups";
 export const BACKUP_WORKFLOW = "profiles-backups.yml";
@@ -127,6 +128,73 @@ export function profileDiff(before, next) {
   return keys.filter((k) => JSON.stringify((before || {})[k]) !== JSON.stringify((next || {})[k])).slice(0, 40)
     .map((k) => `${k}: ${short((before || {})[k])} -> ${short((next || {})[k])}`);
 }
+export function presetNameError(name) {
+  if (!/^[A-Za-z0-9 _.()+-]{1,40}$/.test(name)) return "preset name: 1-40 letters, digits, spaces or _ . ( ) + -";
+  if (name === 'prototype' || Object.hasOwn(Object.prototype, name)) return 'reserved preset name';
+  if (Object.hasOwn(BUILTIN_PRESETS, name)) return `"${name}" is a built-in preset; choose another name`;
+}
+export function checkedPreset(f) {
+  if (f.tier !== undefined && !TIERS.includes(f.tier)) return { error: `tier must be one of ${TIERS.join(", ")}` };
+  if (parseWorkflowWrites(f.workflow_writes) === undefined) return { error: "workflow_writes must be off, on, or a list of owner/repo / !owner/repo" };
+  if (parseExtraTokens(f.extra_tokens) === undefined) return { error: "extra_tokens must be default, all, none, or a list of extra token names" };
+  if (parseTokenChoice(f.token_choice) === undefined) return { error: "token_choice must be auto, user or reserve" };
+  if (parseTokenAccess(f.token_access) === undefined) return { error: "GitHub tokens it may use: default, or a list of main, reserve and extra token names" };
+  return { fields:presetFields(normalizeProfile(f,'read-only')) };
+}
+function restorePresets(rows, problems, at) {
+  if (rows == null) return null;
+  if (typeof rows !== 'object' || Array.isArray(rows)) {
+    problems.push('profiles: invalid preset collection; kept current presets');
+    return null;
+  }
+  const out = Object.create(null);
+  const dropped = [];
+  let count = 0;
+  for (const [i,[key,row]] of Object.entries(rows).entries()) {
+    const name = key.trim();
+    try {
+      // Older backups used flat permission fields instead of {fields,saved_at}.
+      const wrapped = row && Object.hasOwn(row,'fields');
+      const f = wrapped ? row.fields : row;
+      if (presetNameError(name) || Object.hasOwn(out,name) || count >= PRESETS_MAX ||
+          !f || typeof f !== 'object' || Array.isArray(f) ||
+          (!wrapped && !PRESET_FIELDS.some(k=>Object.hasOwn(f,k)))) { dropped.push(i+1); continue; }
+      const {fields} = checkedPreset(f);
+      if (!fields) { dropped.push(i+1); continue; }
+      out[name] = {fields, saved_at:typeof row.saved_at === 'string' && Number.isFinite(Date.parse(row.saved_at))
+        ? new Date(row.saved_at).toISOString() : at};
+      count++;
+    } catch { dropped.push(i+1); }
+  }
+  // Identify bad entries without copying arbitrary backup text to logs.
+  if (dropped.length) problems.push(`profiles: skipped ${dropped.length} invalid, duplicate or excess presets (entries ${dropped.join(', ')})`);
+  return out;
+}
+async function restoreApprovals(env, rows, problems, at) {
+  const [old,status] = await Promise.all([loadApprovals(env),loadConnectStatus(env)]);
+  const reported = new Map();
+  for (const row of status?.installations || []) {
+    const pair = installation(row);
+    if (pair) reported.set(pair.id,pair.account);
+  }
+  const approved = {}, added = [], removed = [];
+  for (const [i,row] of rows.entries()) {
+    const pair = installation(row);
+    if (!pair || reported.get(pair.id) !== pair.account) {
+      problems.push(`connect: skipped ${pair ? 'installation '+pair.id+' (not reported for this account)' : 'invalid entry '+(i+1)}`);
+      continue;
+    }
+    const {id,account} = pair;
+    if (!approved[id] && old.approved[id]?.account !== account) {
+      added.push(account);
+      problems.push(`connect: restore adds approval for installation ${id} (${account})`);
+    }
+    approved[id] = {account,at:row.at ? str(row.at,40) : at};
+  }
+  for (const [id,row] of Object.entries(old.approved))
+    if (approved[id]?.account !== row.account) removed.push(row.account);
+  return {old,approved,added,removed};
+}
 export async function previewState(env, b, deps, from, parts) {
   const diff = {}, problems = [];
   if (parts.includes("profiles")) {
@@ -146,9 +214,10 @@ export async function previewState(env, b, deps, from, parts) {
         if (changes.length || !data.connections[id]) connections[id] = { label: next.label || before.label || "", new: !data.connections[id], changes, ...(widened.length ? { widens: widened } : {}) };
       }
       const live = Object.keys(data.connections);
+      const presets = restorePresets(pr.presets,problems);
       diff.profiles = { in_backup: ids.length, changed: Object.keys(connections).length, unchanged: ids.length - Object.keys(connections).length,
         kept_not_in_backup: live.filter((id) => !ids.includes(id)).length, connections,
-        presets: pr.presets && typeof pr.presets === "object" ? { now: Object.keys(data.presets || {}).length, backup: Object.keys(pr.presets).length } : null,
+        presets: presets ? { now: Object.keys(data.presets || {}).length, backup: Object.keys(presets).length } : null,
         ...(paused ? { note: "an emergency stop is active: restored connections would stay off" } : {}) };
     }
   }
@@ -179,10 +248,8 @@ export async function previewState(env, b, deps, from, parts) {
     const c = b.connect && Array.isArray(b.connect.approved) ? b.connect.approved : null;
     if (!c) problems.push("connect: not in this backup");
     else {
-      const old = (await env.STATE.get(CONNECT_KV, "json").catch(() => null)) || {};
-      const now = Object.values(old.approved || {}).map((x) => String(x.account));
-      const next = c.filter((a) => a && /^\d{1,20}$/.test(String(a.id)) && a.account).map((a) => str(a.account, 100));
-      diff.connect = { added: next.filter((x) => !now.includes(x)), removed: now.filter((x) => !next.includes(x)) };
+      const {added,removed} = await restoreApprovals(env,c,problems);
+      diff.connect = {added,removed};
     }
   }
   const d = await loadBackups(env);
@@ -238,10 +305,10 @@ export async function restoreState(env, b, deps) {
       const data = deps.clientKeys ? (await seedExistingKeys(env, deps.clientKeys(env))).data : await loadForWrite(env);
       const { widened, heldOff } = applyProfileRows(data, pr.connections, ids, env, `before restore (${from})`.slice(0, 80));
       let presets = null;
-      if (pr.presets && typeof pr.presets === "object" && !Array.isArray(pr.presets)) {
-        const e = Object.entries(pr.presets).slice(0, PRESETS_MAX);
-        data.presets = Object.fromEntries(e);
-        presets = e.length;
+      const restored = restorePresets(pr.presets,problems,at);
+      if (restored) {
+        data.presets = restored;
+        presets = Object.keys(restored).length;
       }
       data.restored_at = at;
       await policyTxn(env, "backup", data);
@@ -307,9 +374,7 @@ export async function restoreState(env, b, deps) {
     const c = b.connect && Array.isArray(b.connect.approved) ? b.connect.approved : null;
     if (!c) problems.push("connect: not in this backup");
     else {
-      const approved = {};
-      for (const a of c) if (a && /^\d{1,20}$/.test(String(a.id)) && a.account) approved[String(a.id)] = { account: str(a.account, 100), at: a.at ? str(a.at, 40) : at };
-      const old = (await env.STATE.get(CONNECT_KV, "json").catch(() => null)) || {};
+      const {old,approved} = await restoreApprovals(env,c,problems,at);
       await env.STATE.put(CONNECT_KV, JSON.stringify({ ...old, approved }));
       done.connect = { approved: Object.keys(approved).length };
     }

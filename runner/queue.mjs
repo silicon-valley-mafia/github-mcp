@@ -15,6 +15,8 @@
 // off; QUEUE=on includes it anyway. Scope: one runner. Across runners (hand-over overlap, split layout) the Worker
 // takes the same turn first (worker/src/branch-lock.js, Durable Object per branch), so the two never race.
 import { makeTurns } from './fair-queue.mjs';
+import { createHmac, randomBytes } from 'node:crypto';
+import { runnerMcpMaxBytes } from './aggregator.mjs';
 import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
 import { lockKeyFor } from "../worker/src/branch-lock.js";
 
@@ -83,12 +85,12 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
     if (runnable(key) && !waiting.some((w) => w.key === key && key !== null)) { reserve(key); return; }
     if (waiting.length >= cfg.maxPending) {
       stats.refused_full++;
-      throw new QueueError("QUEUE_FULL", `${waiting.length} calls are already waiting (QUEUE_MAX_PENDING ${cfg.maxPending}).`);
+      throw new QueueError("QUEUE_FULL", "queue full");
     }
     const cap = Math.ceil(cfg.maxPending * share / 100);
     if (mode === 'queue' && turns.count(id) >= cap) {
       stats.refused_full++;
-      throw new QueueError('QUEUE_FULL', `${cap} calls are already waiting for this connection (QUEUE_SHARE_MAX ${share}%).`);
+      throw new QueueError('QUEUE_FULL', 'queue full');
     }
     await new Promise((resolve, reject) => {
       const w = { id, key, start: now(), resolve, reject, timer: null };
@@ -146,14 +148,40 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
 
 // Wraps the runner's http handler. Mode off -> untouched. Queue / branch lock -> POST /mcp tools/call waits for its turn;
 // a refusal is answered as a normal tool error (retryable) without calling the tool.
+const salt = randomBytes(32);
+const transports = new WeakMap();
+function caller(req) {
+  const id = req.headers?.['x-mcp-conn'];
+  if (id) return String(id);
+  // Local and hosted fronts normally supply the authenticated connection.
+  // For older adapters, never retain a credential or use the shared runner key.
+  const principal = req.auth?.principal || req.headers?.authorization;
+  if (principal) return 'principal:' + createHmac('sha256',salt).update(String(principal)).digest('hex');
+  // Last resort: isolate anonymous transports by object identity, not a global bucket.
+  const transport = req.socket || req;
+  if (!transports.has(transport)) transports.set(transport,Symbol());
+  return transports.get(transport);
+}
 export function withQueue(httpHandler, queue) {
   const mode = queue.mode || (queue.config.enabled ? "queue" : "off");
   if (mode === "off") return httpHandler;
+  const maxBytes = runnerMcpMaxBytes();
   return async (req, res) => {
     const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
     if (url !== "/mcp" || req.method !== "POST") return httpHandler(req, res);
+    const tooLarge = () => {
+      res.writeHead(413, {'content-type':'application/json','cache-control':'no-store','connection':'close'});
+      res.end(JSON.stringify({error:'MCP request too large'}));
+      req.resume?.();
+    };
+    if (Number(req.headers?.['content-length']) > maxBytes) return tooLarge();
     const chunks = [];
-    for await (const c of req) chunks.push(c);
+    let bytes = 0;
+    for await (const c of req.iterator?.({destroyOnReturn:false}) ?? req) {
+      bytes += Buffer.byteLength(c);
+      if (bytes > maxBytes) return tooLarge();
+      chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
+    }
     const body = Buffer.concat(chunks);
     let msg = null;
     try { msg = JSON.parse(body.toString("utf8")); } catch {}
@@ -169,7 +197,7 @@ export function withQueue(httpHandler, queue) {
     const ev = typeof res.on === "function" && typeof res.off === "function";
     if (ev) res.on("close", onClose);
     try {
-      const id = String(req.headers?.['x-mcp-conn'] || '');
+      const id = mode === 'queue' ? caller(req) : '';
       const pct = Number(req.headers?.['x-mcp-queue-share']);
       const share = Number.isInteger(pct) && pct >= 1 && pct <= 100 ? pct : undefined;
       return await queue.run(lockKeyFor(msg, mode === "branch_lock"), () => httpHandler(replay, res), gone.signal, id, share);
@@ -180,7 +208,7 @@ export function withQueue(httpHandler, queue) {
       const seconds = queue.retry();
       res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text",
-        text: retryText(`${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.`, seconds) }] } }));
+        text: retryText(e.code === 'QUEUE_FULL' ? 'queue full' : `${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.`, seconds) }] } }));
     } finally {
       if (ev) res.off("close", onClose);
     }

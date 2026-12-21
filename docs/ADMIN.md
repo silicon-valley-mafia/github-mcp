@@ -418,7 +418,7 @@ These are PATs of **other** GitHub accounts, for repositories your own token can
 joint project).
 
 - **Add:** enter a name, the token and a preference. The Worker checks it with GitHub at once (account, expiry) and
-  stores it encrypted. The page never shows it again, only a short hint.
+  stores it encrypted. The page shows only the last four characters of a token, including older saved tokens.
 - **prefer:**
   - `mine` = your own token whenever it can do the call; the extra token only where needed.
   - `this` = the extra token for every repository it reaches.
@@ -641,12 +641,12 @@ repo. A job takes about a minute; the page re-reads the list every 20 s for 2 mi
 - **Restore these parts**: tick any of *connections + presets*, *settings*, *token page*, *connect-App approvals*
   (all ticked by default), then **Restore** on a row. It asks first.
   - connections: each connection in the backup replaces the live one and gets an undo entry ("before restore") in
-    *Earlier versions*; connections not in the backup stay as they are. Presets are replaced.
+    *Earlier versions*; connections not in the backup stay as they are. Presets are replaced using the same name and permission checks as Save. Preview and restore report skipped presets in `problems`.
   - settings: applied at once **and** written to the repo variables, so the next "ops: apply Worker settings" run
     does not undo them.
   - token page: default preference, internal actions, repository rules and per-token preference. Tokens are never in
     a backup: a token that is not on the page now is reported; add it again, then restore once more.
-  - connect-App approvals: the list is replaced.
+  - connect-App approvals: the list is replaced. Only installation IDs paired with the same account in the latest runner report are kept. Account names are lowercased. Preview and restore report skipped entries and new approvals in `problems` without blocking the restore. Check the report before restoring: an absent report leaves no matching approvals.
 - **Delete** removes a named save (it stays in the config repo's git history).
 - The line under the table shows the running job and the last result (`PROBLEM - ...` if something failed).
 - Needs `GH_REPO` and `MCP_GH_PAT` (Actions write), like the hand-over.

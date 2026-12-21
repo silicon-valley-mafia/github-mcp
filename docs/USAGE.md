@@ -382,7 +382,7 @@ Use it when a write might be repeated, above all after a timeout, where you cann
 | Text starts with | Meaning | What to do |
 |---|---|---|
 | `RUNNER_STARTING` | the runner is waking up | call `wake_runner` or wait ~60 s, then repeat the same call |
-| `QUEUE_FULL` / `QUEUE_TIMEOUT` | the optional call queue is busy (`QUEUE=on`), or another write to the same branch held it longer than `QUEUE_MAX_WAIT_MS` (branch lock, on by default) | wait a few seconds, repeat |
+| `queue full` / `QUEUE_TIMEOUT` | the queue or your share is full, or a branch write exceeded `QUEUE_MAX_WAIT_MS` | wait for `retry_after_s` seconds, repeat |
 | `RATE_LIMITED` | this connection's calls-per-minute limit | wait ~60 s, repeat |
 | `PERMISSION_DENIED` | this connection may not do that | do not repeat; ask the owner to change the setting named in the message |
 
