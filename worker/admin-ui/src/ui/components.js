@@ -1,5 +1,4 @@
 import { theme } from "../core/store.js";
-import { request } from "../core/api.js";
 
 export function element(tag, text = "", kind = "") {
   const node = document.createElement(tag);
@@ -16,44 +15,9 @@ export function action(text, handler, kind = "") {
 export function link(text, path) {
   const anchor = element("a", text);
   // Explicit classic actions must not redirect back to this same section.
-  anchor.href = document.body.dataset.ui==="new" && /^\/admin\/(?:apps|commands|connections|tokens|server|maintenance|usage)(?:#|$)/.test(path)
-    ? path.replace("/admin/","/admin/classic/") : path;
+  anchor.href = document.body.dataset.ui==="new" && /^\/admin(?:\/(?:overview|all|apps|commands|connections|tokens|server|maintenance|usage))?\/?(?:[?#]|$)/.test(path)
+    ? path.replace("/admin","/admin/classic") : path;
   return anchor;
-}
-export function uiSwitch(settings=false) {
-  const current=document.body.dataset.ui || "classic";
-  const box=element("aside","","ui-choice");
-  const select=element("select");
-  if(settings) {
-    const label=element("label","ADMIN_UI · Default admin page");
-    select.name="ADMIN_UI";
-    for(const mode of ["classic","new"])select.append(element("option",mode));
-    select.value=current;
-    label.append(select);
-    box.append(label,element("p","Choose where admin bookmarks open. Both pages stay available."));
-  } else box.append(link("Back to classic","/admin/classic"));
-  const other=current==="new"?"classic":"new";
-  box.append(action(settings?"Review default":"Make "+other+" the default",()=>{
-    const choice=settings?select.value:other;
-    const sheet=agentSheet("Review and save");
-    const cancel=action("Cancel",()=>sheet.close());
-    const save=action("Save default",async()=>{
-      save.disabled=cancel.disabled=true;
-      sheet.oncancel=event=>event.preventDefault();
-      try {
-        const answer=await request("/admin/next-data/settings",{ADMIN_UI:choice});
-        if(!answer.ok)throw Error();
-        location.assign(choice==="new"?location.pathname:"/admin/classic");
-      } catch {
-        sheet.append(element("p","Save unconfirmed. Reload to check the default."));
-        cancel.disabled=false;
-        sheet.oncancel=null;
-      }
-    });
-    sheet.append(element("p",`Default admin page: ${current} → ${choice}. This affects all admin bookmarks. No restart or new login.`),cancel,save);
-    cancel.focus();
-  }));
-  return box;
 }
 export function appearance() {
   const group = element("div", "", "choices");

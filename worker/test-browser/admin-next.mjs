@@ -251,7 +251,7 @@ async function exercise(browser, width, height, colorScheme) {
   page.on('pageerror', e => errors.push(e.name));
   page.on('request', req => {
     if(req.isNavigationRequest() && req.frame()===page.mainFrame())perDocument=new Set();
-    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands|server|signin|backups|checks|usage|events|gallery)\.[a-f0-9]{20}\.js$/);
+    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands|server|signin|backups|checks|usage|events|gallery|preference)\.[a-f0-9]{20}\.js$/);
     if (chunk) {
       const name=chunk[1];
       if(perDocument.has(name) && !(perDocument===retryDocument && name==='agents' && chunks.length===1))
@@ -406,6 +406,7 @@ async function exercise(browser, width, height, colorScheme) {
       await themes();
       await click('body > aside.ui-choice button');
       await click('dialog[open] button:text-is("Cancel")');
+      assert.ok(perDocument.has('preference'));
       const back=page.locator('body > aside.ui-choice a');
       assert.equal(await back.getAttribute('href'),'/admin/classic');
       // Exercise without discarding this page's fixtures. Follow the real link below.
@@ -1186,6 +1187,8 @@ async function exercise(browser, width, height, colorScheme) {
     assert.equal((await redirected.request().redirectedFrom().response()).status(),302);
     await page.waitForURL(root+'/home');
     await page.locator('.metric strong').first().waitFor();
+    assert.equal(await page.locator('.tiles a').first().getAttribute('href'),'/admin/classic');
+    assert.equal(await page.locator('a[href="/admin"]').count(),0);
     await scan(page);
     await page.getByText('Back to classic',{exact:true}).click();
     await page.locator('#uiSwitch').waitFor();

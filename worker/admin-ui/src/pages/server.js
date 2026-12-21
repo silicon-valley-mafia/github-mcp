@@ -1,4 +1,5 @@
-import {action,element,link,undoToast,uiSwitch} from '../ui/components.js';
+import {action,element,link,undoToast} from '../ui/components.js';
+import {preferencePage} from './preference.js';
 import {canonicalRunnerSetting} from '../../../src/runner-settings.js';
 import {canonicalRepoSetting} from '../../../src/repo-settings.js';
 import {parseListed} from '../../../src/listing.js';
@@ -165,7 +166,16 @@ function repos(box,data) {
 }
 export function serverPage() {
   const root=element('div','','keys');
-  root.append(uiSwitch(true));
+  const box=element('aside','','ui-choice');
+  const select=element('select');
+  const label=element('label','ADMIN_UI · Default admin page');
+  select.name='ADMIN_UI';
+  for(const mode of ['classic','new'])select.append(element('option',mode));
+  select.value=document.body.dataset.ui || 'classic';
+  label.append(select);
+  box.append(label,element('p','Choose where admin bookmarks open. Both pages stay available.'),
+    action('Review default',()=>preferencePage(select.value)));
+  root.append(box);
   loadPanel(root,'Runner settings',async box=>runner(box,await api('runner-settings')));
   loadPanel(root,'Direct tools',async box=>listed(box,await api('state')));
   loadPanel(root,'Repository targets',async box=>repos(box,await api('repos')));

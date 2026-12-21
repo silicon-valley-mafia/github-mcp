@@ -2,7 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {startAdmin} from '../test-browser/click-all-server.mjs';
-import {SETTING_RULES, ADMIN_BOOKMARKS, retirementDue} from '../src/admin.js';
+import {SETTING_RULES, ADMIN_BOOKMARKS, retirementDue, handleAdmin} from '../src/admin.js';
+import {link} from '../admin-ui/src/ui/components.js';
 import {_resetSettings} from '../src/index.js';
 
 test('ADMIN_UI: documented bookmarks, settings isolation, same session and reminder',async t=>{
@@ -13,6 +14,16 @@ test('ADMIN_UI: documented bookmarks, settings isolation, same session and remin
   const server=await startAdmin({listen:false});
   t.after(()=>server.close());
   const send=(path,init)=>server.handle(new Request(server.base+path,init));
+  // Main strips trailing slashes at Worker ingress, not in handleAdmin.
+  assert.equal((await send('/admin/')).status,200);
+  assert.equal((await handleAdmin(new Request(server.base+'/admin/'),server.env,'/admin/',{})).status,401);
+  const bare=async()=> (await (await send('/admin')).text()).replaceAll(/nonce="[a-f0-9]+"/g,'nonce=""');
+  const original=await bare();
+  server.env.PC_PROVIDER=server.env.PC_AUDIT_INBOX=server.env.AUDIT='on';
+  assert.ok(original===await bare(),'PC flags must not change bare classic HTML');
+  delete server.env.PC_PROVIDER;
+  delete server.env.PC_AUDIT_INBOX;
+  server.env.AUDIT='off';
   const post=body=>({method:'POST',headers:{'x-admin':'1','content-type':'application/json'},body:JSON.stringify(body)});
   const path='/admin/next-data/settings';
   assert.equal((await send(path,post({ADMIN_UI:'new'}))).status,401);
@@ -51,10 +62,18 @@ test('ADMIN_UI: documented bookmarks, settings isolation, same session and remin
   const writes=[];
   const kv=server.env.STATE,put=kv.put.bind(kv);
   kv.put=async(k,...args)=>{writes.push(k);return put(k,...args)};
-  const sessions=server.m.get('admin');
+  const admin=()=>JSON.parse(server.m.get('admin'));
+  const sessions=admin().sessions;
+  const control=async body=>{
+    const req=post(body);
+    req.headers['x-runner-key']=server.env.RUNNER_KEY;
+    return (await send('/admin/control',req)).json();
+  };
   assert.equal((await save('new')).status,200);
-  assert.deepEqual(writes,['settings']);
-  assert.equal(server.m.get('admin'),sessions);
+  assert.deepEqual(writes,['settings','admin','profiles_snapshot']);
+  assert.deepEqual(admin().sessions,sessions);
+  assert.match(admin().log[0].what,/ADMIN_UI=new/);
+  assert.equal((await control({action:'export_profiles'})).settings.ADMIN_UI,'new');
   const start=doc().adminUiSince;
   assert.equal(start,doc().updated_at);
   await check(true);
@@ -75,9 +94,26 @@ test('ADMIN_UI: documented bookmarks, settings isolation, same session and remin
   assert.match(await (await get('/admin/next/home')).text(),/data-retire="yes"/);
   assert.doesNotMatch(await (await send('/admin/next/home')).text(),/data-retire|data-ui=/);
   assert.equal((await save('classic')).status,200);
+  assert.match(admin().log[0].what,/ADMIN_UI=classic/);
+  assert.equal((await control({action:'export_profiles'})).settings.ADMIN_UI,'classic');
   assert.equal(doc().adminUiSince,undefined);
   assert.equal(doc().values.admin_session_minutes,'30');
   await check(false);
+  await save('new');
+  assert.equal((await (await save('')).json()).ADMIN_UI,'classic');
+  const result=await control({action:'settings',values:{ADMIN_UI:'',admin_session_minutes:'45'}});
+  assert.equal(result.ok,true);
+  assert.equal(doc().values.ADMIN_UI,'classic');
+  assert.equal(doc().values.admin_session_minutes,'45');
   server.m.delete('admin');
   assert.equal((await get('/admin/classic')).status,404);
+});
+
+test('new Home links escape to classic without rewriting APIs or modern routes',t=>{
+  const previous=globalThis.document;
+  t.after(()=>{if(previous===undefined)delete globalThis.document;else globalThis.document=previous});
+  globalThis.document={body:{dataset:{ui:'new'}},createElement:()=>({})};
+  for(const path of ['/admin','/admin/','/admin?from=home','/admin/overview#status','/admin/all/',...Object.keys(ADMIN_BOOKMARKS).map(v=>'/admin/'+v)])
+    assert.equal(link('',path).href,path.replace('/admin','/admin/classic'));
+  for(const path of ['/admin/classic','/admin/api/home','/admin/next/home'])assert.equal(link('',path).href,path);
 });

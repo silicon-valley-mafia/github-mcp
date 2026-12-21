@@ -319,7 +319,7 @@ export const SETTING_RULES = {
   admin_stop_code: x => ['on','off'].includes(x),
   admin_session_minutes: x => /^\d+$/.test(x) && +x >= 5 && +x <= 480,
   QUEUE_SHARE_MAX: x => !canonicalRunnerSetting('QUEUE_SHARE_MAX', x).error,
-  ADMIN_UI: x => x === 'classic' || x === 'new',
+  ADMIN_UI: x => x === '' || x === 'classic' || x === 'new',
 };
 // opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
 // it released the state lock (the start is a GitHub call).
@@ -350,6 +350,7 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
     if (!RULES[k]) return { error: `unknown setting ${k} (allowed: ${Object.keys(RULES).join(", ")})` };
     const x = String(raw ?? "").trim();
     let val = k === "MCP_ALLOWED_ORIGINS" ? x : x.toLowerCase();
+    if (k === 'ADMIN_UI' && val === '') val = 'classic';
     if (!RULES[k](val)) return { error: k === "LISTED_TOOLS" ? parseListed(val).error : workerScoped.includes(k) ? canonicalRunnerSetting(k, val, table).error : `${k}: invalid value` };
     if (k === "LISTED_TOOLS") val = parseListed(val).value; // canonical: "", "none" or "a,b,c"
     if (workerScoped.includes(k)) val = canonicalRunnerSetting(k, val, table).value; // "", "off" or the number
@@ -378,12 +379,10 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
       console.error(publishError);
     }
   }
-  // A page preference must not enqueue snapshots, dispatch workflows or touch sessions.
-  if (opts.uiOnly) return {applied:out,...(publishError ? {error:publishError,saved:true} : {})};
   const s = await env.STATE.get("admin", "json");
   if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
-  const changed = canon(out) !== canon(keep);
+  const changed = canon(doc.values) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
   return { applied: out, updated_at: doc.updated_at, snapshot,
     ...(publishError ? {error:publishError, saved:true} : {}) };
@@ -819,7 +818,11 @@ async function handleAdminLocked(request, env, path, deps) {
     if (path === '/admin/next' || path.startsWith('/admin/next/')) {
       return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16), pageBuild(env),env.ADMIN_UI==='new',retirementDue(env));
     }
-    const match = /^\/admin(\/classic)?(?:\/([a-z]+))?\/?$/.exec(path);
+    // Keep main's bare route separate. The Worker normalizes trailing slashes
+    // before dispatch; the admin handler itself does not alias /admin/.
+    if (path === "/admin" && env.ADMIN_UI !== "new")
+      return page(signingStatus(env), pageBuild(env), loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
+    const match = /^\/admin(\/classic)?(?:\/([a-z]+)\/?)?$/.exec(path);
     const view = match?.[2] || 'overview';
     if (match && VIEW_NAMES.includes(view)) {
       const current = new URL(request.url);
@@ -887,7 +890,7 @@ async function handleAdminLocked(request, env, path, deps) {
       return j({error:'Choose classic or new.'},400);
     const saved = await applySettings(env,{ADMIN_UI:choice},'admin page',deps.onSettings,{uiOnly:true});
     if (saved.error) return j({error:saved.error},saved.saved?503:400);
-    return j({ok:true,ADMIN_UI:choice});
+    return j({ok:true,ADMIN_UI:saved.applied.ADMIN_UI});
   }
   // Advisory only. The existing connection POST still owns validation, stale checks and history.
   if (path === '/admin/next-data/agent-review') {

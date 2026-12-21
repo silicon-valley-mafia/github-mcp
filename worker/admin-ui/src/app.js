@@ -78,7 +78,16 @@ function start() {
     tab.insertAdjacentHTML("afterbegin", "<svg aria-hidden='true'><use href='#icon-" + id + "'/></svg>");
     nav.append(tab);
   }
-  main.before(header, nav, ui.uiSwitch());
+  const banner=element("aside","","ui-choice");
+  const other=document.body.dataset.ui==="new"?"classic":"new";
+  const change=ui.action("Make "+other+" the default",async()=>{
+    change.disabled=true;
+    try { (await loadSection("preference"))(other); }
+    catch { change.textContent="Retry default change"; }
+    finally { change.disabled=false; }
+  });
+  banner.append(link("Back to classic","/admin/classic"),change);
+  main.before(header, nav, banner);
   function render(moveFocus) {
     const [key, title, classic, summary] = route(location.pathname);
     const componentPage = ["/admin/next/more/components", "/admin/next/more/components/"].includes(location.pathname);
