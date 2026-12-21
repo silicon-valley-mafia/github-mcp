@@ -782,7 +782,6 @@ async function handleAdminLocked(request, env, path, deps) {
   if (request.method === 'GET') {
     if (path.startsWith('/admin/assets/')) return nextAsset(path) || notFound();
     if (path === '/admin/next' || path.startsWith('/admin/next/')) {
-      if (foreignAdminWrite(request)) return originRefusal();
       return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16));
     }
   }
