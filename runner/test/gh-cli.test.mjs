@@ -182,3 +182,9 @@ test("bug hunt 2026-12-13: spawnGh keeps a UTF-8 character that is split across 
   assert.equal(r.stdout, "\u20ac");
   assert.equal(r.stderr, "\u20ac");
 });
+
+test('A14: oversized gh --json never returns a parseable-looking prefix',async()=>{
+  const {c}=rig({code:0,stdout:JSON.stringify([{body:'x'.repeat(65000)}]),stderr:''});
+  const result=await run(c,{args:['pr','list','--json','body']});
+  assert.equal(result.stdout_truncated,true);assert.equal(JSON.parse(result.stdout).truncated,true);assert.match(result.output_note,/--jq/);
+});
