@@ -35,6 +35,15 @@ export async function recentSettings(env,doc) {
   const age=Date.now()-Date.parse(value?.updated_at);
   return age>=0 && age<120000 && value?.values ? value : null;
 }
+// Only runner hints may use the persisted switches beyond the 120 s
+// propagation window. Never feed this projection into authorization.
+export async function runnerQuotaSettings(env) {
+  if (!env.AUTH_GUARD) return null;
+  const {value} = await rpc(env,'cron_read','runtime_settings');
+  if (!value?.values) return null;
+  const {cf_quota_saver, cf_quota_saver_percent} = value.values;
+  return {cf_quota_saver, cf_quota_saver_percent};
+}
 // This key has no legacy KV data and must never be mirrored to KV.
 export async function quotaRecord(env,value) {
   if(!env.AUTH_GUARD)return null;

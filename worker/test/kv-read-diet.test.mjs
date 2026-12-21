@@ -4,7 +4,7 @@ import worker,{_resetMemory,_resetSettings} from '../src/index.js';
 import {keyId,loadProfilesForCall,saveProfiles} from '../src/profiles.js';
 import {wrapState} from '../src/auth-guard.js';
 import {cronOperation} from '../src/cron-state.js';
-import {resetHotReads,callCatalog,catalogChanged} from '../src/hot-reads.js';
+import {ProfilePending,resetHotReads,callCatalog,catalogChanged} from '../src/hot-reads.js';
 
 async function rig(t){
   _resetMemory();
@@ -80,7 +80,7 @@ test('KV: a second isolate refuses a disabled connection at exactly 5 s even wit
   now++;const count=f.forwards();assert.equal((await f.mcp('tools/call')).result.isError,true);
   assert.equal(f.forwards(),count);assert.equal(f.reads.filter(k=>k==='profiles').length,2);
   now+=5000;f.env.STATE.get=async()=>{throw Error('offline');};
-  await assert.rejects(loadProfilesForCall(wrapState(f.env),f.id),/offline/);
+  await assert.rejects(loadProfilesForCall(wrapState(f.env),f.id),ProfilePending);
 });
 
 test('KV: settings DO covers propagation; catalog generation replaces a warm entry and expires',async t=>{

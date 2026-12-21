@@ -1,4 +1,4 @@
-import {recentSettings} from './cron-state.js';
+import {recentSettings, runnerQuotaSettings} from './cron-state.js';
 import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
 import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
@@ -1488,6 +1488,22 @@ export const _forgetRunner = (env, dead, role) => forgetRunner(env, dead, role);
 export const HEALTH_MEMO_MS = 10000;
 let healthMemo = null;
 export function _resetHealthMemo() { healthMemo = null; }
+// Called only after runner authentication. Reuse a warm settings document;
+// on a cold isolate read just the saved quota switches from cron-state.
+async function runnerSaverOn(env) {
+  if (!env.CF_ANALYTICS_TOKEN || !env.CF_ANALYTICS_ACCOUNT) return false;
+  const kv = env.__rawState || env.STATE;
+  const warm = () => settingsMem.kv === kv && Date.now() - settingsMem.at < SETTINGS_TTL_MS
+    ? settingsMem.v?.values : null;
+  let values = warm();
+  if (!values) {
+    const stored = await runnerQuotaSettings(env).catch(() => null);
+    values = warm() || stored; // an admin save may have won the race
+  }
+  if (!values) return saverOn(env);
+  const {cf_quota_saver, cf_quota_saver_percent} = values;
+  return saverOn(Object.assign(Object.create(env), {cf_quota_saver, cf_quota_saver_percent}));
+}
 async function handleHealth(request, env) {
   // run.sh only needs its own fresh registration and the saver hint. Do
   // not warm the routing memo here or repair missing records on a poll.
@@ -1495,7 +1511,7 @@ async function handleHealth(request, env) {
   if ((slot === 'runner' || slot === 'runner_b') && await runnerKeyOk(request, env)) {
     const r = await env.STATE.get(slot, 'json');
     return json({ok:true, [slot+'_run_id']:r?.run_id ? String(r.run_id) : null,
-      ...(await saverOn(env) ? {cf_quota_saver:true} : {})});
+      ...(await runnerSaverOn(env) ? {cf_quota_saver:true} : {})});
   }
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
   if (detailed) return json(await healthBody(env, true));
@@ -1775,7 +1791,7 @@ export default {
       }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        return json(await runnerTokens(env),200,await saverOn(env) ? {'x-cf-quota-saver':'on'} : {});
+        return json(await runnerTokens(env),200,await runnerSaverOn(env) ? {'x-cf-quota-saver':'on'} : {});
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
@@ -1835,6 +1851,9 @@ export default {
       }
       return json({ error: "not found" }, 404);
     } catch (e) {
+      if (e instanceof ProfilePending && (path === '/wake' || path.startsWith('/mcp/files/'))) {
+        return json({error:'Profile synchronization pending; retry shortly.'},503);
+      }
       // low list: say what broke (Workers logs / wrangler tail), and answer /mcp in JSON-RPC so clients show it
       try { console.error("unhandled", request.method, path, (e && e.stack) || String(e)); } catch {}
       if (path === "/mcp") return json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error in the Worker (logged)" } }, 500);

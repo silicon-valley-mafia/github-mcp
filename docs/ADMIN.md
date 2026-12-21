@@ -120,7 +120,7 @@ concurrency slot.
 **Emergency stop.** This switches **every enabled connection off** in one step (one storage write) and remembers which
 ones it switched off. **Resume** switches exactly those back on; connections that were already off stay off. Use it
 when an agent misbehaves and you are not sure which key it uses.
-- A confirmed Emergency stop or connection disable applies immediately in the saving Worker isolate and within **5 seconds** in other guarded isolates. Calls already dispatched are not cancelled. If the guard cannot confirm current permissions at refresh, the Worker refuses profile-dependent calls rather than extending cached access.
+- A confirmed Emergency stop or connection disable applies immediately in the saving Worker isolate and within **5 seconds** in other isolates while AuthGuard responds. Calls already dispatched are not cancelled. If AuthGuard fails or does not answer within 1.5 seconds at refresh, the Worker reads KV for that call only. It never serves the stale cache or caches the fallback. KV propagation can delay a stop beyond 5 seconds during an outage. If KV is behind a known revision or the profile cannot be validated, the Worker returns HTTP 503 with “retry shortly”.
 - OAuth sign-ins are covered the same way: their calls are refused while they are stopped.
 - A new `MCP_KEY` with no profile cannot use `DEFAULT_TIER` during a stop. The Worker checks KV again for an unknown connection before applying any default.
 - If you tick **on** for a stopped connection's row and Save, that connection is switched on again early.
