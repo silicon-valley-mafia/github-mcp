@@ -1,0 +1,58 @@
+// Use a separate instance so maintenance never queues behind sign-in rotations.
+// Local installs without a binding keep the original KV implementation.
+async function rpc(env,op,key,value) {
+  const ns=env.AUTH_GUARD;
+  const target=ns.get(ns.idFromName('cron-state-v1'));
+  const r=await target.fetch('https://auth-guard/',{method:'POST',body:JSON.stringify({op,key,value})});
+  if(!r.ok) throw Error('cron state unavailable');
+  return r.json();
+}
+export async function cronOperation(state,b) {
+  if(!['cron_read','cron_write','cron_dirty','cron_ack'].includes(b.op)) return null;
+  const store=state.storage;
+  if(b.op==='cron_dirty'||b.op==='cron_ack') {
+    await state.blockConcurrencyWhile(async()=>{
+      const key='cron:deferred';
+      if(b.op==='cron_dirty') return store.put(key,{generation:crypto.randomUUID(),dirty:true});
+      const previous=await store.get(key);
+      if((previous?.generation||null)===b.value.generation) await store.put(key,{...b.value,checked:Date.now()});
+    });
+    return Response.json({ok:true});
+  }
+  if(typeof b.key!=='string'||b.key.length>512||! /^(?:deferred$|rerun_dropped$|schedule_watch:)/.test(b.key)) return Response.json({}, {status:400});
+  const key='cron:'+b.key;
+  if(b.op==='cron_read') return Response.json({value:await store.get(key)??null});
+  await store.put(key,b.value);
+  return Response.json({ok:true});
+}
+export async function readCron(env,key) {
+  if(env.AUTH_GUARD) {
+    const {value}=await rpc(env,'cron_read',key);
+    if(value!=null)return value;
+  }
+  return env.STATE.get(key,'json'); // migrate an old marker on its next update
+}
+export async function writeCron(env,key,value,previous) {
+  if(env.AUTH_GUARD) {
+    const mirror=key==='rerun_dropped'||key==='schedule_watch:list';
+    const stable=doc=>{const {checked_at,at,...rest}=doc||{};return JSON.stringify(rest);};
+    if(mirror && stable(value)!==stable(previous)) {
+      const {checked_at,at,...payload}=value;
+      await env.STATE.put(key,JSON.stringify(payload));
+    }
+    await rpc(env,'cron_write',key,value);
+  } else await env.STATE.put(key,JSON.stringify(value));
+}
+export async function markDeferred(env) {
+  if(env.AUTH_GUARD) await rpc(env,'cron_dirty').catch(()=>{});
+}
+export async function deferredScan(env) {
+  if(!env.AUTH_GUARD) return {ack:async()=>{}};
+  const {value}=await rpc(env,'cron_read','deferred');
+  // Daily safety scan covers old deployments, interrupted notification and KV lag.
+  if(value&&!value.dirty&&Date.now()-value.checked<86400000) return null;
+  return {ack:async pending=>{
+    // One extra pass after a signal covers temporarily invisible KV keys.
+    await rpc(env,'cron_ack',null,{generation:value?.generation||null,dirty:pending||!!(value?.dirty&&!value?.checked)});
+  }};
+}
