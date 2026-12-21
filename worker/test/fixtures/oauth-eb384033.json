@@ -1,0 +1,19 @@
+{
+  "main": "eb3840333047bf75b69e3063502ac127748c6442",
+  "now": 1800000000000,
+  "origin": "https://frozen-worker.invalid",
+  "RUNNER_KEY": "public-test-vector-not-a-secret-eb384033",
+  "grant": {
+    "gid": "6d355ffe23ce342903e17b0043f02013",
+    "client_id": "https://fixture.invalid/client.json",
+    "client_name": "Frozen fixture",
+    "conn": "e76ac7ed9630fecf",
+    "created": "2026-12-21T00:25:20.503Z",
+    "refresh_hash": "85e6f085ae78a4cd40e21232ac89e36d66ee99bea515c0f3269b309a5e99b011",
+    "hashes": [{"h":"85e6f085ae78a4cd40e21232ac89e36d66ee99bea515c0f3269b309a5e99b011","until":0}],
+    "last_used": "2026-12-21T00:25:20.503Z",
+    "idle_days": 30
+  },
+  "refresh_token": "gmr.6d355ffe23ce342903e17b0043f02013.df0237801266abad09ee9fcaa54aa68d9e5ede901cdeaf7b00f3c04b5fb5b6bd",
+  "access_token": "gma.eyJnIjoiNmQzNTVmZmUyM2NlMzQyOTAzZTE3YjAwNDNmMDIwMTMiLCJhdWQiOiJodHRwczovL2Zyb3plbi13b3JrZXIuaW52YWxpZC9tY3AiLCJleHAiOjE4MDAwMDM2MDAwMDB9.HzRLSV6F9tTSAduW92vQsjiqjUvWMGZUHsX_PNQ42pw"
+}

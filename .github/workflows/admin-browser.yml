@@ -49,6 +49,20 @@ jobs:
         run: |
           node test-browser/oauth-flow.mjs
           WORKER_MODULE=/tmp/worker-bundle.mjs node test-browser/oauth-flow.mjs
+      - name: OAuth negative control (must detect non-navigation approval)
+        working-directory: worker
+        env:
+          PW_DIR: /tmp/pw
+          WORKER_MODULE: /tmp/worker-bundle.mjs
+          OAUTH_NEGATIVE_CONTROL: '1'
+        run: |
+          if node test-browser/oauth-flow.mjs > /tmp/oauth-negative.log 2>&1; then
+            echo '::error::OAuth control unexpectedly passed'; exit 1
+          fi
+          grep -Fq 'AssertionError [ERR_ASSERTION]: OAUTH_NAVIGATION_ASSERTION: expected navigate' /tmp/oauth-negative.log || {
+            echo '::error::OAuth control failed for an unexpected reason'; exit 1
+          }
+          echo 'OAuth negative control detected the missing navigation header and 302 as expected.'
       - name: Browser check on the source
         working-directory: worker
         run: PW_DIR=/tmp/pw SHOT_DIR=/tmp/shots/source node test-browser/admin-page.mjs
