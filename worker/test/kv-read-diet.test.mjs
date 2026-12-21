@@ -68,14 +68,19 @@ test('KV: profile save wins immediately and during an outstanding older read',as
   assert.deepEqual(f.puts,['profiles']);assert.equal(f.reads.filter(k=>k==='profiles').length,1);
 });
 
-test('KV: expiry reconciles a newer guard copy despite stale edge KV; no stale-on-error',async t=>{
+test('KV: a second isolate refuses a disabled connection at exactly 5 s even with stale KV',async t=>{
   const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
-  const read=()=>loadProfilesForCall(wrapState(f.env));
-  assert.ok((await read()).connections[f.id].enabled);
-  f.policy.connections[f.id].enabled=false;f.policy.updated_at=new Date(now+1).toISOString();
-  f.storage.set('profiles',JSON.stringify(f.policy));now+=29999;await read();assert.equal(f.reads.length,1);
-  now++;assert.equal((await read()).connections[f.id].enabled,false);assert.equal(f.reads.length,2);
-  now+=30000;f.env.STATE.get=async()=>{throw Error('offline');};await assert.rejects(read(),/offline/);
+  assert.ok(!(await f.mcp('tools/call')).result.isError);
+  // Separate binding identity and stale reader KV; both see the same guard.
+  const writer=wrapState({...f.env,STATE:{...f.env.STATE,put:async()=>{}}});
+  f.policy.updated_at='2025-01-01T00:00:00.000Z';f.policy.connections[f.id].enabled=false;
+  await saveProfiles(writer,f.policy);
+  assert.equal((await loadProfilesForCall(writer,f.id)).connections[f.id].enabled,false);
+  now+=4999;await f.mcp('tools/call');assert.equal(f.reads.filter(k=>k==='profiles').length,1);
+  now++;const count=f.forwards();assert.equal((await f.mcp('tools/call')).result.isError,true);
+  assert.equal(f.forwards(),count);assert.equal(f.reads.filter(k=>k==='profiles').length,2);
+  now+=5000;f.env.STATE.get=async()=>{throw Error('offline');};
+  await assert.rejects(loadProfilesForCall(wrapState(f.env),f.id),/offline/);
 });
 
 test('KV: settings DO covers propagation; catalog generation replaces a warm entry and expires',async t=>{
@@ -122,11 +127,31 @@ test('KV: filtering and expiry still run on cache hits, and caller decisions nev
   assert.deepEqual(f.reads,['settings','profiles','tools']);
 });
 
-test('KV: no guard answer means no new authorization memo',async t=>{
-  const f=await rig(t);f.env.AUTH_GUARD.get=()=>{throw Error('offline');};
-  const read=()=>loadProfilesForCall(wrapState(f.env));
-  assert.equal((await read()).connections[f.id].enabled,true);
-  f.policy.connections[f.id].enabled=false;f.db.set('profiles',JSON.stringify(f.policy));
-  assert.equal((await read()).connections[f.id].enabled,false);
-  assert.deepEqual(f.reads,['profiles','profiles']);
+test('KV: unavailable guard never renews authorization from stale KV',async t=>{
+  const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const read=()=>loadProfilesForCall(wrapState(f.env),f.id);
+  assert.ok((await read()).connections[f.id].enabled);
+  now+=5000;f.env.AUTH_GUARD.get=()=>{throw Error('offline');};
+  await assert.rejects(read(),/Cannot confirm/);await assert.rejects(read(),/Cannot confirm/);
+  assert.deepEqual(f.reads,['profiles','profiles','profiles']);
+});
+
+test('KV: warm missing ID must reread before a permissive default; newly disabled ID cannot forward',async t=>{
+  const f=await rig(t);f.env.DEFAULT_TIER='full';
+  await f.mcp('tools/call');assert.equal(f.forwards(),1);
+  f.env.MCP_KEY='new-counting-client-fixture';const id=await keyId(f.env.MCP_KEY);
+  f.policy.connections[id]={enabled:false,tier:'read-only'};
+  f.db.set('profiles',JSON.stringify(f.policy));f.reads.length=0;
+  assert.equal((await f.mcp('tools/call')).result.isError,true);
+  assert.deepEqual(f.reads,['profiles']);assert.equal(f.forwards(),1);
+});
+
+test('KV: unchanged text parses once across refills; 10 requests spaced 1 s apart',async t=>{
+  const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const text=f.db.get('profiles');f.storage.set('profiles',text);
+  let parsed=0;const parse=JSON.parse;
+  t.mock.method(JSON,'parse',(s,...args)=>{if(s===text)parsed++;return parse(s,...args);});
+  for(let i=0;i<10;i++){await f.mcp('tools/list');now+=1000;}
+  assert.deepEqual(f.reads,['settings','profiles','tools','profiles']);assert.equal(parsed,1);
+  assert.equal(f.objects.filter(x=>x==='doc_get').length,2);
 });
