@@ -1,3 +1,4 @@
+import { quotaStatus } from './cf-quota.js';
 import {signingStatus} from './signing-key.js';
 // Admin page for per-connection permissions (TODO #76 Part B). Owner rulings 2026-12-01:
 // - Off by default. Turned on only by the workflow admin-enable.yml and off by admin-disable.yml.
@@ -1399,6 +1400,7 @@ async function handleAdminLocked(request, env, path, deps) {
 
   // #160 part 3: usage page data - the daily rollups summed by the runner (calls, errors, speed, GitHub requests per
   // token source). Read-only, never wakes a runner.
+  if (path === '/admin/api/cf-quota' && request.method === 'GET') return j(await quotaStatus(env));
   if (path === "/admin/api/usage" && request.method === "GET") {
     const sp = new URL(request.url).searchParams;
     const period = sp.has("from") || sp.has("to") ? { from: sp.get("from") || undefined, to: sp.get("to") || undefined } : { days: sp.get("days") || "1" };
@@ -1437,10 +1439,12 @@ async function handleAdminLocked(request, env, path, deps) {
       scheduledRuns(env).catch(() => []),
       rcfg.on && env.STATE ? env.STATE.get(RERUN_KEY, "json").catch(() => null) : null,
     ]);
+    const cfQuota = await quotaStatus(env);
     const rerun = { on: rcfg.on, minutes: rcfg.minutes, state: rerunState };
     return j({
       status: statusView({ version: deps.version || null, health, live, now }),
-      alerts: [...adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
+      cloudflare: cfQuota,
+      alerts: [...cfQuota.alerts, ...adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
         ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null))],
       rerun_dropped: rcfg.on ? { checked_at: (rerunState && rerunState.checked_at) || null, total: (rerunState && Number(rerunState.total)) || 0,
         log: ((rerunState && rerunState.log) || []).slice(0, 10), last: (rerunState && rerunState.last) || null } : { off: true },
@@ -1599,6 +1603,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 </section>
 <section id="vusage" data-v="usage"${hid("usage")}>
+<article class="card"><h2>Cloudflare daily quota</h2><p class="muted">Free account · resets at 00:00 UTC. Estimates include all scripts. End-of-day projections assume the same pace.</p><div id="cfquota">Waiting for the latest sample…</div></article>
 <h2>Usage statistics</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Opening this page loads the last 7 days once; after that only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
 <p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <select id="uconn" title="one agent (connection) only"><option value="">all agents</option></select> <label title="the same number of days just before (periods up to 92 days)"><input type="checkbox" id="ucmp" checked> compare with the days before</label> <label title="reloads while this tab is open and visible (today is re-read at most once a minute)"><input type="checkbox" id="uauto"> refresh every minute</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <button id="ujson" disabled title="everything on this page, as loaded">Download all (JSON)</button> <button id="uwake" hidden>Wake runner and load</button> <span id="umsg"></span> <span id="uat" class="muted"></span></p>
 <div id="uout"></div>
@@ -1708,7 +1713,19 @@ ${assessChange.toString()}
 ${usageView.toString()}
 $("rwno").onclick=()=>{pend=null;$("rwarn").style.display="none"};
 $("rwyes").onclick=()=>{const t=pend;pend=null;$("rwarn").style.display="none";if(t){t.tr.dataset.ok=t.k;t.tr.querySelector('[data-a="save"]').click()}};
-async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;
+function showQuota(q){
+  const box=$('cfquota');if(!box||!q)return;
+  const fmt=n=>Number.isFinite(n)?n.toLocaleString('en-US'):'—';
+  const stamp=q.at?'Measured '+new Date(q.at).toISOString():'No measurement yet';
+  const state=q.saver?'Saver active':q.enabled?'Saver armed at 90% of Worker requests':'Saver off';
+  const rows=q.rows.map(r=>'<tr><td>'+esc(r.label)+'</td><td><progress max="100" value="'+Math.min(100,r.percent||0)+'"></progress> '+(r.percent==null?'unknown':r.percent.toFixed(2)+'%')+'</td><td>'+fmt(r.used)+' / '+fmt(r.limit)+'</td><td>'+fmt(r.projected)+'</td></tr>').join('');
+  const history=q.days.map(day=>{
+    const line=(label,counts)=>'<tr><td>'+esc(label)+'</td>'+q.rows.map(r=>'<td>'+fmt(counts?.[r.key])+'</td>').join('')+'</tr>';
+    return line(day.date+' · account',day.used)+(day.scripts||[]).map(x=>line(x.name,x.used)).join('');
+  }).join('');
+  box.innerHTML='<p>'+esc(stamp+' · '+state)+'</p>'+(q.error?'<p class="err">'+esc(q.error)+'</p>':'')+'<table><tr><th>Resource</th><th>Used</th><th>Used / limit</th><th>Projected by midnight</th></tr>'+rows+'</table><details><summary>Today and previous 7 UTC days by script</summary><p>— means unavailable or not attributed by Cloudflare. Account totals include script usage.</p><div style="overflow:auto"><table><tr><th>UTC day / script</th>'+q.rows.map(r=>'<th>'+esc(r.label)+'</th>').join('')+'</tr>'+history+'</table></div></details>';
+}
+async function sLoad(){const {s,d}=await api("/admin/api/status");if(s!==200)return;const x=d.status;paused=d.paused;showQuota(d.cloudflare);
 $("alerts").innerHTML=d.alerts.length?"<ul>"+d.alerts.map((a)=>'<li class="'+(a.level==="warn"?"err":"muted")+'">'+esc(a.text)+"</li>").join("")+"</ul>":'<p class="ok">No alerts.</p>';
 $("st").textContent=["Worker "+x.worker_version,"runner "+x.runner+(x.runner_version?" "+x.runner_version:""),x.runner_transport?"via "+x.runner_transport:"",x.runner_run_id?"run "+x.runner_run_id:"",x.runner_since?"up since "+x.runner_since:"",x.runner==="up"&&x.runner_minutes_left!==null?"time limit in about "+x.runner_minutes_left+" min (it hands over before that)":"",x.requests!==null?x.requests+" calls served":"",x.in_flight!==null?x.in_flight+" in flight":"",x.idle_seconds!==null?"idle "+x.idle_seconds+" s":"",d.last_handover?"last manual hand-over "+d.last_handover.at:"","checked "+d.at].filter(Boolean).join(" \u00b7 ");
 $("stop").textContent=paused?"Resume ("+paused.ids.length+" stopped connections)":"Emergency stop";cguard=d.code_guard;
@@ -1726,7 +1743,7 @@ function uQuery(){const v=$("udays").value;if(v!=="custom")return "days="+v;cons
 $("udays").onchange=()=>{const c=$("udays").value==="custom";$("urange").hidden=!c;if(c&&!$("uto").value)$("uto").value=new Date().toISOString().slice(0,10)};
 let uBusy=false,uAgain=false,uTimer=null;async function uLoad(){if(uBusy){uAgain=true;return}uBusy=true;try{do{uAgain=false;await uLoad0()}while(uAgain)}finally{uBusy=false}}
 $("uauto").onchange=()=>{clearInterval(uTimer);uTimer=$("uauto").checked?setInterval(()=>{if(!document.hidden)uLoad().catch(()=>{})},60000):null};
-async function uLoad0(){udata=null;$("ucsv").disabled=true;$("ujson").disabled=true;const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":"")+($("uconn").value?"&conn="+encodeURIComponent($("uconn").value):"")+($("ucmp").checked?"&compare=1":""),undefined,60000);
+async function uLoad0(){api('/admin/api/cf-quota').then(({s,d})=>{if(s===200)showQuota(d);}).catch(()=>{});udata=null;$("ucsv").disabled=true;$("ujson").disabled=true;const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":"")+($("uconn").value?"&conn="+encodeURIComponent($("uconn").value):"")+($("ucmp").checked?"&compare=1":""),undefined,60000);
 if(s!==200||d.error||!d.enabled){udata=null;$("ucsv").disabled=true;$("ujson").disabled=true}
 if(s!==200||d.error){$('uout').innerHTML='';$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';$("uwake").hidden=!(d&&d.asleep);return}$("uwake").hidden=true;
 if(!d.enabled){$("umsg").textContent="usage rollups are off: "+(d.reason||"");$("uout").innerHTML="";return}
