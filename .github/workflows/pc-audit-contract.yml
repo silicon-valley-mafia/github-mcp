@@ -7,14 +7,25 @@ on:
   pull_request:
     paths:
       - 'runner/**'
-      - '.github/workflows/pc-audit-contract.yml'
+      - 'scripts/git-devnull-probe.mjs'
+      - 'scripts/git-user-ci.mjs'
+      - 'scripts/e2e-local.mjs'
+      - '.gitattributes'
       - 'worker/src/index.js'
       - 'worker/src/burst.js'
       - 'worker/test/audit-worker.test.mjs'
       - 'worker/test/bulk-budget.test.mjs'
       - 'worker/test/bulk-budget.json'
+      - '.github/workflows/pc-audit-contract.yml'
+      - '!**/*.md'
+  schedule:
+    - cron: '17 4 * * 0'
   workflow_dispatch:
-
+    inputs:
+      full:
+        description: Run the complete matrix instead of smoke
+        type: boolean
+        default: true
 permissions:
   contents: read
 
@@ -24,15 +35,50 @@ defaults:
     shell: bash
 
 concurrency:
-  group: pc-audit-contract-${{ github.ref }}
+  group: pc-audit-contract-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      os: ${{ steps.platform.outputs.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        if: github.event_name == 'pull_request'
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: platform
+        shell: bash
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          FULL: ${{ inputs.full }}
+        run: |
+          os='["ubuntu-latest","windows-latest","macos-latest"]'
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            # Include both sides of renames. A missing merge base keeps all OSes.
+            if git diff --no-renames --name-only -z "$BASE...$HEAD_SHA" > "$RUNNER_TEMP/paths"; then
+              os='["ubuntu-latest","windows-latest"]'
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  runner/*|scripts/git-devnull-probe.mjs|scripts/git-user-ci.mjs|scripts/e2e-local.mjs|.gitattributes)
+                    os='["ubuntu-latest","windows-latest","macos-latest"]'; break ;;
+                esac
+              done < "$RUNNER_TEMP/paths"
+            fi
+          elif [[ "$GITHUB_EVENT_NAME" == push || ( "$GITHUB_EVENT_NAME" == workflow_dispatch && "$FULL" != true ) ]]; then
+            os='["ubuntu-latest"]'
+          fi
+          echo "os=$os" >> "$GITHUB_OUTPUT"
   audit-contract:
+    needs: changes
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
+        os: ${{ fromJSON(needs.changes.outputs.os) }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
@@ -44,3 +90,15 @@ jobs:
           node-version: 22
       - name: Local -> GitHub audit contract
         run: node --test --test-reporter=spec runner/test/local-repo-audit.test.mjs
+
+  summary:
+    name: pc-audit-contract summary
+    needs: [changes, audit-contract]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          test '${{ needs.changes.result }}' = success
+          test '${{ needs.audit-contract.result }}' = success

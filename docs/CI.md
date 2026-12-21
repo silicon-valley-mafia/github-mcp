@@ -1,0 +1,65 @@
+# CI coverage and job time
+
+## Baseline — 2026-12-21 UTC, through 20:55:03
+
+This is a partial day. Counts use run creation time; times are summed job **minutes:seconds**, not wall time, paid minutes or OS-weighted billing. Includes operational workflows for context, not as savings targets. The earlier 667-run count preceded this 671-run snapshot.
+
+| Workflow | Event | Runs | Cancelled | Linux | Windows | macOS | Other | Total |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| admin-browser.yml | pull_request | 115 | 82 | 2593:46 | 0:00 | 0:00 | 0:00 | 2593:46 |
+| admin-browser.yml | push | 20 | 0 | 1153:40 | 0:00 | 0:00 | 0:00 | 1153:40 |
+| container.yml | pull_request | 121 | 59 | 158:01 | 0:00 | 0:00 | 0:00 | 158:01 |
+| container.yml | push | 23 | 0 | 38:04 | 0:00 | 0:00 | 0:00 | 38:04 |
+| deploy.yml | pull_request | 124 | 1 | 304:44 | 0:00 | 0:00 | 0:00 | 304:44 |
+| deploy.yml | push | 23 | 0 | 99:07 | 0:00 | 0:00 | 0:00 | 99:07 |
+| e2e-git.yml | workflow_dispatch | 2 | 0 | 1:52 | 0:00 | 0:00 | 0:00 | 1:52 |
+| e2e-tools.yml | workflow_dispatch | 4 | 0 | 18:19 | 0:00 | 0:00 | 0:00 | 18:19 |
+| e2e.yml | schedule | 1 | 0 | 0:06 | 0:00 | 0:00 | 0:00 | 0:06 |
+| e2e.yml | workflow_dispatch | 1 | 0 | 0:05 | 0:00 | 0:00 | 0:00 | 0:05 |
+| file-tools-docgen.yml | push | 2 | 0 | 0:18 | 0:00 | 0:00 | 0:00 | 0:18 |
+| freeze-oauth-once.yml | push | 2 | 0 | 0:13 | 0:00 | 0:00 | 0:00 | 0:13 |
+| local-mode.yml | pull_request | 124 | 73 | 255:11 | 432:51 | 574:37 | 0:00 | 1262:39 |
+| local-mode.yml | push | 23 | 1 | 100:00 | 156:11 | 238:45 | 0:00 | 494:56 |
+| pc-audit-contract.yml | pull_request | 73 | 38 | 20:28 | 31:19 | 35:21 | 0:00 | 87:08 |
+| platform-e2e.yml | schedule | 1 | 0 | 32:00 | 21:52 | 25:14 | 0:00 | 79:06 |
+| platform-e2e.yml | workflow_dispatch | 1 | 0 | 26:08 | 21:03 | 24:57 | 0:00 | 72:08 |
+| runner.yml | workflow_dispatch | 9 | 0 | 795:06 | 0:00 | 0:00 | 0:00 | 795:06 |
+| token-expiry.yml | schedule | 1 | 0 | 0:14 | 0:00 | 0:00 | 0:00 | 0:14 |
+| token-expiry.yml | workflow_dispatch | 1 | 0 | 0:09 | 0:00 | 0:00 | 0:00 | 0:09 |
+| Total | all | 671 | 254 | 5597:31 | 663:16 | 898:54 | 0:00 | 7159:41 |
+
+Run `node scripts/ci-minutes.mjs 2026-12-21 2026-12-21 OWNER/REPO` with Node 20+ and a read-only Actions `GITHUB_TOKEN` in the environment. Dates are inclusive UTC. One REST call per 100 runs, then one per 100 jobs per run, including prior attempts. Split ranges above 1,000 runs. Optional fourth argument: local JSON array of REST runs with `jobs` arrays, instead of live reads.
+
+This table used snapshot mode: Actions REST run metadata joined by run ID to batched GitHub workflow check timestamps, with OS from matrix names and fixed runner definitions. All 671 run IDs matched. All attempts were queried for the 11 rerun workflows (all local-mode runs); a REST jobs spot check confirmed copied successes. A cancellation counts once per cancelled run; finished job intervals still count. Skip skipped jobs, 21 incomplete records, 15 reversed intervals and 72 repeated name/start/end triples on reruns. Jobs finishing during or after collection can change a later report.
+
+## Which jobs run?
+
+| Workflow | Matching PR | Matching main push | Sunday UTC / full dispatch |
+|---|---|---|---|
+| deploy | Every non-Markdown change or `docs/ADMIN.md`: existing tests, dry run and workerd | Original push paths, tests and deployment unchanged | No new schedule or inputs |
+| local-mode | Runner, Worker source except admin-next, `worker/test/**`, Worker packages, platform scripts or attributes: Ubuntu + Windows, Node 20 and 22; add macOS for platform changes | Ubuntu, Node 22, full test steps | 04:07, all 6 legs |
+| pc-audit-contract | Runner, platform changes, Worker index, burst and audit/budget fixtures: Ubuntu + Windows, plus macOS for platform changes | No push trigger | 04:17, all 3 OSes on Node 22 |
+| container | Dockerfiles, dockerignore, HTTP smoke script, packages, runner and Worker source except admin-next: all 3 images | node-slim with existing mirror fallback | 04:27, all 3 images |
+| admin-browser | Admin UI, admin-next, browser fixtures, admin-next tests, Worker packages, index and admin/OAuth dependencies | browser and click-all (bundle, all) | 04:37, both suites and all 4 click shards |
+
+Every workflow watches its own YAML. Markdown-only PRs skip these workflows except `docs/ADMIN.md`, which the unit gate checks via `admin-events-wire-piece10.test.mjs`. Run `node --test worker/test/ci-admin-paths.test.mjs` to check the browser workflow against transitive admin imports. The existing browser classifier selects next-only for next UI/assets, classic for classic fixtures and both for shared code. Classic PRs keep source and bundle × pages and all. Platform detection uses a NUL-delimited three-dot diff with renames split into old and new paths: `runner/**`, `.gitattributes`, `scripts/git-devnull-probe.mjs`, `scripts/git-user-ci.mjs`, `scripts/e2e-local.mjs`. If the diff fails it keeps macOS.
+
+To force coverage, select **Actions → Run workflow → full: true** (default) on each of the four matrix workflows, or use `gh workflow run local-mode.yml --ref BRANCH -f full=true` and substitute the other workflow filenames. False requests smoke. This does not require dispatching deploy. Sunday coverage is staggered, not a substitute for relevant PR tests.
+
+## Merge safety
+
+On 2026-12-21 main was unprotected: required checks off, no contexts or checks, no applicable branch rules and no repository or inherited rulesets. No protection was changed. Each triggered workflow has a distinct `always()` summary. Classifier failure, cancellation, unexpected skips and failed selected legs do not pass. Intentional matrix omissions create no required leg; the admin summary checks both classification outputs. The deploy test summary covers the test job, not deployment. A workflow excluded by top-level paths cannot emit a summary. Do not require a filtered workflow or individual leg globally; move filtering inside an unfiltered required workflow first if protection changes.
+
+## Estimated gross savings per successful PR update
+
+Sum of omitted job medians from successful PR runs in the snapshot, before classifier and summary overhead, weekly runs and billing adjustments. These are estimates, not measured net savings.
+
+| Example | Jobs avoided | Minutes:seconds |
+|---|---|---:|
+| Admin UI only | 6 local legs; next tests remain | 15:42 |
+| Worker core (`skills.js`, outside admin imports) | 2 local macOS legs plus browser classifier, browser, next and 4 click shards | 67:24.5 |
+| Runner only | None before merge; savings come on main | 0:00 |
+| Markdown under `worker/` outside source/UI | 6 local legs and unit gate | 19:08 |
+| `docs/` Markdown except `ADMIN.md` | Already skipped | 0:00 |
+
+Local medians in seconds (20/22): Ubuntu 98/111, Windows 158/237, macOS 160/178. Browser classifier 3, browser 67, next 218.5, click shards 840, 881, 817 and 880. Unit gate 206. Shared admin dependencies still run browser tests; a Worker-only index change instead avoids the 2 local macOS legs and the 21-second macOS audit leg.

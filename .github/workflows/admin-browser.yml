@@ -5,21 +5,81 @@
 name: admin-browser
 on:
   pull_request:
-    paths:
-      - 'worker/src/**'
+    paths: &watched
       - 'worker/admin-ui/**'
+      - 'worker/src/admin*.js'
+      - 'worker/src/admin-next/**'
       - 'worker/test-browser/**'
       - 'worker/test/admin-next*.test.mjs'
-      - 'worker/package.json'
+      - 'worker/package*.json'
+      - 'worker/src/index.js'
+      - 'worker/src/app-device.js'
+      - 'worker/src/app-key.js'
+      - 'worker/src/app-manifest.js'
+      - 'worker/src/assess-change.js'
+      - 'worker/src/auth-guard.js'
+      - 'worker/src/backups.js'
+      - 'worker/src/cf-quota.js'
+      - 'worker/src/cf-schema.js'
+      - 'worker/src/connect.js'
+      - 'worker/src/connection-draft.js'
+      - 'worker/src/cron-state.js'
+      - 'worker/src/extra-tokens.js'
+      - 'worker/src/full-app-catalog.js'
+      - 'worker/src/full-app-fields.js'
+      - 'worker/src/full-app.js'
+      - 'worker/src/hot-reads.js'
+      - 'worker/src/housekeeping-week.js'
+      - 'worker/src/listing.js'
+      - 'worker/src/oauth.js'
+      - 'worker/src/pc-audit-inbox.js'
+      - 'worker/src/pc-fallback.js'
+      - 'worker/src/pc-inbox-admin.js'
+      - 'worker/src/pc-inbox-archive.js'
+      - 'worker/src/pc-inbox-client.js'
+      - 'worker/src/pc-inbox-control.js'
+      - 'worker/src/pc-provider.js'
+      - 'worker/src/policy-copy.js'
+      - 'worker/src/policy-digest.js'
+      - 'worker/src/policy-follow.js'
+      - 'worker/src/policy-writer.js'
+      - 'worker/src/profiles.js'
+      - 'worker/src/read-flight.js'
+      - 'worker/src/repo-settings.js'
+      - 'worker/src/rerun-dropped.js'
+      - 'worker/src/research-ids.js'
+      - 'worker/src/rules-compose.js'
+      - 'worker/src/rules-doc.js'
+      - 'worker/src/rules-preview.js'
+      - 'worker/src/runner-settings.js'
+      - 'worker/src/schedule-backstop.js'
+      - 'worker/src/secret-patterns.js'
+      - 'worker/src/signing-key.js'
+      - 'worker/src/storage-recovery.js'
+      - 'worker/src/storage-roles.js'
+      - 'worker/src/timed-admin.js'
+      - 'worker/src/timed-classic.js'
+      - 'worker/src/timed-mirror.js'
+      - 'worker/src/timed-reconcile.js'
+      - 'worker/src/token-rules.js'
+      - 'worker/src/usage-view.js'
       - '.github/workflows/admin-browser.yml'
+      - '!**/*.md'
   push:
     branches: [main]
-    paths: ["worker/**", ".github/workflows/admin-browser.yml"]
+    paths: *watched
+  schedule:
+    - cron: '37 4 * * 0'
   workflow_dispatch:
+    inputs:
+      full:
+        description: Run the complete matrix instead of smoke
+        type: boolean
+        default: true
 permissions:
   contents: read
 concurrency:
-  group: admin-browser-${{ github.ref }}
+  group: admin-browser-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 defaults:
   run:
@@ -38,10 +98,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           PR: ${{ github.event.pull_request.number }}
+          SMOKE: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.full) }}
           FILE_COUNT: ${{ github.event.pull_request.changed_files }}
         run: |
           classic=true
           next=true
+          if [[ "$SMOKE" == true ]]; then next=false; fi
           if [[ "$GITHUB_EVENT_NAME" == pull_request && "$FILE_COUNT" -lt 3000 ]]; then
             if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
                 --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/admin-files"; then
@@ -50,7 +112,7 @@ jobs:
               while IFS= read -r path; do
                 case "$path" in
                   worker/admin-ui/*|worker/src/admin-next/*|worker/test-browser/admin-next.mjs|worker/test/admin-next*.test.mjs) next=true ;;
-                  worker/src/*|worker/test-browser/click-all-server.mjs|worker/package.json|.github/workflows/admin-browser.yml) classic=true; next=true ;;
+                  worker/src/*|worker/test-browser/click-all-server.mjs|worker/package*.json|.github/workflows/admin-browser.yml) classic=true; next=true ;;
                   worker/test-browser/*) classic=true ;;
                 esac
               done < "$RUNNER_TEMP/admin-files"
@@ -189,8 +251,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        target: [source, bundle]
-        shard: [pages, all]
+        target: ${{ fromJSON((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.full)) && '["bundle"]' || '["source","bundle"]') }}
+        shard: ${{ fromJSON((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.full)) && '["all"]' || '["pages","all"]') }}
     env:
       # A 4xx answer whose server text is not shown on the page ("silent refusal") fails the job.
       # Guard for #444 (Repos card: the Save result was wiped by rpLoad()). Everything else stays non-strict.
@@ -251,3 +313,18 @@ jobs:
           path: /tmp/click-all
           retention-days: 7
           if-no-files-found: warn
+
+  summary:
+    name: admin-browser summary
+    needs: [changes, admin-next, browser, click-all]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          test '${{ needs.changes.result }}' = success
+          test '${{ needs.changes.outputs.classic }}:${{ needs.changes.outputs.next }}' != false:false
+          test '${{ needs.admin-next.result }}' = "${{ needs.changes.outputs.next == 'true' && 'success' || 'skipped' }}"
+          test '${{ needs.browser.result }}' = "${{ needs.changes.outputs.classic == 'true' && 'success' || 'skipped' }}"
+          test '${{ needs.click-all.result }}' = "${{ needs.changes.outputs.classic == 'true' && 'success' || 'skipped' }}"

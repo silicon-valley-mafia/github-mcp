@@ -56,7 +56,7 @@ export function eventsPage() {
         const branch=field(settings,'event-branch','Branch',cfg.branch);
         const current=cfg;
         const save=action('Review archive settings',()=>{
-          const body={action:'config',on:on.checked,repo:repo.value.trim(),branch:branch.value.trim(),identity:'main',rev:current.rev};
+          const body={action:'config',on:on.checked,repo:repo.value.trim(),branch:branch.value.trim(),identity:current.identity ?? 'main',rev:current.rev};
           review(settings,'Archive settings','Event files remain in the selected private repository.',async()=>{
             if(!root.isConnected||cfg!==current)return;
             save.disabled=flush.disabled=true;

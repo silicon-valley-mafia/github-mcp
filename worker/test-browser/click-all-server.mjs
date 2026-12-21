@@ -56,7 +56,7 @@ export function moreFixture() {
     if(key==='home')return {scope:{commands:false,code:false}};
     if(key==='tests')return b?{ok:true,suite:b.suite}:{suites:[{id:'fixture',name:'Fixture',file:'fixture.yml',last:{status:'completed',conclusion:'success'}}]};
     if(key==='usage')return {enabled:true,days:[],missing:[],totals:{calls:0},by_tool:[],conn_ids:['admin']};
-    if(key==='events')return {cfg:{on:true,repo:'example/events',branch:'main',rev:2},outbox:{count:1},weeks:[{key:'2026-W50',path:'events/2026/W50.jsonl'}],weeks_more:'2026'};
+    if(key==='events')return {cfg:{on:true,repo:'example/events',branch:'main',identity:'main',rev:2},outbox:{count:1},weeks:[{key:'2026-W50',path:'events/2026/W50.jsonl'}],weeks_more:'2026'};
     if(key==='state')return {listed:{value:'',defaults:['read_file'],names:['read_file']},default_tier:'read-only',profiles_enforced:true,
       rows:[],tiers:['read-only'],log:[],mode:'both',mode_source:'page',master_password_set:true};
     throw new Error('Unstubbed More action');

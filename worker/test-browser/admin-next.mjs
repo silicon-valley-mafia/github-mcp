@@ -49,14 +49,22 @@ async function classicMore(context,base) {
     await send('#rpstorage button:text-is("Resolve pending change")','repos');
     await send('#rpstorage button:text-is("Clear plan (keep current pointers)")','repos');
     await send('#cfSave','quota-settings');
+    await old.goto(base+'/admin');
+    await old.waitForFunction(()=>document.querySelector('#cgspec').value==='example/site:src');
+    await old.locator('#cgspec').evaluate(el=>{el.closest('details').open=true;});
     await old.locator('#cgspec').fill('example/site:src');
-    await old.locator('#cgsave').evaluate(b=>b.click());
+    await send('#cgsave','codeguard');
     await old.waitForFunction(()=>document.getElementById('cgmsg').textContent.includes('saved'));
-    await old.locator('#clock').evaluate(b=>b.click());
+    await send('#clock','codeguard');
     await old.waitForFunction(()=>document.getElementById('smsg').textContent.includes('locked'));
     await old.waitForFunction(()=>document.getElementById('clock').textContent.startsWith('Unlock'));
-    await old.locator('#clock').evaluate(b=>b.click());
+    await send('#clock','codeguard');
     await old.waitForFunction(()=>document.getElementById('smsg').textContent.includes('unlocked'));
+    await old.locator('#evsave:enabled').waitFor();
+    await old.locator('#evon').uncheck();
+    await old.locator('#evrepo').fill('example/other');
+    await old.locator('#evbranch').fill('main');
+    await send('#evsave','events');
     await old.goto(base+'/admin/maintenance');
     await old.locator('#info').filter({hasText:'Login mode'}).waitFor({state:'attached'});
     await old.locator('#mode').selectOption('either');
@@ -1101,7 +1109,8 @@ async function exercise(browser, width, height, colorScheme) {
             await click(button('Older years'));
             await click(control('event-on'));
             await change('event-repo','example/other');await change('event-branch','main');
-            await review('Review archive settings');await review('Write pending events');
+            await review('Review archive settings');match('events:config');
+            await review('Write pending events');
           }
           assert.ok(chunks.slice(before).length && chunks.slice(before).every(n=>n===section));
           await scan(page);

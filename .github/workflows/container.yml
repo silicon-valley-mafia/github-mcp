@@ -6,17 +6,33 @@ name: "dev: test - container image"
 
 on:
   pull_request:
-    paths: ["Dockerfile", "Dockerfile.ubi9", ".dockerignore", "runner/**", "worker/src/**", "worker/package.json", "scripts/http-smoke.mjs", ".github/workflows/container.yml"]
+    paths: &watched
+      - 'Dockerfile*'
+      - '.dockerignore'
+      - 'runner/**'
+      - 'worker/src/**'
+      - '!worker/src/admin-next/**'
+      - 'package.json'
+      - 'worker/package*.json'
+      - 'scripts/http-smoke.mjs'
+      - '.github/workflows/container.yml'
+      - '!**/*.md'
   push:
     branches: [main]
-    paths: ["Dockerfile", "Dockerfile.ubi9", ".dockerignore", "runner/**", "worker/src/**", "worker/package.json", "scripts/http-smoke.mjs", ".github/workflows/container.yml"]
+    paths: *watched
+  schedule:
+    - cron: '27 4 * * 0'
   workflow_dispatch:
-
+    inputs:
+      full:
+        description: Run the complete matrix instead of smoke
+        type: boolean
+        default: true
 permissions:
   contents: read
 
 concurrency:
-  group: container-${{ github.ref }}
+  group: container-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 defaults:
@@ -30,11 +46,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - { name: "node-slim", file: "Dockerfile", mirror: "public.ecr.aws/docker/library/node:22-slim" }
-          - { name: "ubi9", file: "Dockerfile.ubi9" }
-          # the backup itself, tested every run: same Dockerfile, base image only from the mirror
-          - { name: "node-slim-mirror", file: "Dockerfile", base: "public.ecr.aws/docker/library/node:22-slim" }
+        include: >-
+          ${{ fromJSON((github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && !inputs.full))
+            && '[{"name":"node-slim","file":"Dockerfile","mirror":"public.ecr.aws/docker/library/node:22-slim"}]'
+            || '[{"name":"node-slim","file":"Dockerfile","mirror":"public.ecr.aws/docker/library/node:22-slim"},{"name":"ubi9","file":"Dockerfile.ubi9"},{"name":"node-slim-mirror","file":"Dockerfile","base":"public.ecr.aws/docker/library/node:22-slim"}]') }}
     env:
       SMOKE_KEY: ci-container-key-0123456789abcdef
       SMOKE_OWNER: zq-owner-7731
@@ -98,3 +113,14 @@ jobs:
       - name: Container logs (on failure)
         if: failure()
         run: docker logs gmcp || true
+
+  summary:
+    name: container summary
+    needs: [image]
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - shell: bash
+        run: |
+          test '${{ needs.image.result }}' = success

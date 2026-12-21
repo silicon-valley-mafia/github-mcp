@@ -7,6 +7,13 @@ import {checkBody,checkStatus} from '../admin-ui/src/pages/checks.js';
 import {usageQuery,usageCsv} from '../admin-ui/src/pages/usage.js';
 import {weekQuery} from '../admin-ui/src/pages/events.js';
 import {quotaBody,rotateBody,storageBody} from '../admin-ui/src/pages/server.js';
+import {usageView} from '../src/usage-view.js';
+
+test('Usage charts and incomplete reports need no inline styles under nonce CSP',()=>{
+  const chart=usageView({totals:{calls:2},days:['2026-01-01'],series:{unit:'day',points:[{t:'2026-01-01',calls:2,errors:0}]}});
+  assert.match(chart,/<svg/);
+  for(const html of [chart,usageView({range:{incomplete:true}})])assert.doesNotMatch(html,/\sstyle\s*=|<style\b/i);
+});
 
 test('Checks request and status copy, Usage ranges and safe CSV export',()=>{
   assert.equal(JSON.stringify(checkBody('fixture')),'{"suite":"fixture"}');
