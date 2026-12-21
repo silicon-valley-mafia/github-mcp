@@ -1,3 +1,4 @@
+import {resetBursts, waitShared, claimOnce, incident, listSlot, listResponse} from './burst.js';
 import {recentSettings, runnerQuotaSettings} from './cron-state.js';
 import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
 import { readRpc } from './rpc-reader.js';
@@ -95,7 +96,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { resetBursts(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -152,7 +153,7 @@ async function connectionProfile(env, key) {
   if (data.paused && !Object.hasOwn(data.connections,id)) {
     return {id,profile:{...profileFor(data,id,env),enabled:false},codeGuard:codeGuardOf(data,env)};
   }
-  return { id, profile: profileFor(data, id, env), codeGuard: codeGuardOf(data, env) }; // + G8
+  return { id, revision:data.updated_at, profile: profileFor(data, id, env), codeGuard: codeGuardOf(data, env) }; // + G8
 }
 
 // ---------- audit events (TODO #76 Part B) ----------
@@ -322,6 +323,14 @@ export class WakeLock {
     if (u.pathname==='/storage') return json(await coordinate(this.state.storage,await request.json()));
     const now = Date.now();
     const last = Number((await this.state.storage.get("at")) || 0);
+    if (u.pathname === '/decision') {
+      const value = await request.json();
+      if (!Number.isFinite(Date.parse(value?.at))) return json({ok:false},400);
+      const previous = await this.state.storage.get('decision');
+      if (!previous || previous.at <= value.at) await this.state.storage.put('decision',value);
+      return json({ok:true});
+    }
+    if (u.pathname === '/last') return json({decision:await this.state.storage.get('decision') || null});
     if (u.pathname === "/claim") {
       const ms = Number(u.searchParams.get("ms")) || WAKE_DEDUP_MS;
       if (last && now - last < ms) return json({ granted: false, at: last });
@@ -385,7 +394,7 @@ async function lockCall(env, op, arg, role = "a") {
     const stub = env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName(KEYS[role].lock));
     const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : op === "served" ? `at=${Number(arg?.at ?? arg) || 0}${arg?.gen ? '&completed='+encodeURIComponent(arg.gen) : ''}`
       : op === "forget" ? `gen=${encodeURIComponent(String(arg || ""))}` : op === "reg" || op === "current" ? "" : `before=${Number(arg) || 0}`;
-    const init = op === "reg" ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(arg) } : { method: "POST" };
+    const init = op === "reg" || op === 'decision' ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(arg) } : { method: "POST" };
     const r = await stub.fetch(`https://wake-lock/${op}?${q}`, init);
     return await r.json();
   } catch {
@@ -409,7 +418,7 @@ export async function wake(env, role = "a") {
   // No lock binding: take this instance's mark before the first await, or calls arriving together would all pass
   // the KV check and each dispatch a runner. (With the lock, the mark is only set once the lock grants.)
   if (!env.WAKE_LOCK) wakeMem[role] = Date.now();
-  const lock = await lockCall(env, "claim", 0, role);
+  const lock = env.WAKE_LOCK ? await claimOnce(env,role,()=>lockCall(env,'claim',0,role)) : null;
   if (lock) {
     if (!lock.granted) return "already-starting";
   } else {
@@ -532,19 +541,29 @@ export async function wakePlan(env, repo, wf, role, now = Date.now()) {
   const why = stuck.length ? `stuck run(s) ${stuck.map((x) => x.id).join(", ")} held the slot; starting on slot ${slot || "default"}` : null;
   return { slot, why, cancelled };
 }
-// Last wake decision per role (KV "last_wake[_b]"), shown on /health?detail for incident evidence.
+// Keep the expiring waking marker for admin, run.sh and the KV fallback.
+// Move only the detailed decision. Old deployments still expose their KV note.
 async function noteWake(env, role, o) {
-  try { await env.STATE.put(role === "b" ? "last_wake_b" : "last_wake", JSON.stringify({ at: new Date().toISOString(), ...o }), { expirationTtl: 86400 * 7 }); } catch {}
+  const value = {at:new Date().toISOString(),...o};
+  if (env.WAKE_LOCK && (await lockCall(env,'decision',value,role))?.ok) return;
+  const key = role === 'b' ? 'last_wake_b' : 'last_wake';
+  try {
+    const old = await env.STATE.get(key,'json');
+    const {at,...fields} = old || {};
+    if (at && JSON.stringify(fields)===JSON.stringify(o) && Date.now()-Date.parse(at)<86400000) return;
+    await env.STATE.put(key,JSON.stringify(value),{expirationTtl:86400*7});
+  } catch {}
 }
-
-async function waitForRunner(env, role = "a") {
-  const until = Date.now() + Number(env.WAKE_WAIT_MS ?? 40000);
-  while (Date.now() < until) {
-    await new Promise((r) => setTimeout(r, Number(env.WAKE_POLL_MS ?? 3000)));
-    const r = await getRunner(env, true, role);
-    if (r) return r;
-  }
-  return null;
+async function wakeEvidence(env,role) {
+  const key = role === 'b' ? 'last_wake_b' : 'last_wake';
+  const [kv,lock] = await Promise.all([env.STATE.get(key,'json').catch(()=>null),lockCall(env,'last',0,role)]);
+  const value = lock?.decision;
+  return value && Date.now()-Date.parse(value.at)<604800000 && (!kv || value.at>=kv.at) ? value : kv;
+}
+async function waitForRunner(env, role = 'a') {
+  const binding = env.__rawState || env.STATE;
+  return waitShared(env,role,()=>mems[role].kv===binding && mems[role].runner,
+    ()=>getRunner(env,true,role));
 }
 
 // Returned as an ERROR (isError / JSON-RPC error), never as an empty result, so a client can't mistake it for "no data".
@@ -660,6 +679,17 @@ const instructionsFor = (env) => (skillsOn(env) ? INSTRUCTIONS + SKILLS_HINT : I
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 // wake_runner's "up" answer also says how the Worker reaches the runner (#104: RUNNER_TUNNEL quick | named | auto).
 const upText = (r) => `custom GitHub MCP runner is up (${r && r.transport === "vpc" ? `named tunnel via Workers VPC, slot ${r.slot || "default"}` : "Quick Tunnel"}).`;
+
+function recoverFailure(env, runner, role, attempts, ctx) {
+  return incident(env,role,runner,attempts,()=>runnerAlive(env,runner),async()=>{
+    await forgetRunner(env,runner,role);
+    const current = mems[role];
+    if (current.kv===(env.__rawState || env.STATE) && current.runner && !sameRunner(current.runner,runner)) return 'already-starting';
+    if (!ctx) return wake(env,role);
+    ctx.waitUntil(wake(env,role).catch(()=>{}));
+    return 'already-starting';
+  });
+}
 
 async function runnerAlive(env, runner) {
   try {
@@ -882,11 +912,21 @@ async function handleMcp(request, env, ctx) {
       ['github','github_call','github_tools','full_app'].includes(params.name))) return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
     const cached = await callCatalog(env);
+    const listAt = Date.now(); // the clock this listing is decided at (3f-2: the tap below gets the same one)
+    // Never cache a dynamic server App switch, a search, or an unguarded catalog.
+    const memo = method === 'tools/list' && env.AUTH_GUARD && cached?.hash && conn &&
+      (!conn.profile.full_app || conn.profile.full_app === 'off') && !connectionOff(conn.profile,listAt)
+      ? listSlot(env,cached,[conn.id,conn.revision,conn.profile,Math.floor(listAt/30000),
+        listingMode(env,conn.profile),env.LISTED_TOOLS,modern,origin,env.ICONS,filesOn(env),
+        modern && clientFiles(msg.params?._meta?.[META_CAPS]).declared]) : null;
+    if (memo?.text) {
+      if (mirrorOn(env)) tapDecision(ctx,env,conn,'list',null,true,'connection_off',listAt);
+      return listResponse(id,memo.text);
+    }
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     if (!cached) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {})); // G7
-    const listAt = Date.now(); // the clock this listing is decided at (3f-2: the tap below gets the same one)
     let visible = conn ? filterTools(conn.profile, tools, listAt) : tools;
     // full_app: hidden while switched off for the server or for this connection
     // (gaOA01 #11: the connection's own "off" is checked first, so connections without App commands never read KV)
@@ -910,7 +950,11 @@ async function handleMcp(request, env, ctx) {
     const fat = visible.find((t) => t.name === "full_app");
     const listed = fat && !listed0.some((t) => t.name === "full_app") ? [...listed0, fat] : listed0;
     const outerList = (msg && msg.params) || {};
-    return reply({ tools: withIcons(modern ? withFileArgs(listed, outerList._meta && outerList._meta[META_CAPS], env) : listed, origin, env) }, LIST_CACHE);
+    const result = { tools: withIcons(modern ? withFileArgs(listed, outerList._meta && outerList._meta[META_CAPS], env) : listed, origin, env) };
+    if (!memo) return reply(result, LIST_CACHE);
+    const text = JSON.stringify(modern ? modernResult(result,SERVER_INFO,LIST_CACHE) : result);
+    if (text.length <= 1048576) memo.text = text;
+    return listResponse(id,text);
   }
 
   let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
@@ -1153,8 +1197,7 @@ async function handleMcp(request, env, ctx) {
   }
   if (timedOut || (res && TIMEOUT_STATUSES.has(res.status))) {
     if (res) { try { await res.body?.cancel(); } catch {} }
-    const alive = await runnerAlive(env, runner);
-    if (!alive) { await forgetRunner(env, runner, role); ctx.waitUntil(wake(env, role).catch(() => {})); }
+    await recoverFailure(env,runner,role,1,ctx);
     const name = method === "tools/call" && params ? String(params.name || "") : method;
     let effect = "read";
     try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
@@ -1181,7 +1224,8 @@ async function handleMcp(request, env, ctx) {
     // asked again (it registers only at start), sat idle for 15 min holding its concurrency slot, and 4 wake runs
     // queued behind it, each replacing the last - agents got RUNNER_STARTING for 15 minutes. Like the timeout path and
     // wake_runner: ask the runner itself first; drop it only when it really does not answer.
-    if ((await runnerAlive(env, runner)) || (await runnerAlive(env, runner))) {
+    const w = await recoverFailure(env,runner,role,2);
+    if (w === null) {
       const name = method === "tools/call" && params ? String(params.name || "") : method;
       let effect = "read";
       try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
@@ -1190,8 +1234,7 @@ async function handleMcp(request, env, ctx) {
         : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
       return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
     }
-    await forgetRunner(env, runner, role);
-    const w = await wake(env, role);
+
     // TODO 376b M2c (gaOA01 review): a dropped connection (no response) or a 502/503 from the tunnel can come AFTER the
     // runner received the call. For a write, "nothing was read or changed, call again" could make the caller repeat a
     // write that already landed. 521/522/523/530 mean the tunnel never reached the runner: those keep RUNNER_STARTING.
@@ -1657,8 +1700,8 @@ async function healthBody(env, detailed) {
     // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
     branch_lock_open: blo || null,
     // #194: the last wake decision per role (started on which slot / waited for which run / force-cancelled runs).
-    last_wake: await env.STATE.get("last_wake", "json").catch(() => null),
-    last_wake_b: await env.STATE.get("last_wake_b", "json").catch(() => null),
+    last_wake: await wakeEvidence(env,'a'),
+    last_wake_b: await wakeEvidence(env,'b'),
   };
 }
 
