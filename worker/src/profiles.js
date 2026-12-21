@@ -1018,6 +1018,11 @@ export function rateOk(id, limit, now = Date.now()) {
   arr.push(now); hits.set(id, arr);
   return true;
 }
+// Use the hit that must expire to fall below the current limit (it may have changed).
+export function rateDelay(id, limit, now) {
+  const arr = hits.get(id) || [];
+  return (arr[Math.max(0, arr.length - limit)] ?? now) + 60000 - now;
+}
 export function _resetRate() { hits.clear(); }
 
 // ---------- gh_run (TODO #94c): GitHub CLI, one allow-listed command per call; effect from its arguments ----------

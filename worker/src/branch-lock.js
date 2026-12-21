@@ -160,7 +160,7 @@ export async function acquireBranch(env, msg, { now = () => Date.now() } = {}) {
     position = r ? r.position : null;
     if (deadline - now() <= 0) {
       try { await stub.fetch(`https://branch-lock/leave?ticket=${ticket}`, { method: "POST" }); } catch {}
-      throw new BranchBusy(`waited ${waitMs} ms for another write to ${key} to finish${position ? ` (place ${position} in line)` : ""}`);
+      throw Object.assign(new BranchBusy(`waited ${waitMs} ms for another write to ${key} to finish${position ? ` (place ${position} in line)` : ""}`), { retryMs: waitMs / Math.max(1, Number(position) || 1) });
     }
   }
 }
