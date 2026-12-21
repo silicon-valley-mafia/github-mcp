@@ -44,22 +44,6 @@ export function appearance() {
   apply(theme());
   return group;
 }
-export function stopButton() {
-  const sheet = element("dialog");
-  sheet.setAttribute("aria-labelledby", "stop-title");
-  const title = element("h2", "Emergency stop");
-  title.id = "stop-title";
-  const cancel = action("Cancel", () => sheet.close());
-  sheet.append(title, element("p", "Nothing has stopped. Continue on the classic page to switch off enabled agents."), cancel, link("Open Emergency stop", "/admin#stop"));
-  document.body.append(sheet);
-  sheet.onkeydown = event => {
-    if (event.key !== "Tab") return;
-    event.preventDefault();
-    if (document.activeElement === cancel) sheet.lastElementChild.focus();
-    else cancel.focus();
-  };
-  return action("Stop", () => sheet.showModal(), "danger");
-}
 
 export function segments(label, options, select) {
   const segmentGroup = element("div", "", "choices");
