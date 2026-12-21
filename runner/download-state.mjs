@@ -10,16 +10,35 @@ export function checksum(name, digest, parts) {
 }
 export function rebuild(plan,target) {
   const quote = p => "'./" + p.split('/').pop().replaceAll("'", "'\\''") + "'";
-  return `cat ${plan.files.map(f=>quote(f.path)).join(' ')} > ${quote(target)} && sha256sum -c ${quote(plan.sha_file)}`;
+  return `cat ${plan.files.map(f=>quote(f.path)).join(' ')} > ${quote(target)} && head -n 1 ${quote(plan.sha_file)} | sha256sum -c -`;
 }
 export async function splitInventory(gh,t,head) {
   const i=t.path.lastIndexOf('/'), dir=t.path.slice(0,i+1), name=t.path.slice(i+1);
   const url=`/repos/${t.owner}/${t.repo}/contents`+(dir?'/'+dir.slice(0,-1).split('/').map(encodeURIComponent).join('/'):'');
   const r=await gh('GET',url+'?ref='+encodeURIComponent(head),undefined,{allow:[404]});
   if(r.status===404) return {entries:[]};
-  if(!Array.isArray(r.data)||r.data.length>=1000) throw Error('cannot verify all split siblings in destination directory');
-  const entries=r.data.filter(e=>e.name.startsWith(name+'.part') && /^\d{2}$/.test(e.name.slice(name.length+5)));
-  const m=r.data.find(e=>e.name===name+'.parts.sha256');
+  let listing = r.data;
+  const incomplete = 'cannot verify all split siblings in destination directory';
+  if (!Array.isArray(listing)) throw Error(incomplete);
+  if (listing.length >= 1000) {
+    // Contents caps directories at 1,000. Walk only the pinned path, one
+    // non-recursive tree at a time; a partial listing cannot prove absence.
+    const git = `/repos/${t.owner}/${t.repo}/git`;
+    let sha = (await gh('GET', `${git}/commits/${head}`)).data?.tree?.sha;
+    for (const component of dir.split('/')) {
+      if (!/^[0-9a-f]{40}$/i.test(sha || '')) throw Error(incomplete);
+      const tree = (await gh('GET', `${git}/trees/${sha}`)).data;
+      if (!Array.isArray(tree?.tree) || tree.truncated !== false) throw Error(incomplete);
+      if (!component) {
+        listing = tree.tree.map(e => ({name:e.path, sha:e.sha, size:e.size,
+          type:e.type === 'blob' && ['100644','100755'].includes(e.mode) ? 'file' : 'other'}));
+        break;
+      }
+      sha = tree.tree.find(e => e.type === 'tree' && e.path === component)?.sha;
+    }
+  }
+  const entries=listing.filter(e=>e.name.startsWith(name+'.part') && /^\d{2}$/.test(e.name.slice(name.length+5)));
+  const m=listing.find(e=>e.name===name+'.parts.sha256');
   if(!entries.length || !m || m.type!=='file'||m.size>16384) return {entries};
   return {entries,manifest:(await readRaw(gh,t.owner,t.repo,t.path+'.parts.sha256',head)).toString('utf8')};
 }

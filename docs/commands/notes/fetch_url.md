@@ -25,7 +25,7 @@ bytes back: `"mode": "send"`, then call again with `download_id` and `offset` = 
   "saved": { "owner": "your-name", "repo": "github-mcp-artifacts-1", "branch": "main", "path": "downloads/2026-12-12/big-dataset.tar.gz",
     "split": true, "commits": ["a1b2..."],
     "files": [{ "path": "downloads/2026-12-12/big-dataset.tar.gz.part01", "bytes": 95000000, "sha256": "..." }, "..."],
-    "rebuild": "cat big-dataset.tar.gz.part01 big-dataset.tar.gz.part02 big-dataset.tar.gz.part03 > big-dataset.tar.gz && sha256sum -c big-dataset.tar.gz.parts.sha256" },
+    "rebuild": "cat big-dataset.tar.gz.part01 big-dataset.tar.gz.part02 big-dataset.tar.gz.part03 > big-dataset.tar.gz && head -n 1 big-dataset.tar.gz.parts.sha256 | sha256sum -c -" },
   "how_to_use": "saved in 3 parts; cat big-dataset.tar.gz.part01 big-dataset.tar.gz.part02 big-dataset.tar.gz.part03 > ..." }
 ```
 
