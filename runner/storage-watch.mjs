@@ -29,7 +29,7 @@ export function storageLevel(sizeKb, cfg) {
   return mb >= cfg.full_mb ? "full" : mb >= cfg.warn_mb ? "warn" : "ok";
 }
 
-export function makeStorageWatch({ gh, config, rollover, now = () => Date.now(), log = () => {} }) {
+export function makeStorageWatch({ saving = () => false, gh, config, rollover, now = () => Date.now(), log = () => {} }) {
   const state = new Map(); // key -> { repo, roles, size_mb, level, checked_at, error }
   let running = null;
   async function checkOnce() {
@@ -71,7 +71,14 @@ export function makeStorageWatch({ gh, config, rollover, now = () => Date.now(),
   function start() {
     if (config.off || !config.repos.length) return () => {};
     const t1 = setTimeout(check, config.first_min * 60000); t1.unref?.();
-    const t2 = setInterval(check, config.every_min * 60000); t2.unref?.();
+    // Keep initial checks, explicit checks, pending recovery and warning/full checks.
+    let skip = false;
+    const t2 = setInterval(() => {
+      const healthy = [...state.values()].every(row => row.level === 'ok' && !row.error);
+      if (saving() && state.size && healthy && !rollover?.stats?.().pending && !skip) { skip = true; return; }
+      skip = false;
+      return check();
+    }, config.every_min * 60000); t2.unref?.();
     return () => { clearTimeout(t1); clearInterval(t2); };
   }
   return { check, stats, start };

@@ -1400,11 +1400,14 @@ async function handleAdminLocked(request, env, path, deps) {
 
   // #160 part 3: usage page data - the daily rollups summed by the runner (calls, errors, speed, GitHub requests per
   // token source). Read-only, never wakes a runner.
-  if (path === '/admin/api/cf-quota' && request.method === 'GET') return j(await quotaStatus(env));
   if (path === "/admin/api/usage" && request.method === "GET") {
     const sp = new URL(request.url).searchParams;
     const period = sp.has("from") || sp.has("to") ? { from: sp.get("from") || undefined, to: sp.get("to") || undefined } : { days: sp.get("days") || "1" };
-    return j(deps.runnerUsage ? await deps.runnerUsage(env, period, sp.get("tests") === "1", { conn: sp.get("conn") || "", compare: sp.get("compare") === "1" }) : { error: "not available" });
+    const [usage,cloudflare] = await Promise.all([
+      deps.runnerUsage ? deps.runnerUsage(env, period, sp.get("tests") === "1", { conn: sp.get("conn") || "", compare: sp.get("compare") === "1" }) : { error: "not available" },
+      quotaStatus(env)
+    ]);
+    return j({...usage, cloudflare});
   }
 
   // gaAA01 usage review idea 2 (2026-12-15): the usage page reads through the runner; a button wakes one (uses
@@ -1743,7 +1746,8 @@ function uQuery(){const v=$("udays").value;if(v!=="custom")return "days="+v;cons
 $("udays").onchange=()=>{const c=$("udays").value==="custom";$("urange").hidden=!c;if(c&&!$("uto").value)$("uto").value=new Date().toISOString().slice(0,10)};
 let uBusy=false,uAgain=false,uTimer=null;async function uLoad(){if(uBusy){uAgain=true;return}uBusy=true;try{do{uAgain=false;await uLoad0()}while(uAgain)}finally{uBusy=false}}
 $("uauto").onchange=()=>{clearInterval(uTimer);uTimer=$("uauto").checked?setInterval(()=>{if(!document.hidden)uLoad().catch(()=>{})},60000):null};
-async function uLoad0(){api('/admin/api/cf-quota').then(({s,d})=>{if(s===200)showQuota(d);}).catch(()=>{});udata=null;$("ucsv").disabled=true;$("ujson").disabled=true;const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":"")+($("uconn").value?"&conn="+encodeURIComponent($("uconn").value):"")+($("ucmp").checked?"&compare=1":""),undefined,60000);
+async function uLoad0(){udata=null;$("ucsv").disabled=true;$("ujson").disabled=true;const uq=uQuery();if(!uq){$("umsg").innerHTML='<span class="err">pick a start and/or end date (start before end)</span>';return}$("umsg").textContent="loading\\u2026";const {s,d}=await api("/admin/api/usage?"+uq+($("utests").checked?"&tests=1":"")+($("uconn").value?"&conn="+encodeURIComponent($("uconn").value):"")+($("ucmp").checked?"&compare=1":""),undefined,60000);
+showQuota(d.cloudflare);
 if(s!==200||d.error||!d.enabled){udata=null;$("ucsv").disabled=true;$("ujson").disabled=true}
 if(s!==200||d.error){$('uout').innerHTML='';$("umsg").innerHTML='<span class="err">'+esc((d&&d.error)||("error "+s))+'</span>';$("uwake").hidden=!(d&&d.asleep);return}$("uwake").hidden=true;
 if(!d.enabled){$("umsg").textContent="usage rollups are off: "+(d.reason||"");$("uout").innerHTML="";return}

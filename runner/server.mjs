@@ -506,7 +506,19 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   }
   // #103 reserve token: primary MCP_GH_PAT, reserve = GitHub App (GH_APP_*) and/or RESERVE_PAT of another account.
   // #131 extra tokens: secret EXTRA_GH_PATS (B) + the admin page list fetched from the Worker (A).
-  const extras0 = makeExtraTokens({ primary: token, envText: process.env.EXTRA_GH_PATS || "", workerUrl: process.env.WORKER_URL || "",
+  // Reuse the authenticated poll; never slow revocation or App approval checks.
+  let saverUntil = 0;
+  const saving = () => Date.now() < saverUntil;
+  const quotaFetch = async (url, init) => {
+    const response = await fetch(url, init);
+    if (response.ok && String(url).endsWith('/runner/tokens')) {
+      const now = Date.now();
+      saverUntil = response.headers.get('x-cf-quota-saver') === 'on'
+        ? Math.min(now + 180000, (Math.floor(now / 86400000) + 1) * 86400000) : 0;
+    }
+    return response;
+  };
+  const extras0 = makeExtraTokens({ fetchImpl: quotaFetch, primary: token, envText: process.env.EXTRA_GH_PATS || "", workerUrl: process.env.WORKER_URL || "",
     runnerKey, log: (m) => console.log(m) });
   // #187 connect App (public GitHub App other accounts install): used only for installations approved on the admin
   // page, never for the owners in ALLOWED_OWNERS (snapshot before extra owners are merged in). Off without GH_CONNECT_APP_*.
@@ -582,11 +594,11 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     commit: logCommit(logsGh,commitChanges) });
   logKeeper.start();
   // #162 step 1: size of the repositories the server writes (audit log, LOG_KEEP_REPO) -> /status -> admin page alert.
-  const storageWatch = makeStorageWatch({ gh: logsGh, rollover:liveStorage, config: storageConfig(), log: (m) => console.log(m) });
+  const storageWatch = makeStorageWatch({ saving, gh: logsGh, rollover:liveStorage, config: storageConfig(), log: (m) => console.log(m) });
   storageWatch.start();
   // #194 (c)+(d): heartbeat note in the audit every HEARTBEAT_MIN min; live log tail to LOG_KEEP_REPO every
   // LIVE_LOG_EVERY_MIN min and on stop (a runner whose VM dies leaves an EMPTY GitHub log).
-  const heartbeat = makeHeartbeat({ audit, memory, log: (m) => console.log(m) });
+  const heartbeat = makeHeartbeat({ saving, audit, memory, log: (m) => console.log(m) });
   if (heartbeat.start()) heartbeat.beat();
   const liveRedactor = makeRedactor({ extraSecrets: () => [...pool.secrets(), ...(typeof token === "string" ? [token] : [])] });
   const liveLog = makeLiveLog({ gh: logsGh, redact: (t) => liveRedactor.redact(t, "live_log"), log: (m) => console.log(m),

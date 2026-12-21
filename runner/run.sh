@@ -356,6 +356,8 @@ replaced() {
   local h cur ok
   h=$(curl -sS -m 10 -H "X-Runner-Key: $RUNNER_KEY" "$WORKER_URL/health" 2>/dev/null || true)
   ok=$(printf '%s' "$h" | jq -r '.ok // empty' 2>/dev/null || true)
+  HEALTH_LOOPS=3
+  if [ "$(printf '%s' "$h" | jq -r '.cf_quota_saver // false' 2>/dev/null)" = true ]; then HEALTH_LOOPS=9; fi
   cur=$(printf '%s' "$h" | jq -r --arg k "${HKEY}_run_id" '.[$k] // empty' 2>/dev/null || true)
   DROPPED=0
   if [ "$ok" = true ] && [ -z "$cur" ]; then DROPPED=1; return 1; fi
@@ -419,7 +421,7 @@ while true; do
   # Replaced by a hand-over this run started: check every 20 s. Replaced by one started by hand (gh workflow run
   # runner.yml -f reason=handover) or by another runner: check every minute (live 2026-12-05: without this the old run
   # kept its concurrency slot until the idle timeout, so the next hand-over into that slot stayed queued).
-  if { [ "$HANDED" = 1 ] || [ $(( LOOP % 3 )) = 0 ]; } && replaced; then log "hand-over: run $NEW_RUN took over; draining"; drain; log "hand-over done; stopping"; break; fi
+  if { [ "$HANDED" = 1 ] || [ $(( LOOP % ${HEALTH_LOOPS:-3} )) = 0 ]; } && replaced; then log "hand-over: run $NEW_RUN took over; draining"; drain; log "hand-over done; stopping"; break; fi
   reregister_if_dropped
   if [ $(( $(date +%s) - T0 )) -ge $(( MAX_MINUTES * 60 )) ]; then log "reached ${MAX_MINUTES} min, stopping (next call starts a new runner)"; break; fi
 done
