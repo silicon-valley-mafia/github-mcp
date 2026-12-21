@@ -766,6 +766,7 @@ async function adminAttempt(request, env, path, deps) {
   // holds NO lock while the shadow object is asked - neither the state lock nor "admin-slow". Its login is checked
   // against the newest admin doc like every lock-free request (the state lock is held for that read only).
   if (timedAdminOn(env) && (path === TIMED_PREVIEW_PATH || path === TIMED_GRANTS_PATH || path === TIMED_FEATURE_PATH) && request.method === "POST") return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
+  if (path === '/admin/next-data/agent-review' && request.method === 'POST') return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
@@ -798,7 +799,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (request.method === 'GET') {
     if (path.startsWith('/admin/assets/')) return nextAsset(path) || notFound();
     if (path === '/admin/next' || path.startsWith('/admin/next/')) {
-      return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16));
+      return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16), pageBuild(env));
     }
   }
 
@@ -853,6 +854,24 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!(error instanceof AdminBodyError) || error.message === 'too large' || !timedAdminOn(env) ||
           ![TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH].includes(path)) throw error;
     }
+  }
+  // Advisory only. The existing connection POST still owns validation, stale checks and history.
+  if (path === '/admin/next-data/agent-review') {
+    const defaults = profileFor({ connections: {} }, '', env);
+    if (request.method === 'GET') return j({ defaults });
+    if (request.method !== 'POST') return notFound();
+    const { id, base, profile } = postBody;
+    if (!/^[a-f0-9]{16}$/.test(id) || !base || !profile || typeof profile !== 'object') return j({ error: 'Invalid preview' }, 400);
+    const data = await loadProfiles(env);
+    const current = profileFor(data, id, env);
+    const fullAppOn = !!normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, 'json')).on;
+    const assessment = assessChange('connection.save', base, profile, {
+      tiers: TIERS, now: Date.now(), defaultTier: defaults.tier, oauth: /^OAuth: /.test(current.label), fullAppOn
+    });
+    const invalid = parseWorkflowWrites(profile.workflow_writes) === undefined || parseExtraTokens(profile.extra_tokens) === undefined ||
+      parseTokenAccess(profile.token_access) === undefined || parseFullAppPolicy(profile.full_app) === undefined ||
+      parseIdleDays(profile.oauth_idle_days) === undefined || tokenAccessProblem(profile);
+    return j({ current, stored: Object.hasOwn(data.connections, id), after: normalizeProfile(profile, current.tier), assessment, invalid: !!invalid });
   }
   if (path === '/admin/manifest-post' && request.method === 'GET') return manifestHandoff();
   if(path==='/admin/api/pc-fallback') {
