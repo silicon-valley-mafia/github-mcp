@@ -76,9 +76,53 @@ async function agentRead(id){
   return request("/admin/api/connection?id="+encodeURIComponent(id));
 }
 
+// Single edits and history restores use the same assessment. Never write on a failed check.
+async function agentSubmit(body,done,owner,status,stale){
+  if(owner.inert)return;
+  owner.inert=true;
+  status.textContent="Checking changes…";
+  let writing=false;
+  try{
+    const result=await request("/admin/next-data/agent-review",body);
+    if(!owner.isConnected||owner.tagName==="DIALOG"&&!owner.open)return;
+    status.textContent="";
+    if(agentDelta(body.base,result.current).length){
+      if(stale)stale(result.current);
+      else status.textContent="Settings changed. Reload before restoring.";
+      return;
+    }
+    if(result.invalid||!agentDelta(result.current,result.after).length){
+      status.textContent=result.invalid?"Check workflows, token names, App commands and idle days.":"No changes to save.";
+      return;
+    }
+    if(!["none","info"].includes(result.assessment.level)){
+      agentReview([body],done,false,false,stale,result);
+      return;
+    }
+    writing=true;
+    status.textContent="Saving…";
+    const answer=await request("/admin/api/connection",body);
+    if(answer.ok!==true)throw new Error("Unknown");
+    done(body,answer.profile);
+  }catch(error){
+    status.textContent=writing?"Outcome unknown. Check stored settings before repeating.":"Preview unavailable. Nothing saved.";
+    if(writing&&["400","401","403","409"].includes(error.message)){
+      status.textContent="Save refused. Check settings or reload if outdated.";
+      if(stale&&error.message==="409"){
+        try{
+          const latest=await agentRead(body.id);
+          if(agentDelta(body.base,latest.profile).length)stale(latest.profile);
+        }catch{}
+      }
+    }
+  }finally{
+    owner.inert=false;
+  }
+}
+
 // The advisory endpoint applies the Worker normalizer and shared assessChange.
 // A bulk preview must round-trip every field except enabled without any drift.
-async function agentReview(bodies,done,bulk=false,fresh=false,stale){
+async function agentReview(bodies,done,bulk=false,fresh=false,stale,checked){
   const sheet=agentSheet("Review and save");
   const cancel=action("Cancel review",()=>sheet.close());
   sheet.append(cancel);
@@ -88,7 +132,7 @@ async function agentReview(bodies,done,bulk=false,fresh=false,stale){
   let danger=false;
   try{
     for(const body of bodies){
-      const result=await request("/admin/next-data/agent-review",body);
+      const result=checked||await request("/admin/next-data/agent-review",body);
       if(!sheet.open)return;
       const {current,after,assessment}=result;
       if(fresh&&result.stored)throw new Error("This ID already exists. Edit the listed agent instead.");
@@ -176,7 +220,7 @@ function agentSaved(host,row,body,profile,redraw){
     }
     host.prepend(undoToast("Saved "+row.id,()=>{
       const restore=agentWire(latest,agentValues(latest,previous.profile),body.page_build,previous.at);
-      agentReview([restore],()=>location.reload());
+      agentSubmit(restore,()=>location.reload(),host,agentMessage(host));
     }));
   }).catch(()=>{
     status.textContent="Saved. Reload to see the new settings.";
@@ -263,10 +307,10 @@ export function agentEdit(host,row,redraw){
     const review=reviewBar(()=>{
       if(!agentValid(sheet,values,status))return;
       const body=agentWire(baseline,values,document.body.dataset.build);
-      agentReview([body],(saved,profile)=>{
+      agentSubmit(body,(saved,profile)=>{
         sheet.close();
         agentSaved(host,row,saved,profile,redraw);
-      },false,false,resolve);
+      },sheet,status,resolve);
     });
     function changed(){
       review.update(agentDelta(initial,values).length);
@@ -283,14 +327,14 @@ export function agentEdit(host,row,redraw){
     sheet.replaceChildren(element("h2","Settings changed elsewhere"));
     for(const key of pending){
       const card=element("div");
-      function choose(value){
+      const choose=value=>{
         values[key]=value;
         card.remove();
         if(!sheet.querySelector("div")){
           baseline={...row,profile:current};
           fields();
         }
-      }
+      };
       card.append(element("p",key+" · mine: "+JSON.stringify(values[key])+" · current: "+JSON.stringify(live[key])),action("Use current",()=>choose(live[key])),action("Keep mine",()=>choose(values[key])));
       sheet.append(card);
     }
@@ -317,7 +361,7 @@ async function agentWizard(rows){
     const values=agentValues(row);
     values.tier="read-only";
     const steps=[["Name",["label"]],["Level",["tier"]],["Repositories",["repos"]],["Tokens",["token_access","token_choice","extra_tokens"]]];
-    function step(index){
+    const step=index=>{
       status.textContent="";
       area.replaceChildren(element("h3",steps[index][0]));
       if(!index)agentInput(area,"id","New connection ID · 16 lowercase hex digits, never a secret",row,()=>{});
@@ -337,7 +381,7 @@ async function agentWizard(rows){
         agentReview([body],()=>location.assign("/admin/next/agents/"+row.id),false,true);
       }));
       area.querySelector("input,button").focus();
-    }
+    };
     step(0);
   }catch{
     status.textContent="Could not load default permissions.";
