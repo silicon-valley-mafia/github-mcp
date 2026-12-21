@@ -16,7 +16,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { uploadDir as uploadRoot } from "./paths.mjs";
 import { pathToFileURL } from "node:url";
-import { checkUploadPiece, touchUpload, markSpent, unmarkSpent, deleteUploads, uploadStats } from "./upload-store.mjs";
+import { checkUploadPiece, touchUpload, markSpent, sweepUploads, deleteUploads, uploadStats, generation, advanceGeneration, uploadConfig } from './upload-store.mjs';
+import { replacePiece, publishRef } from './file-integrity.mjs';
 import { GIT_BLOB_MIN_BYTES, GIT_BATCH_MIN_BYTES, isTooLarge, bigBlobPusher } from "./big-blobs.mjs";
 import { DRY_RUN_DOC, DRY_RUN_PROPS, parsePlan, planArgs, planMismatch, previewChanges } from "./plan.mjs";
 import { nearPathsHint } from "./near-paths.mjs";
@@ -587,27 +588,15 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, s
     // Same tree as the head = every file already has these bytes: no empty commit (it would only add noise / CI runs).
     if (skipUnchanged && t.data.sha === commit.data.tree.sha) return { commit: null, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1, nothing_to_do: true, unchanged: true };
     const c = await gh("POST", `/repos/${owner}/${repo}/git/commits`, { message, tree: t.data.sha, parents: [head] });
-    try {
-      const u = await gh("PATCH", `/repos/${owner}/${repo}/git/refs/heads/${encPath(branch)}`, { sha: c.data.sha, force: false }, { allow: [409, 422] });
-      if (u.status === 200) {
-        noteHead(owner, repo, branch, c.data.sha);
-        return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
-      }
-      const refused = refRefusal(u, branch);
-      if (refused) throw refused;
-      lastErr = new Error(`branch ${branch} moved while writing (GitHub ${u.status})`);
-      if (expectedHead) throw lastErr;
-    } catch (e) {
-      // Transport failure: check whether the ref actually moved to our commit (report the real outcome).
-      if (e.status === undefined) {
-        const now = await gh("GET", `/repos/${owner}/${repo}/git/ref/heads/${encPath(branch)}`).catch(() => null);
-        if (now && now.data.object.sha === c.data.sha) {
-          noteHead(owner, repo, branch, c.data.sha);
-          return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
-        }
-      }
-      throw e;
+    const u = await publishRef(gh, `/repos/${owner}/${repo}`, encPath(branch), c.data.sha);
+    if (u.status === 200) {
+      noteHead(owner, repo, branch, u.tip || c.data.sha);
+      return { commit: c.data.sha, parent: head, branch, files: blobs, deleted, not_found: notFound, attempts: i + 1 };
     }
+    const refused = refRefusal(u, branch);
+    if (refused) throw refused;
+    lastErr = new Error(`branch ${branch} moved while writing (GitHub ${u.status})`);
+    if (expectedHead) throw lastErr;
   }
   throw lastErr || new Error("could not update the branch");
   } finally {
@@ -743,14 +732,24 @@ function uploadDir(id) {
   return path.join(UPLOAD_DIR, id);
 }
 // After a successful use the upload is marked spent (#79: may be deleted first when room is needed).
-export function markUploadSpent(id) { markSpent(uploadDir(id)); }
+const snapshots = new WeakMap();
+export function markUploadSpent(id, bytes) {
+  const dir=uploadDir(id), snap=snapshots.get(bytes);
+  if (snap?.dir===dir && snap.version===generation(dir) && fs.existsSync(dir)) markSpent(dir);
+}
+function requireUpload(dir,id,now) {
+  if (!fs.existsSync(dir) || now-fs.statSync(dir).mtimeMs>uploadConfig().idleMs || !fs.readdirSync(dir).some(n=>/^\d{6}$/.test(n)))
+    throw Error(`upload ${id} not found or expired (UPLOAD_IDLE_MS); start again with seq 0 and no upload_id`);
+}
 export function readUpload(id) {
   const dir = uploadDir(id);
-  if (!fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min, owner setting)`);
+  requireUpload(dir,id,Date.now());
   touchUpload(dir);
   const names = fs.readdirSync(dir).filter((n) => /^\d{6}$/.test(n)).sort();
   names.forEach((n, i) => { if (Number(n) !== i) throw new Error(`upload ${id}: chunk ${i} is missing`); });
-  return Buffer.concat(names.map((n) => fs.readFileSync(path.join(dir, n))));
+  const bytes=Buffer.concat(names.map(n=>fs.readFileSync(path.join(dir,n))));
+  snapshots.set(bytes,{dir,version:generation(dir)});
+  return bytes;
 }
 
 function decodeBase64Strict(s, what) {
@@ -1057,7 +1056,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
         return { written: false, refused: true, reason: "sha256 mismatch, nothing written", expected_sha256: a.expected_sha256, actual_sha256: h, bytes: bytes.length };
       }
       const r = await commitChanges(gh, { owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, build: async () => [{ path: a.path, bytes }] });
-      if (a.upload_id) markSpent(uploadDir(a.upload_id)); // #79: may be deleted first when room is needed
+      if (a.upload_id) markUploadSpent(a.upload_id,bytes);
       return {
         written: true, commit: r.commit, branch: a.branch, path: a.path, bytes: bytes.length, sha256: h,
         sha256_match: a.expected_sha256 ? true : null, git_blob_sha: r.files[a.path].blob_sha, attempts: r.attempts,
@@ -1071,11 +1070,13 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const seq = Number(a.seq);
       if (!Number.isInteger(seq) || seq < 0 || seq > 99999) throw new Error("seq must be an integer from 0");
       if (!a.upload_id && seq !== 0) throw new Error("start a new upload with seq 0 and no upload_id");
+      const now=Date.now();
+      sweepUploads(UPLOAD_DIR,{now});
+      if (a.upload_id) requireUpload(dir,id,now);
       const bytes = decodeBase64Strict(a.data_base64, "data_base64");
       if (a.chunk_sha256 && a.chunk_sha256.toLowerCase() !== sha256(bytes)) {
         return { stored: false, refused: true, reason: "chunk_sha256 mismatch, piece not stored; send it again", upload_id: id, seq };
       }
-      if (a.upload_id && !fs.existsSync(dir)) throw new Error(`upload ${id} not found (uploads live only while this runner is up, and are deleted after UPLOAD_IDLE_MS idle - default 60 min, owner setting); start again with seq 0 and no upload_id`);
       const piece = path.join(dir, String(seq).padStart(6, "0"));
       const old = fs.existsSync(piece) ? fs.statSync(piece).size : 0;
       const own = fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n !== String(seq).padStart(6, "0"))
@@ -1083,12 +1084,21 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const total = own + bytes.length;
       if (total > MAX_FILE) throw new Error("upload would be over 100 MB");
       // #79: limits over ALL uploads (count, bytes, free disk) + idle expiry, checked before anything is written.
-      checkUploadPiece(UPLOAD_DIR, { id, isNew: !a.upload_id, addBytes: bytes.length, replacesBytes: old });
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(piece, bytes);
+      checkUploadPiece(UPLOAD_DIR,{ id, isNew: !a.upload_id, addBytes: bytes.length, replacesBytes: old, now, swept:true });
+      if (!a.upload_id) {
+        fs.mkdirSync(UPLOAD_DIR,{recursive:true,mode:0o700});
+        fs.mkdirSync(dir,{mode:0o700}); // exclusive: never recreate a continuation
+      }
+      try {
+        fs.rmSync(`${dir}.spent`,{force:true}); // do not publish into an evictable generation
+        replacePiece(piece,bytes);
+        advanceGeneration(dir);
+      } catch(e) {
+        if(!a.upload_id) {try {fs.rmdirSync(dir);} catch {}}
+        throw e;
+      }
       touchUpload(dir);
-      unmarkSpent(dir);
-      const names = fs.readdirSync(dir).sort();
+      const names=fs.readdirSync(dir).filter(n=>/^\d{6}$/.test(n));
       return { stored: true, upload_id: id, seq, chunk_bytes: bytes.length, chunk_sha256: sha256(bytes), pieces: names.length, total_bytes: total };
     },
 
@@ -1136,7 +1146,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
         owner: a.owner, repo: a.repo, branch: a.branch, message: a.message, expectedHead: a.expected_head_sha, build: async () => files, skipUnchanged: true, ...pa,
       });
       if (pa.dryRun) return r; // uploads stay usable for the real call
-      for (const f of a.files) if (f && f.upload_id && !f.delete) markSpent(uploadDir(f.upload_id)); // #79
+      for (const [i,f] of a.files.entries()) if (f.upload_id && !f.delete) markUploadSpent(f.upload_id,files[i].bytes);
       return {
         written: !r.nothing_to_do, commit: r.commit, parent: r.parent, branch: a.branch, files: r.files,
         deleted: r.deleted, not_found: r.not_found, attempts: r.attempts,
@@ -1437,6 +1447,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         // replies refused: true; the body stays the same, only the flag changes. Real no-ops (dry runs, nothing to undo)
         // are not refusals.
         const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: !!(out && typeof out === "object" && (out.refused === true || out.failed === true)) };
+        if (out?.outcome_unknown || out?.partly_saved) result._meta = { outcome_unknown:true };
         // #83 P2 resources: links a tool hands out also travel as MCP resource_link items (Copilot Studio reads those
         // with resources/read; the Worker serves github:// uris). The JSON copy stays for text-only clients.
         if (out && Array.isArray(out.resource_links)) {
@@ -1450,6 +1461,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         if (ifcLabel) { try { const l = await ifcLabel(params.name, params.arguments || {}, out); if (l) result._meta = { ifc: l }; } catch {} }
         return { jsonrpc: "2.0", id, result };
       } catch (e0) {
+        if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:e0.message}]}};
         let e = e0;
         // 404, or GitHub's 422 "No commit found for SHA: x" (wait_for_checks / commit reads on a missing branch)
         if (explainNotFound && /^GitHub API (404\b|422: No commit found)/.test(String(e && e.message))) { try { e = (await explainNotFound(params.arguments || {})) || e0; } catch {} }

@@ -108,6 +108,7 @@ function replayBody(body, id) {
 const UNCLEAR_RE = /timeout|timed out|aborted|ECONNRESET|socket hang up|fetch failed|other side closed|GitHub API 5\d\d|HTTP 5\d\d|OUTCOME_UNKNOWN/i;
 export function unclearReply(body) {
   try { const m = JSON.parse(body); const r = m && m.result; if (m && m.error) return UNCLEAR_RE.test(String(m.error.message || ""));
+    if (r?.isError && r._meta?.outcome_unknown===true) return true;
     return !!(r && r.isError && UNCLEAR_RE.test((r.content || []).map((c) => c && c.text).join(" "))); } catch { return true; }
 }
 const okReply = (body) => { try { const m = JSON.parse(body); return !!(m && m.result && !m.result.isError); } catch { return false; } };

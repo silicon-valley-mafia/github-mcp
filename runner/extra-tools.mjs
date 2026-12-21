@@ -1,4 +1,5 @@
 // custom GitHub MCP - extra tools (added 2026-12-01): the gaps in the official GitHub MCP server that the VLSI coach
+import {checkPositions} from './file-integrity.mjs';
 // recorded while using it (blob by sha, delete branch / repository, move or force a ref, repository settings, issue
 // dependencies, search that works in private repositories, lean sub-issue calls, in-place text edits).
 // Loaded by runner/server.mjs next to the tools in aggregator.mjs. Per-caller permissions come later (TODO #76);
@@ -992,6 +993,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         try { t.edits.forEach((e, i) => editKind(e, i)); } catch (e) { throw new Error(at + e.message); }
       });
       if (total > MAX_PATCH_EDITS) throw new Error(`${total} edits in all; at most ${MAX_PATCH_EDITS} per call`);
+      const originalBlobs = new Map();
       let results = [];
       const pa = planArgs(a);
       const once = () => commitChanges(gh, {
@@ -1008,6 +1010,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
               if (e.status === 404) throw new Error(`${t.path} not found on ${a.branch}; nothing written`);
               throw e;
             }
+            checkPositions(originalBlobs,t.path,t.edits,gitBlobSha(old));
             if (t.expected_blob_sha && gitBlobSha(old) !== t.expected_blob_sha) {
               throw new Error(`${at}file changed: blob sha is ${gitBlobSha(old)}, not ${t.expected_blob_sha}; nothing written`);
             }
