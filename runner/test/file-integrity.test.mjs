@@ -129,3 +129,42 @@ test('T-08: partial write or failed rename leaves old numbered piece intact and 
     assert.equal(fs.readFileSync(p,'utf8'),'original');assert.deepEqual(fs.readdirSync(dir),['000000']);
   }
 });
+
+test('T-06: keyed terminal errors are not successes; pending repeats inspect the same failed job',async t=>{
+  const {CUSTOM_TOOLS}=await import('../aggregator.mjs');
+  const {URL_TOOLS}=await import('../url-tools.mjs');
+  const schema=URL_TOOLS.find(x=>x.name==='fetch_url');
+  if(!CUSTOM_TOOLS.some(x=>x.name==='fetch_url')) {
+    CUSTOM_TOOLS.push(schema);t.after(()=>CUSTOM_TOOLS.splice(CUSTOM_TOOLS.indexOf(schema),1));
+  }
+  let downloads=0;
+  const fetchUrl=download(t,repo().gh,null,{fetchImpl:async()=>{downloads++;return new Response('fixture');}});
+  const terminal=keyed('fetch_url',fetchUrl);
+  const args={...save,expected_sha256:'0'.repeat(64)};
+  assert.equal((await terminal(args)).isError,true);
+  assert.equal((await terminal(args)).isError,true);
+  assert.equal(downloads,2);
+  const asyncCall=keyed('fetch_url',fetchUrl);
+  const initial=await asyncCall({...args,wait_s:0});
+  const pending=JSON.parse(initial.content[0].text);
+  assert.equal(pending.status,'running');
+  const done=await fetchUrl({download_id:pending.download_id,wait_s:3});
+  assert.equal(done.failed,true);
+  const repeated=await asyncCall({...args,wait_s:0});
+  assert.equal(repeated.isError,true);
+  assert.equal(JSON.parse(repeated.content[0].text).download_id,pending.download_id);
+  assert.equal(downloads,3);
+});
+
+test('T-01: branch race recomputes stale paths against the winning commit, never publishes an intermediate part',async t=>{
+  const f=repo({move:true});
+  const gh=async(method,p,...rest)=>{
+    if(p.includes('/contents')&&p.endsWith('ref=later')) return {status:200,data:[{name:'data.part03',type:'file'},{name:'data.part04',type:'file'}]};
+    return f.gh(method,p,...rest);
+  };
+  const r=await download(t,gh,Buffer.alloc(1500000))({...save,branch:'retry-split'});
+  assert.equal(r.status,'done',r.error);
+  assert.equal(f.updates,2);assert.equal(r.saved.commits.length,1);
+  assert.deepEqual(r.saved.removed_stale_parts,['data.part03','data.part04']);
+  for(const tree of f.trees)assert.deepEqual(tree.slice(0,3).map(x=>x.path),['data.part01','data.part02','data.parts.sha256']);
+});
