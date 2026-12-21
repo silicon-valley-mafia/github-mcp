@@ -1,3 +1,4 @@
+import {cronOperation} from './cron-state.js';
 // G9-G12 step 1 (agent review 2026-12-13, owner yes 2026-12-14): sign-in guards that must not lose a write.
 // Before: login lockout counters and OAuth grants were KV read-modify-write, so
 //  - 5 wrong logins from ANYONE locked the owner out for 15 minutes (one global counter);
@@ -304,6 +305,10 @@ export class AuthGuard {
     let b = {};
     try { b = await request.json(); } catch {}
     const now = Date.now();
+    if (typeof b?.op==='string' && b.op.startsWith('cron_')) {
+      const answer=await cronOperation(this.state,b);
+      if(answer)return answer;
+    }
     const kind = b.kind === "admin" ? "admin" : "oauth";
     if (b.op === 'authorize_get') {
       await this.ensureSeed().catch(()=>{});

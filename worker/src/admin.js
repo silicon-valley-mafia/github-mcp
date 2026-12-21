@@ -1,3 +1,4 @@
+import {readCron} from './cron-state.js';
 import { quotaStatus } from './cf-quota.js';
 import {signingStatus} from './signing-key.js';
 // Admin page for per-connection permissions (TODO #76 Part B). Owner rulings 2026-12-01:
@@ -1440,7 +1441,7 @@ async function handleAdminLocked(request, env, path, deps) {
       loadRunnerStatus(env).catch(() => null),
       connectionsView(env, clientKeys).catch(() => ({ rows: [] })),
       scheduledRuns(env).catch(() => []),
-      rcfg.on && env.STATE ? env.STATE.get(RERUN_KEY, "json").catch(() => null) : null,
+      rcfg.on && env.STATE ? readCron(env,RERUN_KEY).catch(() => null) : null,
     ]);
     const cfQuota = await quotaStatus(env);
     const rerun = { on: rcfg.on, minutes: rcfg.minutes, state: rerunState };

@@ -1,3 +1,4 @@
+import {readCron as getJ,writeCron as putJ} from './cron-state.js';
 import {runnerBlocked} from './pc-fallback.js';
 // Schedule watch (2026-12-14). GitHub's "schedule" trigger is best effort: on 2026-12-14 it started almost nothing in
 // the owner's repositories for hours (a twice-hourly workflow fired once in ~10 h, a weekly one not at all). The
@@ -101,8 +102,6 @@ async function ghJson(env, url, f = fetch) {
   if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { status: r.status }; }
   return { status: 200, d: await r.json().catch(() => ({})) };
 }
-const getJ = (env, k) => env.STATE.get(k, "json").catch(() => null);
-const putJ = (env, k, v) => env.STATE.put(k, JSON.stringify(v)).catch(() => {});
 
 async function loadList(env, now, f = fetch) {
   const k = "schedule_watch:list";
@@ -111,7 +110,7 @@ async function loadList(env, now, f = fetch) {
   const r = await ghJson(env, `/repos/${env.GH_REPO}/actions/variables/${WATCH_VAR}`, f);
   if (r.status !== 200 && r.status !== 404) return (c && c.list) || []; // GitHub hiccup: keep the last known list
   const list = r.status === 200 ? watchList(r.d && r.d.value) : [];
-  await putJ(env, k, { at: new Date(now).toISOString(), list });
+  await putJ(env, k, { at: new Date(now).toISOString(), list }, c);
   return list;
 }
 

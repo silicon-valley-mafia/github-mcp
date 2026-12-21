@@ -1,3 +1,4 @@
+import {markDeferred} from './cron-state.js';
 // No environment variable selects a writer. The private adapter is installed
 // on a derived env only after an authoritative writer read. The Book
 // confirms the actual mode on each writer read. Never cache mode in KV.
@@ -105,4 +106,5 @@ export async function bookPut(env,kind,data,text,base,put) {
 export const pendingPrefix='policy_registration:';
 export async function queueRegistration(env,conn,gid,via) {
   await env.STATE.put(pendingPrefix+conn,JSON.stringify({gid,via}),{expirationTtl:30*86400});
+  await markDeferred(env);
 }
