@@ -212,3 +212,29 @@ test("GET /mcp -> 405", async () => {
   const r = await worker.fetch(new Request("https://x.workers.dev/mcp", { headers: auth }), env, ctx);
   assert.equal(r.status, 405);
 });
+
+test('#548: classic 4 MiB read passes through without JSON.parse or reserialization',async()=>{
+  const {env,ctx}=setup();
+  await env.STATE.put('runner',JSON.stringify({url:TUNNEL,run_id:'7',at:Date.now()}));
+  const wire='  '+JSON.stringify({jsonrpc:'2.0',id:1,result:{content:[{type:'text',text:'x'.repeat(4*1024*1024)}]}})+'\n';
+  let parsed=false;
+  const parse=JSON.parse;
+  try {
+    JSON.parse=(s,...args)=>{if(s?.length>=4*1024*1024)parsed=true;return parse(s,...args);};
+    for(const headers of [{'content-length':String(wire.length)},{}]){
+      mockFetch(()=>new Response(wire,{headers:{...headers,'content-type':'application/json'}}));
+      const r=await worker.fetch(req('/mcp',rpc('tools/call',{name:'get_me',arguments:{}}),auth),env,ctx);
+      assert.equal(parsed,false);assert.equal(r.status,200);assert.ok((await r.text())===wire);
+    }
+  } finally {JSON.parse=parse;}
+});
+test('#548: runner 4xx refused before dispatch; 500, wrong id and truncated 200 remain uncertain',async()=>{
+  for(const [status,body,pattern] of [[400,'{"id":null}',/400.*invalid request/i],[405,'',/405.*method not allowed/i],[413,'{"error":"too big"}',/413.*request too large/i],[500,'oops',/OUTCOME_UNKNOWN/],[200,'{"id":42,"result":{}}',/OUTCOME_UNKNOWN/],[200,'{"id":1,"result":',/OUTCOME_UNKNOWN/]]){
+    const {env,ctx}=setup();
+    await env.STATE.put('runner',JSON.stringify({url:TUNNEL,run_id:'7',at:Date.now()}));
+    mockFetch(()=>new Response(body,{status,headers:{'content-type':'application/json'}}));
+    const r=await worker.fetch(req('/mcp',rpc('tools/call',{name:'add_issue_comment',arguments:{owner:'example-owner',repo:'github-mcp',issue_number:1,body:'test'}}),auth),env,ctx);
+    const text=await r.text();assert.match(text,pattern);
+    if(status>=400 && status<500)assert.doesNotMatch(text,/OUTCOME_UNKNOWN/);
+  }
+});
