@@ -127,3 +127,36 @@ test('watchdog wiring uses only loopback, refreshes the catalog and signals rest
   fail=true;for(let i=0;i<3;i++)await h.watchdog.tick();assert.ok(fs.existsSync(path.join(dir,'restart')));
   assert.match(fs.readFileSync(new URL('../run.sh',import.meta.url),'utf8'),/::error title=Official GitHub MCP unavailable::5 restarts exhausted/);
 });
+
+test('#548: local calls do not wait for a stalled hosted refresh',{timeout:2000},async t=>{
+  let now=Date.now(),hosted=0,local=0,release;
+  t.mock.method(Date,'now',()=>now);
+  const h=createHandler({runnerKey:key,tools:{},callOfficialImpl:async(u,t,m)=>{
+    if(m.method==='tools/list')return list(m,['list_commits']);
+    local++;return rpc(m.id,{from:'local'});
+  },remote:{call:async m=>{
+    if(++hosted===1)return list(m,['only_hosted']);
+    return new Promise(resolve=>{release=()=>resolve(list(m,['only_hosted']));});
+  }}});
+  try {
+    await invoke(h.http,call('list_commits'));
+    now+=301000;
+    for(const id of [2,3])assert.equal((await invoke(h.http,call('list_commits',id))).result.from,'local');
+    assert.equal(local,3);assert.equal(hosted,2);
+  } finally {release?.();}
+});
+test('#548: opaque 400/404 drops the session for the next explicit call only',async()=>{
+  for(const status of [400,404]){
+    const sent=[];let starts=0;
+    const remote=makeRemote({token:'fixture',fetchImpl:async(u,i)=>{
+      const m=JSON.parse(i.body);
+      if(m.method==='initialize')return Response.json(rpc(m.id,{}),{headers:{'mcp-session-id':'s'+(++starts)}});
+      if(!m.id)return new Response(null,{status:202});
+      sent.push(i.headers['mcp-session-id']);
+      return sent.length===1?new Response('opaque refusal',{status}):Response.json(rpc(m.id,{ok:true}));
+    }});
+    assert.equal((await remote.call(call('list_commits'))).result.isError,true);
+    assert.deepEqual(sent,['s1']);assert.equal(starts,1);
+    assert.ok((await remote.call(call('list_commits',2))).result.ok);assert.deepEqual(sent,['s1','s2']);
+  }
+});
