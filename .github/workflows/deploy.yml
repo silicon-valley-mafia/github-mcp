@@ -25,11 +25,20 @@ jobs:
         with:
           node-version: 22
       - name: Check committed admin assets
+        id: admin_assets
         working-directory: worker
         run: |
           npm install --no-package-lock --no-audit --no-fund
           npm run build:admin-ui
+          echo 'built=true' >> "$GITHUB_OUTPUT"
           git diff --exit-code -- src/admin-next/assets.gen.js
+      - name: Upload rebuilt admin assets on mismatch
+        if: failure() && steps.admin_assets.outcome == 'failure' && steps.admin_assets.outputs.built == 'true'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: admin-assets-built
+          path: worker/src/admin-next/assets.gen.js
+          if-no-files-found: error
       - name: "Syntax"
         run: |
           node --check worker/src/index.js

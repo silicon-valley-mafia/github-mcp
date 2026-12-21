@@ -60,7 +60,7 @@ export function segments(label, options, select) {
   return segmentGroup;
 }
 
-export function chips(options, changed) {
+export function chips(options, changed, initial = []) {
   const picker = element("div", "", "chip-picker");
   const label = element("label", "Search or type a label");
   const search = element("input");
@@ -79,15 +79,16 @@ export function chips(options, changed) {
     const remove = action("Remove " + value, () => {
       picked.delete(value);
       chip.remove();
+      search.oninput();
       feedback.textContent = "Removed " + value;
-      changed();
+      changed(picked);
       search.focus();
     });
     chip.append(remove);
     selected.append(chip);
     search.value = "";
     feedback.textContent = "Added " + value;
-    changed();
+    changed(picked);
     search.oninput();
     search.focus();
   }
@@ -104,7 +105,8 @@ export function chips(options, changed) {
       add(search.value.trim());
     }
   };
-  search.maxLength = 40;
+  search.maxLength = 256;
+  for (const value of initial) add(value);
   search.oninput();
   picker.append(label, candidates, addTyped, selected, feedback);
   return picker;
