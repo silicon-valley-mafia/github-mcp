@@ -82,6 +82,7 @@ async function exercise(browser, width, height, colorScheme) {
   try {
     const root = server.base + '/admin/next';
     const stop = 'header button.danger';
+    const stopSheet = 'dialog[aria-labelledby="stop-title"]';
     const signIn = async (password = server.password) => {
       for (const [name,value] of [['passcode',server.passcode],['password',password]]) {
         await click(`[name=${name}]`);
@@ -150,15 +151,15 @@ async function exercise(browser, width, height, colorScheme) {
       await click(stop);
       await inventory();
       await scan(page);
-      for (const selector of ['dialog a','dialog button']) {
+      for (const selector of [`${stopSheet} a`, `${stopSheet} button`]) {
         await page.keyboard.press('Tab');
         assert.ok(await page.locator(selector).evaluate(el => el === document.activeElement));
       }
       await page.keyboard.press('Escape');
-      await page.locator('dialog').waitFor({state:'hidden'});
+      await page.locator(stopSheet).waitFor({state:'hidden'});
       assert.ok(await page.locator(stop).evaluate(el => el === document.activeElement));
       await click(stop);
-      await click('dialog button');
+      await click(`${stopSheet} button`);
       if (id === 'home') {
         await click('[role=switch]');
         assert.equal(await page.locator('[role=switch]').getAttribute('aria-checked'), 'false');
@@ -197,7 +198,7 @@ async function exercise(browser, width, height, colorScheme) {
         await screenshot('components');
       }
       await click(stop);
-      await click('dialog a');
+      await click(`${stopSheet} a`);
       await page.waitForURL(server.base + '/admin#stop');
       await page.locator('#stop').waitFor({state:'attached'});
       await page.goto(current);

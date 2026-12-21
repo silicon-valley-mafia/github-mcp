@@ -43,17 +43,20 @@ jobs:
           classic=true
           next=true
           if [[ "$GITHUB_EVENT_NAME" == pull_request && "$FILE_COUNT" -lt 3000 ]]; then
-            gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
-              --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/admin-files"
-            classic=false
-            next=false
-            while IFS= read -r path; do
-              case "$path" in
-                worker/admin-ui/*|worker/src/admin-next/*|worker/test-browser/admin-next.mjs|worker/test/admin-next*.test.mjs) next=true ;;
-                worker/src/*|worker/test-browser/click-all-server.mjs|worker/package.json|.github/workflows/admin-browser.yml) classic=true; next=true ;;
-                worker/test-browser/*) classic=true ;;
-              esac
-            done < "$RUNNER_TEMP/admin-files"
+            if gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
+                --jq '.[] | .filename, (.previous_filename // empty)' > "$RUNNER_TEMP/admin-files"; then
+              classic=false
+              next=false
+              while IFS= read -r path; do
+                case "$path" in
+                  worker/admin-ui/*|worker/src/admin-next/*|worker/test-browser/admin-next.mjs|worker/test/admin-next*.test.mjs) next=true ;;
+                  worker/src/*|worker/test-browser/click-all-server.mjs|worker/package.json|.github/workflows/admin-browser.yml) classic=true; next=true ;;
+                  worker/test-browser/*) classic=true ;;
+                esac
+              done < "$RUNNER_TEMP/admin-files"
+            else
+              echo '::warning::Could not list PR files; running both browser suites.'
+            fi
           fi
           printf 'classic=%s\nnext=%s\n' "$classic" "$next" >> "$GITHUB_OUTPUT"
   admin-next:
@@ -74,10 +77,24 @@ jobs:
           npm install --no-save --no-package-lock --no-audit --no-fund playwright@1
           npx playwright install --with-deps chromium
           npx esbuild src/index.js --bundle --platform=neutral --format=esm --target=es2022 --keep-names --outfile=/tmp/admin-next-worker.mjs
-          node --test test/admin-next.test.mjs
+          node --test test/admin-next*.test.mjs
           OUT_DIR="$RUNNER_TEMP/admin-next-report" WORKER_MODULE=/tmp/admin-next-worker.mjs node test-browser/admin-next.mjs
-      - name: Upload next admin report
+      - name: No made-up secret in the next admin report
+        id: next-report-canary
         if: always()
+        run: |
+          report="$RUNNER_TEMP/admin-next-report"
+          if [[ ! -d "$report" ]]; then exit 0; fi
+          # Scan without echoing matching content. Refuse upload on matches or scan errors.
+          if grep -rl --binary-files=text -e CANARY -- "$report" > /dev/null; then
+            echo '::error::Canary found in next admin report; artifact withheld.'
+            exit 1
+          else
+            status=$?
+            if [[ "$status" -ne 1 ]]; then exit "$status"; fi
+          fi
+      - name: Upload next admin report
+        if: always() && steps.next-report-canary.outcome == 'success'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: admin-next-report
