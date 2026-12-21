@@ -517,6 +517,29 @@ test('known metadata URL survives global exhaustion; refresh and revoke require 
     assert.equal(hits,2,'no network lookup for refresh or revocation');
   } finally {globalThis.fetch=original;_resetOAuth();}
 });
+test('pre-existing URL grant survives cold seeding and rotates without approval or a metadata request',async()=>{
+  const {env,ctx}=setup(), original=globalThis.fetch;
+  const id='https://existing.example/client', gid='9'.repeat(32);
+  const refresh_token=`gmr.${gid}.${'1'.repeat(64)}`;
+  const refresh_hash=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(refresh_token))).toString('hex');
+  const grant={gid,client_id:id,client_name:'Existing',conn:await keyId(`oauth:${gid}`),created:new Date().toISOString(),refresh_hash,hashes:[{h:refresh_hash,until:0}]};
+  const key=`oauth_grant:${gid}`;
+  await env.STATE.put(key,JSON.stringify(grant));
+  const access=await sign(env,'gma',{g:gid,aud:`${HOST}/mcp`,exp:Date.now()+60000});
+  let hits=0;
+  globalThis.fetch=async()=>{hits++;return Response.json({client_id:id,redirect_uris:[CB]});};
+  try {
+    for(let i=0;i<200;i++) assert.equal(await reserveMetadata(env,`192.0.2.${i}`),true);
+    assert.equal(await env.STATE.get(key),JSON.stringify(grant),'seeding is read-only');
+    assert.equal((await mcp(env,ctx,access,'ping')).status,200);
+    const renewed=await call(env,ctx,'/oauth/token',form({client_id:id,grant_type:'refresh_token',refresh_token}));
+    assert.equal(renewed.status,200); assert.ok((await renewed.json()).refresh_token);
+    assert.equal(hits,0);
+    assert.equal((await consent(env,ctx,id)).status,200);
+    assert.equal(hits,1);
+  } finally {globalThis.fetch=original;_resetOAuth();}
+});
+
 test('valid outsider documents, denial and incorrect passwords cannot earn or evict an exemption',async()=>{
   const {env,ctx}=setup(), original=globalThis.fetch;
   let hits=0;
