@@ -5,6 +5,8 @@ import { dashboard, sessionButton, stopButton } from "./pages/home.js";
 import { gallery } from "./pages/gallery.js";
 import { agentsPage } from "./pages/agents.js";
 
+import { keysPage } from "./pages/keys.js";
+
 function start() {
   const main = document.querySelector("main");
   const choices = appearance();
@@ -55,6 +57,7 @@ function start() {
     if (componentPage) main.append(gallery());
     else if (key === "home") main.append(dashboard());
     else if (key === "agents") main.append(agentsPage());
+    else if (key === "access") main.append(keysPage());
     else main.append(element("p", summary), link("Use the classic page for this now", classic));
     main.append(choices);
     if (moveFocus) {

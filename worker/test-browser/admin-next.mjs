@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { startAdmin, CANARY } from './click-all-server.mjs';
+import { startAdmin, CANARY, keysFixture } from './click-all-server.mjs';
 import { routes } from '../admin-ui/src/core/router.js';
 
 const sizes = [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080],[2560,1440]];
@@ -148,10 +148,22 @@ async function exercise(browser, width, height, colorScheme) {
           return route.fulfill({json:{enabled:true,filter:{conn},totals:{calls:17,refused:2},series:{points:[{t:'2026-12-20',calls:17}]}}});
         });
       }
+      if (id === 'access') {
+        await page.route('**/admin/api/tokens', r => {
+          const req = r.request();
+          if (req.method() === 'POST' && req.postDataJSON().action === 'replace') {
+            const body = req.postDataJSON();
+            if (Object.keys(body).join(',') !== 'action,name,token' || body.name !== 'sample' || body.token !== 'CANARY_NEW_KEY') errors.push('replacement body');
+            return r.fulfill({json:{ok:true,replaced:{name:'sample',account:'fixture',expires:'2030-01-01'}}});
+          }
+          return r.fulfill({json:keysFixture()});
+        });
+      }
       await page.goto(current);
       assert.equal(await page.locator('h1').textContent(), label);
       if (id === 'home') await page.locator('.metric strong >> nth=0').waitFor();
       if (id === 'agents') await page.locator('input[name=agents]').waitFor();
+      if (id === 'access') await page.locator('.keys input[type=password]').waitFor();
       await inventory();
       await tabWalk();
       await themes();
@@ -515,6 +527,61 @@ async function exercise(browser, width, height, colorScheme) {
           assert.deepEqual(server.stored().connections[key],{...beforeBulk[key],enabled:false});
           assert.equal(server.stored().history[key][0].profile.enabled,true);
         }
+      }
+      if (id === 'access') {
+        const checkKeys = async () => {
+          assert.ok(!(await page.content()).includes('CANARY_HIDDEN'));
+          assert.ok(!(await page.content()).includes('CANARY_NEW_KEY'));
+          assert.ok(!(await page.locator('body').innerText()).includes('CANARY_NEW_KEY'));
+        };
+        const visitFields = async () => {
+          for (const field of await page.locator('.keys input,.keys select,.keys textarea').all()) await click(field);
+        };
+        await click(button('Tokens'));
+        await visitFields();
+        await click(button('Show token'));
+        await click(button('Hide token'));
+        await page.getByLabel('Token name',{exact:true}).fill('fresh');
+        await page.getByLabel('New token value').fill('CANARY_NEW_KEY');
+        await click(button('Add token'));
+        assert.equal(await page.getByLabel('New token value').inputValue(), '');
+        await checkKeys();
+        await click(button('Save change'));
+        await page.locator('dialog').waitFor({state:'hidden'});
+        await checkKeys();
+        await click(button('Replace token'));
+        await click(button('Cancel replacement'));
+        await click(button('Replace token'));
+        assert.match(await page.locator('dialog[open]').innerText(), /Eligible profiles:/);
+        const replacement = page.locator('dialog[open] input[type=password]');
+        await click(replacement);
+        await replacement.fill('CANARY_NEW_KEY');
+        await click(button('Review and save'));
+        await page.getByText('Replace token: sample',{exact:true}).waitFor();
+        await page.locator('dialog input').waitFor({state:'detached'});
+        await checkKeys();
+        await click(button('Save change'));
+        await page.getByText(/Expires: 2030-01-01/).waitFor();
+        await checkKeys();
+        for (const label of ['Save preference','Save scope and class','Remove token']) {
+          await click(button(label));
+          await click(button('Cancel review'));
+        }
+        await click(button('Routing'));
+        await inventory();
+        await visitFields();
+        for (const label of ['Save default','Save groups','Save internal routing']) {
+          await click(button(label));
+          await click(button('Cancel review'));
+        }
+        await page.getByLabel('rules',{exact:true}).fill('demo/* = reserve');
+        await click(button('Save rules'));
+        await click(button('Save change'));
+        await click(button('Undo'));
+        await click(button('Cancel review'));
+        await click(button('Tokens'));
+        await checkKeys();
+        await page.unroute('**/admin/api/tokens');
       }
       if (classic && id !== 'home' && id !== 'agents') {
         await click('main a');

@@ -133,26 +133,48 @@ async function checkWithGitHub(token, fetchImpl) {
   return { account: d && d.login ? String(d.login) : null, expires: ex ? String(ex) : "never" };
 }
 
-// Admin API body { action: add | remove | prefer | default, ... } -> { ok, ...publicView } or { error, status }.
+// Admin API body { action: add | replace | remove | prefer | default, ... } -> { ok, ...publicView } or { error, status }.
 export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = null, now = () => new Date(), origin = "" } = {}) {
   const d = await loadExtra(env);
   const action = String((b && b.action) || "");
   const name = String((b && b.name) || "").trim().toLowerCase();
   const pref = (v) => { const s = String(v || "default").trim().toLowerCase(); return s === "default" || EXTRA_PREFS.includes(s) ? s : null; };
-  if (action === "add") {
+  if (action === "add" || action === "replace") {
     const token = String((b && b.token) || "").trim();
-    if (!newExtraNameOk(name)) return { status: 400, error: NEW_NAME_ERR };
-    if (d.tokens.some((t) => t.name === name)) return { status: 409, error: `a token named "${name}" exists; remove it first to replace it` };
-    if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens` };
+    const current = d.tokens.find((t) => t.name === name);
+    if (action === "replace") {
+      if (!name || !current) return { status: 404, error: "token not found" };
+      if (current.kind === "app") return { status: 400, error: "cannot replace an App with a personal token" };
+    } else {
+      if (!newExtraNameOk(name)) return { status: 400, error: NEW_NAME_ERR };
+      if (current) return { status: 409, error: `a token named "${name}" exists; remove it first to replace it` };
+      if (d.tokens.length >= EXTRA_MAX) return { status: 400, error: `at most ${EXTRA_MAX} extra tokens` };
+    }
     if (!/^[A-Za-z0-9_]{20,255}$/.test(token)) return { status: 400, error: "that does not look like a GitHub token (ghp_..., github_pat_...)" };
     if (env.MCP_GH_PAT && token === env.MCP_GH_PAT) return { status: 400, error: "this is the main token itself" };
-    const p = pref(b.prefer);
+    const p = pref(current ? current.prefer : b.prefer);
     if (!p) return { status: 400, error: "prefer: default, mine or this" };
-    const c = await checkWithGitHub(token, fetchImpl);
+    const c = await checkWithGitHub(token, fetchImpl).catch(error => {
+      if (!current) throw error;
+      return { error: "GitHub token validation unavailable; try again" };
+    });
     if (c.error) return { status: 400, error: c.error };
     if (!primaryLogin && env.MCP_GH_PAT) { try { primaryLogin = (await checkWithGitHub(env.MCP_GH_PAT, fetchImpl)).account || null; } catch {} }
     if (primaryLogin && c.account && c.account.toLowerCase() === String(primaryLogin).toLowerCase())
       return { status: 400, error: `this token belongs to ${c.account}, the main account: it reaches nothing new` };
+    if (current) {
+      // Rotation never accepts new policy fields, even from a hand-written request.
+      if (!current.account || !c.account || c.account.toLowerCase() !== String(current.account).toLowerCase())
+        return { status: 400, error: "replacement must belong to the same GitHub account" };
+      const scope = parseScope(current.scope);
+      if (scope.error) return { status: 400, error: scope.error };
+      const sealed = await sealToken(env.RUNNER_KEY, token);
+      const record = { ...current, ...sealed, account: c.account, expires: c.expires,
+        hint: `${token.slice(0, 4)}…${token.slice(-4)}` };
+      d.tokens[d.tokens.indexOf(current)] = record;
+      await saveExtra(env, d);
+      return { ok: true, replaced: { name, account: c.account, expires: c.expires } };
+    }
     const u = b.use === undefined ? "full" : b.use;
     if (!USES.includes(u)) return { status: 400, error: "class: full, read or off" };
     const sc = parseScope(b.scope);

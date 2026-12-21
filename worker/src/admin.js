@@ -1372,6 +1372,7 @@ async function handleAdminLocked(request, env, path, deps) {
       : b.action === "user_remove" ? `App "${String(b.name)}": signed-in user ${r.removed} removed`
       : b.action === "user_signin" ? `App "${String(b.name)}": user sign-in switched ${b.on === true ? "ON" : "off"}`
       : b.action === "app_secret" ? `App "${String(b.name)}": client secret ${String(b.client_secret || "").trim() ? "set" : "removed"}`
+      : b.action === "replace" ? `replaced token "${r.replaced.name}"`
       : b.action === "add" ? `added "${r.added.name}" (${r.added.account || "?"}, expires ${r.added.expires})`
       : b.action === "add_app" ? `added GitHub App "${r.added.name}" (${r.added.account || "?"}, ${r.added.installs} installation(s))`
       : b.action === "manifest_start" ? `started creating GitHub App "${String(b.app_name).slice(0, 40)}" (${r.permissions} permissions)`

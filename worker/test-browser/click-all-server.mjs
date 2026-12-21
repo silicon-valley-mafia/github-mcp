@@ -24,6 +24,12 @@ export function storageLock() {
   }})};
 }
 
+export function keysFixture() {
+  return { ok:true, prefer_default:'mine', groups:{}, groups_text:'', internal_token:'',
+    tokens:[{name:'sample', account:'fixture', use:'read', scope:['demo'], prefer:'default', hint:'CANARY_HIDDEN'}],
+    repo_rules:[{repo:'demo/*',token:'sample',only:true}], repo_rules_text:'demo/* = sample only' };
+}
+
 export const CANARY = {
   mcp_key_1: "client-key-CANARY-aaaaaaaaaaaaaaaa",
   mcp_key_2: "client-key-CANARY-bbbbbbbbbbbbbbbb",

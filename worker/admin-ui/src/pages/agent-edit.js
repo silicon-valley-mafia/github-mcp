@@ -45,7 +45,7 @@ export function agentOff(rows,build){
   });
 }
 
-function agentSheet(title){
+export function agentSheet(title){
   const sheet=element("dialog");
   sheet.setAttribute("aria-label",title);
   sheet.append(element("h2",title));
