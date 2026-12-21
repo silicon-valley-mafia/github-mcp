@@ -1,0 +1,220 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import worker,{_resetMemory,_getRunner,WakeLock,wake,healthDetail,_auditQueue} from '../src/index.js';
+import {keyId,_resetRate} from '../src/profiles.js';
+import {catalogChanged} from '../src/hot-reads.js';
+
+const budget=JSON.parse(readFileSync(new URL('./bulk-budget.json',import.meta.url)));
+const generation=gen=>({gen,run_id:gen,at:Date.now(),url:`https://quiet-marble-${gen}.trycloudflare.com`});
+
+async function fixture(t,scenario) {
+  _resetMemory();
+  _resetRate();
+  const db=new Map(),storage=new Map(),waits=[],events=[],forwarded=[],answers=[];
+  const counts=Object.fromEntries(budget.columns.map(k=>[k,0]));
+  const lock=new WakeLock({storage:{
+    get:k=>storage.get(k),delete:k=>storage.delete(k),
+    put:(k,v)=>storage.set(k,v)
+  }});
+  const runner=generation('otter');
+  const save=(k,v)=>db.set(k,JSON.stringify(v));
+  let now=Date.now(),measuring=false,failed=false,release;
+  const barrier=new Promise(resolve=>{release=resolve;});
+  t.mock.method(Date,'now',()=>now);
+  const env={
+    MCP_KEY:'bulk-budget-fixture-client',RUNNER_KEY:'bulk-budget-fixture-runner',
+    GH_REPO:'fixture/source',MCP_GH_PAT:'fixture',RUNNER_STUCK_MIN:'off',
+    TOOL_LISTING:'full',AUDIT:'off',WAKE_WAIT_MS:'3000',WAKE_POLL_MS:'40',
+    STATE:{
+      async get(k,o){
+        counts.get++;
+        if (measuring && scenario==='cold' && k==='runner') {
+          // A real clock for the bounded wait. Registration on the second poll.
+          if (counts.get===2) save(k,runner);
+        }
+        const v=db.get(k)??null;
+        return (o?.type||o)==='json'?JSON.parse(v):v;
+      },
+      async put(k,v){counts.put++;db.set(k,v);},
+      async delete(k){counts.delete++;db.delete(k);},
+      async list(){counts.list++;return {keys:[],list_complete:true};}
+    },
+    AUTH_GUARD:{idFromName:k=>k,get:()=>({fetch:async()=>{
+      counts.do++;return Response.json({has:false,value:null});
+    }})},
+    WAKE_LOCK:{idFromName:k=>k,get:()=>({fetch:(url,init)=>{
+      counts.do++;return lock.fetch(new Request(url,init));
+    }})}
+  };
+  const id=await keyId(env.MCP_KEY);
+  const profile={tier:'full',enabled:true,deny_tools:['delete_branch']};
+  const policy={seeded:true,version:1,connections:{[id]:profile},updated_at:new Date(now).toISOString()};
+  save('profiles',policy);
+  save('tools',{hash:'a',tools:[{name:'get_me'}]});
+  if(scenario!=='cold'){save('runner',runner);storage.set('reg',runner);}
+  const stringify=JSON.stringify;
+  t.mock.method(JSON,'stringify',function(value,...args){
+    if (value?.result?.tools || Array.isArray(value?.tools)) counts.serialize++;
+    return stringify(value,...args);
+  });
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    counts.fetch++;
+    const u=new URL(url);
+    if(u.pathname.endsWith('/dispatches')){counts.dispatch++;return new Response(null,{status:204});}
+    if(u.pathname==='/status'){counts.status++;return new Response(null,{status:502});}
+    if(u.pathname==='/audit'){
+      counts.audit++;
+      if(failed)return new Response(null,{status:503});
+      events.push(...JSON.parse(init.body).events);
+      return Response.json({ok:true});
+    }
+    if(u.pathname!=='/mcp') throw Error('unexpected outbound path');
+    const msg=JSON.parse(init.body);
+    const header=new Headers(init.headers).get('x-audit');
+    if(header)events.push(...JSON.parse(Buffer.from(header,'base64url')));
+    forwarded.push([msg.id,u.host]);
+    if(measuring && ['death','handover'].includes(scenario) && u.host===new URL(runner.url).host){
+      if(forwarded.length===50){
+        if(scenario==='handover'){
+          const next=generation('panda');
+          storage.set('reg',next);save('runner',next);
+        }
+        release();
+      }
+      await barrier;
+      return new Response(null,{status:502});
+    }
+    return Response.json({jsonrpc:'2.0',id:msg.id,result:{content:[]}});
+  });
+  async function rpc(n,name='get_me',args={}){
+    const list=name==='list';
+    const req=new Request('https://fixture.workers.dev/mcp',{method:'POST',
+      headers:{authorization:'Bearer '+env.MCP_KEY,'content-type':'application/json'},
+      body:JSON.stringify({jsonrpc:'2.0',id:n,method:list?'tools/list':'tools/call',params:list?{}:{name,arguments:args}})});
+    const start=performance.now();
+    const res=await worker.fetch(req,env,{waitUntil:p=>waits.push(p)});
+    counts.maxHandlerMs=Math.max(counts.maxHandlerMs||0,performance.now()-start);
+    const out=await res.json();
+    assert.equal(res.status,200);
+    assert.equal(out.id,n);
+    assert.ok(out.result && !out.error);
+    answers.push(n);
+    return out.result;
+  }
+  if(scenario==='cold'){
+    await rpc(-1,'list');await _getRunner(env);
+    Date.now.mock.restore();
+  }else await rpc(-1);
+  await Promise.all(waits.splice(0));
+  measuring=true;
+  forwarded.length=answers.length=0;
+  for(const key of Object.keys(counts))counts[key]=0;
+  return {counts,rpc,env,db,storage,profile,events,forwarded,answers,
+    advance:ms=>{now+=ms;save('profiles',policy);},
+    failAudit:on=>{failed=on;},drain:()=>Promise.all(waits.splice(0))};
+}
+
+const table={};
+for(const scenario of Object.keys(budget.limits)){
+  test('bulk: '+scenario,{timeout:20000},async t=>{
+    const f=await fixture(t,scenario);
+    const {counts,rpc,env,answers,events,forwarded}=f;
+    const start=performance.now();
+    const burst=(n,fn)=>Promise.all(Array.from({length:n},(_,i)=>fn(i)));
+    let expected=50,first=0;
+    if(scenario==='refusals'){
+      env.AUDIT='on';
+      const refused=await burst(100,i=>rpc(i,'delete_branch',{owner:'o',repo:'r',branch:'b'+i}));
+      assert.ok(refused.every(r=>r.isError));
+      await f.drain();
+      assert.ok(!(await rpc(100)).isError);
+      assert.equal(events.length,101);
+      assert.deepEqual(new Set(events.filter(e=>e.decision==='deny').map(e=>e.branch)),
+        new Set(Array.from({length:100},(_,i)=>'b'+i)));
+      expected=101;first=100;
+    }else if(scenario==='lists'){
+      expected=first=20;
+      let previous;
+      for(let i=0;i<20;i++){
+        const r=await rpc(i,'list');
+        assert.ok(r.tools.some(t=>t.name==='get_me'));
+        if(previous)assert.deepEqual(r,previous);
+        previous=r;
+      }
+      assert.equal(counts.serialize,1);
+    }else if(scenario==='big'){
+      expected=1;
+      assert.ok(!(await rpc(0,'get_me',{padding:'x'.repeat(1024*1024)})).isError);
+    }else{
+      if(scenario==='stale')f.advance(16000);
+      const dying=['death','handover'].includes(scenario);
+      const results=await burst(50,i=>dying && i%2 ?
+        rpc(i,'create_or_update_file',{owner:'o',repo:'r',path:'docs/x',message:'test',content:'x',idempotency_key:'bulk-'+i}):rpc(i));
+      for(const [i,r] of results.entries()){
+        if(dying)assert.match(r.content[0].text,i%2?/OUTCOME_UNKNOWN/:/RUNNER_STARTING/);
+        else assert.ok(!r.isError);
+      }
+      if(['cold','death'].includes(scenario))assert.equal(counts.dispatch,1);
+      if(scenario==='handover'){
+        assert.equal(f.storage.get('reg').gen,'panda');
+        assert.equal(JSON.parse(f.db.get('runner')).gen,'panda');
+        assert.equal((await _getRunner(env)).gen,'panda');
+      }
+    }
+    await f.drain();
+    counts.wallMs=performance.now()-start;
+    table[scenario]=counts;
+    const ids=Array.from({length:expected},(_,i)=>i);
+    assert.deepEqual(answers.sort((a,b)=>a-b),ids);
+    assert.deepEqual(forwarded.map(([id])=>id).sort((a,b)=>a-b),ids.slice(first));
+    for(const [i,key] of budget.columns.entries())
+      assert.ok(counts[key]<=budget.limits[scenario][i],`${scenario}: ${key} ${counts[key]} > ${budget.limits[scenario][i]}`);
+    for(const k of ['wallMs','maxHandlerMs'])assert.ok(counts[k]<=budget[k],k);
+  });
+}
+test.after(()=>console.table(table));
+
+test('list: catalog replacement, expiry inside bucket and disabled profile',async t=>{
+  const f=await fixture(t,'list-change');
+  f.profile.expires_at=new Date(Date.now()+5100).toISOString();
+  f.advance(5000);
+  assert.ok((await f.rpc(1,'list')).tools.length);
+  catalogChanged(f.env,{hash:'b',tools:[{name:'list_files'}]});
+  assert.ok((await f.rpc(2,'list')).tools.some(x=>x.name==='list_files'));
+  f.advance(100);
+  assert.deepEqual((await f.rpc(3,'list')).tools,[]);
+  delete f.profile.expires_at;
+  f.profile.enabled=false;
+  f.advance(5000);
+  assert.deepEqual((await f.rpc(4,'list')).tools,[]);
+});
+
+test('wake: ten grants preserve fresh health evidence with one KV write each',async t=>{
+  const f=await fixture(t,'wake');
+  f.db.delete('runner');f.storage.clear();
+  for(let i=0;i<10;i++){
+    f.advance(181000);
+    assert.equal(await wake(f.env),'started');
+    const health=await healthDetail(f.env);
+    assert.equal(health.runner,'starting');
+    assert.equal(health.last_wake.result,'started');
+    assert.equal(Date.parse(health.last_wake.at),Date.now());
+  }
+  assert.equal(f.counts.put,10);
+});
+
+test('audit: rejected batches survive header count and byte limits',async t=>{
+  const f=await fixture(t,'overflow');
+  f.env.AUDIT='on';f.failAudit(true);
+  await Promise.all(Array.from({length:65},(_,i)=>f.rpc(i,'delete_branch',{owner:'o',repo:'r',branch:'x'+i,path:'界'.repeat(200)})));
+  await f.drain();
+  assert.equal(_auditQueue().length,65);
+  f.failAudit(false);
+  for(let i=0;i<65 && _auditQueue().length;i++)await f.rpc(100+i);
+  await f.drain();
+  assert.equal(_auditQueue().length,0);
+  const denied=f.events.filter(e=>e.decision==='deny');
+  assert.equal(denied.length,65);
+  assert.equal(new Set(denied.map(e=>e.branch)).size,65);
+});
