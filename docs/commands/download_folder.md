@@ -8,7 +8,7 @@
 |---|---|
 | Source | this server - runner 0.59.0 |
 | How to call | listed directly (core) |
-| Permission class | read |
+| Permission class | read (write with `save_to`) |
 
 ## What it does
 

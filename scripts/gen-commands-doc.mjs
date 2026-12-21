@@ -119,6 +119,7 @@ function howToCall(c) {
   return "through `github` {tool, arguments}";
 }
 function permission(c) {
+  if (c.name === 'download_folder') return 'read (write with `save_to`)';
   if (c.source === "official") return baseEffect(c.name);
   return effect(c.name);
 }
