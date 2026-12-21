@@ -19,12 +19,21 @@ const BATCH = "TIMED_SHADOW_RECONCILE_BATCH";
 // ---- what main 63d99057 answers (taken from that commit, not from the code under test) ----
 const BASE_NAMES = ["UPLOAD_IDLE_MS", "UPLOAD_MAX_OPEN", "UPLOAD_MAX_TOTAL_MB", "UPLOAD_MIN_FREE_MB", "MEM_REFUSE_PCT", "MAX_MINUTES", "HANDOVER_MINUTES", "TOKEN_RESERVE_SWITCH_AT",
   "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "MEM_RESTART_PCT", "AUDIT_FLUSH_MS", "AUDIT_FLUSH_AT", "AUDIT_MAX_BUFFER", "HEARTBEAT_MIN", "LIVE_LOG_EVERY_MIN", "LIVE_LOG_MAX_KB", "LOG_KEEP_EVERY_MIN",
-  "LOG_KEEP_RECENT", "LOG_KEEP_MAX_PER_SWEEP", "STORAGE_EVERY_MIN", "STORAGE_WARN_MB", "STORAGE_FULL_MB", "HEALTH_CHECK_DAYS"];
+  "LOG_KEEP_RECENT", "LOG_KEEP_MAX_PER_SWEEP", "STORAGE_EVERY_MIN", "STORAGE_WARN_MB", "STORAGE_FULL_MB", "HEALTH_CHECK_DAYS", "QUEUE_SHARE_MAX"];
 const BASE_RULE_NAMES = ["DEFAULT_TIER", "PROFILES", "AUDIT", "TOOL_LISTING", "RUNNER_LAYOUT", "MCP_ALLOWED_ORIGINS", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "OAUTH",
   "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents",
-  "admin_stop_commands", "admin_stop_code", "admin_session_minutes"];
+  "admin_stop_commands", "admin_stop_code", "admin_session_minutes", "QUEUE_SHARE_MAX"];
 // sha256 of the GET /admin/api/runner-settings body of 63d99057 with no repo variable set (computed from that commit's
 // runner-settings.js with the route's own expression)
+// Verify the one appended row separately; keep the historic digest for every preceding byte.
+function beforeQueueShare(text) {
+  const row = {name:'QUEUE_SHARE_MAX',value:'',default:50,lo:1,hi:100,unit:'%',
+    help:'With QUEUE on, the maximum percentage of waiting places one connection can use (rounded up). Changes affect new admissions only.',
+    scope:'worker',off_ok:false,group:''};
+  const suffix = ',' + JSON.stringify(row) + ']}';
+  assert.ok(text.endsWith(suffix));
+  return text.slice(0,-suffix.length) + ']}';
+}
 const BASE_GET_SHA256 = "cea0b321da0e8167eae5065010aaa096aec5202fe36a2df0b19f837cef36eeb6";
 const BASE_UNKNOWN_RUNNER = `${BATCH}: not a runner setting (known: ${BASE_NAMES.join(", ")})`;
 const BASE_UNKNOWN_SETTING = `unknown setting ${BATCH} (allowed: ${BASE_RULE_NAMES.join(", ")})`;
@@ -98,7 +107,7 @@ async function settingsFlow(env) {
 test("item 1: the code under test still has exactly main's runner settings and rules (no timed row in the shared tables)", () => {
   assert.deepEqual(RUNNER_SETTING_NAMES, BASE_NAMES);
   assert.equal(Object.hasOwn(RUNNER_SETTINGS, BATCH), false);
-  assert.deepEqual(WORKER_SCOPED_SETTINGS, ["MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN"]);
+  assert.deepEqual(WORKER_SCOPED_SETTINGS, ["MCP_MAX_BODY_MB", "RUNNER_STUCK_MIN", "QUEUE_SHARE_MAX"]);
 });
 
 test("item 1: mirror NOT on (missing / 'off' / '1' / 'ON' / 'on' without a binding) = 63d99057 settings routes with the three quota keys appended to the exact allowed list", async () => {
@@ -111,7 +120,7 @@ test("item 1: mirror NOT on (missing / 'off' / '1' / 'ON' / 'on' without a bindi
     // GET: main's list and main's exact body
     assert.equal(f.get.status, 200, label);
     assert.deepEqual(f.get.d.settings.map((x) => x.name), BASE_NAMES, label);
-    assert.equal(createHash("sha256").update(f.get.text).digest("hex"), BASE_GET_SHA256, label + ": GET body is main's body");
+    assert.equal(createHash("sha256").update(beforeQueueShare(f.get.text)).digest("hex"), BASE_GET_SHA256, label + ": GET body is main's body");
     assert.equal(f.get.text.includes("TIMED_SHADOW"), false, label);
     // POST of the timed row: main's refusal, nothing written anywhere
     assert.equal(f.postUnknown.status, 400, label);
@@ -151,7 +160,7 @@ test("item 1: mirror on - the row is listed, validated, saved (variable + KV) an
   env.STATE.m.set("profiles", JSON.stringify({ version: 1, connections }));
   const g = await call(env, ctx, "/admin/api/runner-settings", { method: "GET", cookie });
   assert.deepEqual(g.d.settings.map((x) => x.name), [...BASE_NAMES, BATCH]);
-  assert.equal(createHash("sha256").update(JSON.stringify({ settings: g.d.settings.filter((x) => x.name !== BATCH) })).digest("hex"), BASE_GET_SHA256, "main's rows are unchanged; the timed row is only appended");
+  assert.equal(createHash("sha256").update(beforeQueueShare(JSON.stringify({ settings: g.d.settings.filter((x) => x.name !== BATCH) }))).digest("hex"), BASE_GET_SHA256, "main's rows are unchanged; the timed row is only appended");
   const row = g.d.settings.find((x) => x.name === BATCH);
   assert.deepEqual([row.default, row.lo, row.hi, row.scope, row.off_ok, row.value], [50, 1, 1000, "worker", false, ""]);
   // invalid values: refused as a whole, nothing written

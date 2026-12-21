@@ -49,6 +49,7 @@ Check: `curl http://127.0.0.1:8080/health` answers `{"ok":true,...,"mode":"local
 | `MCP_HTTP_PORT` | unset = stdio mode | Port for HTTP mode. `0` = any free port (printed at start). |
 | `MCP_KEY` | **required** | Client keys, comma separated, each 16+ characters. Clients send `Authorization: Bearer <key>`. HTTP mode refuses to start without one. One key per client: audit lines show `conn: "http:<11-hex id>"` (the key id is the first 16 hex of the key's SHA-256; the audit log keeps 16 characters of `conn`, so `http:` + its first 11 hex), never the key. |
 | `MCP_HTTP_HOST` | `127.0.0.1` | Address to listen on. Keep the default and let an HTTPS proxy on the same machine forward to it. `0.0.0.0` only inside a container or a private network. |
+| `QUEUE_SHARE_MAX` | `50` | Worker setting under Admin → Runner settings. Integer 1–100% of pending places per connection, rounded up. Only applies with `QUEUE=on`. |
 | `MCP_ALLOWED_ORIGINS` | none | Browser pages allowed to call `/mcp` (a request **with** an `Origin` header is refused otherwise; server-side clients send none). `*` = check off. |
 | `MCP_MAX_BODY_MB` | `8` | Largest call accepted (1..100, or `off`). Bigger ones get HTTP 413 before they are read; send big files with `upload_chunk`. |
 | `RUN_COMMAND_HTTP` | off | `run_command` ([LOCAL.md](LOCAL.md)) is also off in HTTP mode unless this is `on` **and** `RUN_COMMAND=on`: callers may be on other machines. |
@@ -329,3 +330,33 @@ Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 sche
 Weekly platform E2E, housekeeping, monthly drill and manual tests add actual calls, cleanup batches and lifecycle costs; the two Monday backstops add 2 writes. First profile creation, admin saves, failed-open branch locks, pending receipts and storage changes can write; **no KV counter is incremented per ordinary tool call**. Timed mirror compares pending, remembered and deletion documents before writing; an unresolved OAuth candidate may still cause 288 lists/day. SQLite rows are reported separately where supported, not inferred from RPC counts.
 
 **OAuth compatibility and total KV writes:** Grant storage, idle TTL, bearer checks and refresh follow main. There is no grant migration. Each successful refresh writes the grant to KV, including the new rotating hash. A 3,600-second access lifetime at one refresh per hour gives 24 writes per active connection per UTC day. Budget **5 + 24 × N** writes/day before other conditional work, in both normal and saver modes. One continuously active connection: **29**. Five: **125** (12.5% of 1,000). Count actual refreshes if the client refreshes earlier or retries. Existing grants need no re-sign-in.
+
+## Bulk requests and queue budgets
+
+With `QUEUE=on`, the runner gives each connection one eligible call per turn. Writes to the same branch keep arrival order. A busy branch does not block unrelated work. With 100 waiting places and the default 50% share, a connection can wait on 50 places in addition to running calls. The next arrival gets `QUEUE_FULL`; changing the share never evicts accepted calls. Existing disconnect and `QUEUE_MAX_WAIT_MS` timeout rules still apply. The Worker sends the setting alongside the trusted connection ID; a runner without an override uses its local setting or 50%.
+
+For load refusals, honor `Retry-After` even on HTTP 200. The last line of the tool error text is JSON, for example `{"retry_after_s":12}`. Wait that many seconds and reduce parallelism. Estimates use queue depth and recent service time, runner wake timing, or the remaining rate window, rounded up and bounded to 1–120 seconds. Profile synchronization still returns HTTP 503 with “retry shortly” and the policy refresh interval in the header and JSON-RPC `error.data.retry_after_s`. A write with `OUTCOME_UNKNOWN` must be checked before retrying.
+
+Without a wake mark, the Worker uses the last wake duration observed for that runner role in this isolate within the past hour, or 30 seconds if unknown. `IDEMPOTENCY_BUSY` estimates the remaining wait from mean keyed-call duration (initially 5 seconds) minus the oldest active call’s age, with a 1-second minimum.
+
+Admin status reports `worker_in_flight` separately from the runner's `in_flight`. Detailed health and the runner-bound audit summary (not the PC inbox event) include `in_flight`, the number of active tool requests including waiters in **this Worker isolate**, not a fleet total. The gauge adds no KV writes, reads or Durable Object calls. The two-agent test holds 5 slots, submits 200 calls from A then 5 from B, and checks B’s p95 wait within 2 release rounds and the warm storage budget.
+
+Run `node --test worker/test/bulk-budget.test.mjs` from the repository root. This is an in-memory Worker test, not the live `runner/e2e-load.mjs` upload exercise. The limits below are per scenario, **not measured production throughput**. Each request must have one matching JSON-RPC response; a tool call expected to reach the runner must appear exactly once. No failed forward is retried by the Worker. Verify `OUTCOME_UNKNOWN` writes before retrying.
+
+| Scenario | KV get / put / delete | DO requests | Outbound fetches | Extra ceiling |
+|---|---:|---:|---:|---|
+| 50 warm reads | 0 / 0 / 0 | 0 | 50 | no probes |
+| 50 stale reads (+16 s) | 100 / 0 / 0 | 50 | 50 | no probes |
+| 50 waiting for startup | 2 / 1 / 0 | 3 | 51 | 1 dispatch |
+| 50 in flight, runner dies | 1 / 1 / 1 | 5 | 53 | 2 probes, 1 dispatch |
+| 50 in flight, replacement registered | 2 / 1 / 0 | 3 | 52 | 2 probes, 0 dispatches |
+| 100 refusals then 1 allowed | 0 / 0 / 0 | 0 | 7 | 6 audit POSTs, 101 events |
+| 20 repeated lists | 1 / 0 / 0 | 0 | 0 | 1 result serialization |
+| 1 MiB padding | 0 / 0 / 0 | 0 | 1 | no probes |
+
+All rows allow 0 KV lists. `worker/test/bulk-budget.json` also caps elapsed time at 15,000 ms and longest handler at 12,000 ms as hang guards. Handler elapsed time includes waiting; it is not the Free plan's 10 ms CPU measurement. Setup warms settings and profile; startup begins with a known absent runner, uses 40 ms ticks and supplies the registration on poll 2. Stuck-run inspection is disabled in this fixture; production inspection and branch locks have their own costs.
+
+- Startup shares one fresh lookup per poll interval per isolate, binding and role. Each caller retains its deadline (defaults: 40 seconds, polling every 3 seconds). The Worker shares data, not pending fetch promises. Failure recovery is scoped to a runner generation. A live answer lasts 2 seconds; a recovered incident lasts 15 seconds. Registrations without a generation use independent checks.
+- Eligible guarded lists reuse up to 8 serialized results per binding, evicting the least recently used entry. Request IDs are never reused. Catalog identity/hash, profile revision and contents, listing options, origin, protocol, files and a 30-second bucket separate answers. Expiry is checked on every request. Dynamic App access and searches bypass reuse. The 5-second policy refresh, uncached fallback and 503 retry behavior are unchanged.
+- A granted wake refreshes the 600-second KV marker used by health and admin. WakeLock keeps the detailed decision instead of a second KV write. Detailed health reads both roles' decisions and considers KV fallback notes for 7 days. Without a working lock, a changed decision can still require a second KV write; identical fallback notes are suppressed within an isolate for 24 hours.
+- With AuthGuard, refusal events go by the existing `/audit` POST in groups of 20 or after 250 ms via `waitUntil`. Without it, delivery remains immediate. Failed batches return to the queue. An allowed call carries only the refusals that fit with its own event (40 entries and 12,000 encoded characters); the rest stay queued. No new KV write per call. Delivery is best effort, not a durable exactly-once log: a recycled isolate, a prolonged outage exhausting 4,096 buffered entries (warning logged), or a lost acknowledgement can cause gaps or repeats.

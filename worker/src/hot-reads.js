@@ -1,7 +1,7 @@
 // No credentials, grant records, admin state or authorization decisions here.
 // A new entry object is a generation fence: a get racing a save cannot
 // repopulate the slot after invalidation. Never share pending I/O across requests.
-const POLICY_MS = 5000;
+export const POLICY_MS = 5000;
 const CATALOG_MS = 30000;
 let policies = new WeakMap(), catalogs = new WeakMap();
 // Keep only the revision floor across unconfirmed reads, never their policy.

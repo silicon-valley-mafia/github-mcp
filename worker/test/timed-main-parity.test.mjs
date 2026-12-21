@@ -11,6 +11,17 @@ import { load, run, OFF_MODES, ON_MODE, stepsOf, steppedStepsOf, STEPPED_K, EXPI
 
 const BASE = "62bdef517bcbc8f4e5080834f13559a32604dbc1";
 const fixture = JSON.parse(fs.readFileSync(new URL("./fixtures/timed-main-parity.json", import.meta.url), "utf8"));
+// Keep pinned bytes untouched. Exactly one deliberate delta: the second
+// rate call is 1 s into a 60 s window, in both mirror modes.
+import { createHash } from 'node:crypto';
+const expected = fixture.steps.map(step => {
+  if (step.name !== 'rate: second call (refused)') return step;
+  const msg = JSON.parse(Buffer.from(step.body_base64, 'base64'));
+  msg.result.content[0].text += '\n{"retry_after_s":59}';
+  const body = Buffer.from(JSON.stringify(msg));
+  return { ...step, headers: [...step.headers, ['retry-after', '59']],
+    body_base64: body.toString('base64'), body_sha256: createHash('sha256').update(body).digest('hex') };
+});
 const head = await load(new URL("../src/", import.meta.url));
 const text = (s) => Buffer.from(s.body_base64, "base64").toString("utf8");
 const by = Object.fromEntries(fixture.steps.map((s) => [s.name, s]));
@@ -55,7 +66,7 @@ for (const mode of Object.keys(OFF_MODES)) {
     const got = await run(head, mode);
     assert.equal(got.steps.length, fixture.steps.length);
     for (let i = 0; i < fixture.steps.length; i++) {
-      const want = fixture.steps[i], g = got.steps[i], at = `${mode} / ${want.name}`;
+      const want = expected[i], g = got.steps[i], at = `${mode} / ${want.name}`;
       assert.equal(g.status, want.status, at + ": status");
       assert.deepEqual(g.headers, want.headers, at + ": headers");
       assert.ok(Buffer.from(g.body_base64, "base64").equals(Buffer.from(want.body_base64, "base64")), `${at}: body bytes differ\nmain: ${text(want).slice(0, 300)}\nhead: ${text(g).slice(0, 300)}`);
@@ -66,7 +77,7 @@ for (const mode of Object.keys(OFF_MODES)) {
       assert.deepEqual(g.net, want.net, at + ": calls to other servers (url, method, headers, body)");
     }
     assert.deepEqual(got.binding, { idFromName: 0, get: 0, command: 0 }, mode + ": the TIMED_SHADOW binding is never touched");
-    assert.deepEqual(got.steps, fixture.steps, mode + ": nothing else differs either");
+    assert.deepEqual(got.steps, expected, mode + ": nothing else differs either");
   });
 }
 
@@ -129,6 +140,6 @@ test("3f-6 control: the same scenario with the tap ON does touch the binding and
     const added = got.steps.reduce((n, s, i) => n + (s.waits + s.waits_after) - (fixture.steps[i].waits + fixture.steps[i].waits_after), 0);
     assert.equal(added, got.binding.command, "one added waitUntil per observation sent");
     // classic itself is still byte-identical to main
-    assert.deepEqual(got.steps.map(({ waits, waits_after, ...r }) => r), fixture.steps.map(({ waits, waits_after, ...r }) => r));
+    assert.deepEqual(got.steps.map(({ waits, waits_after, ...r }) => r), expected.map(({ waits, waits_after, ...r }) => r));
   } finally { delete OFF_MODES[ON]; }
 });

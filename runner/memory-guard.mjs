@@ -1,3 +1,4 @@
+import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
 // custom GitHub MCP - memory watchdog (TODO-6 #79 parts 2 + 6).
 // Big files are held in memory by some tools (concat_parts, copy_path across repos, grep_repo archives: up to
 // 100-300 MB each). Several at once could push Node to its heap limit or the VM out of RAM, and then the runner dies
@@ -72,6 +73,7 @@ export function makeMemoryGuard({ env = process.env, read = readMemory, gc = glo
       stats.refused++; stats.last_refusal = new Date(now()).toISOString();
       return `RUNNER_LOW_MEMORY (retryable): the runner is using ${p}% of its memory (limit MEM_REFUSE_PCT = ${cfg.refusePct}%), so this call was refused before it started. Nothing was read or changed. Wait a little (running calls finish and free memory) and repeat the same call; for very large files prefer git sessions or smaller pieces.`;
     },
+    retry() { return retrySeconds(restarting ? 5000 : Math.max(lastGc + 5000 - now(), inFlight * 1000)); },
     enter() { inFlight++; },
     leave() { inFlight = Math.max(0, inFlight - 1); guard.tick(); },
     // Periodic check (and after every call): restart when above MEM_RESTART_PCT with nothing running.
@@ -105,8 +107,9 @@ export function withMemoryGuard(httpHandler, guard) {
     if (!msg || msg.method !== "tools/call" || msg.id === undefined || msg.id === null) return httpHandler(replay, res);
     const why = guard.admit(msg.params && msg.params.name);
     if (why) {
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: why }] } }));
+      const seconds = guard.retry?.() ?? 5;
+      res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: retryText(why, seconds) }] } }));
       return;
     }
     guard.enter();
