@@ -24,7 +24,7 @@ const shared = {name:'shell-imports', setup(ctx) {
     return {contents:names.map(n => `export const ${n}=document.currentScript.shared.${n};`).join('\n')};
   });
 }};
-for (const name of ['agents','keys']) {
+for (const name of ['agents','keys','commands']) {
   const contents = `import { ${name}Page } from './src/pages/${name}.js'; document.currentScript.mount=${name}Page;`;
   const chunk = await build({...options,format:'iife',plugins:[shared],stdin:{contents,resolveDir:options.absWorkingDir}});
   add(name + '.js',chunk.outputFiles[0].text);

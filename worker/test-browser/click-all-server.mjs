@@ -24,6 +24,17 @@ export function storageLock() {
   }})};
 }
 
+export function commandsFixture(body) {
+  if (!body) return {cfg:{on:false,app:''},count:3,risks:{1:1,2:2},apps:[],
+    permissions:[{kind:'R',key:'issues',title:'Issues'}],
+    connections:[{id:'0000000000000001',label:'Example',tier:'read-only',full_app:'2 -delete-*'}]};
+  if (body.action === 'count') return {allowed:2,total:3,by_risk:{1:1,2:1},text:body.full_app};
+  if (body.action === 'find') return {total:1,shown:1,commands:[
+    {command:'list-issues',path:'/repos/{owner}/{repo}/issues',risk:1,method:'GET',permissions:['issues:read']}
+  ]};
+  throw new Error('Unexpected non-catalog command');
+}
+
 export function keysFixture() {
   return { ok:true, prefer_default:'mine', groups:{}, groups_text:'', internal_token:'',
     tokens:[{name:'sample', account:'fixture', use:'read', scope:['demo'], prefer:'default', hint:'CANARY_HIDDEN'},

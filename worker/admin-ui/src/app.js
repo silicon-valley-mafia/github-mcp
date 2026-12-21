@@ -93,6 +93,7 @@ function start() {
     else if (key === "home") main.append(dashboard());
     else if (key === "agents") main.append(section("agents",title));
     else if (key === "access") main.append(section("keys",title));
+    else if (key === "commands") main.append(section("commands",title));
     else main.append(element("p", summary), link("Use the classic page for this now", classic));
     main.append(choices);
     if (moveFocus) {

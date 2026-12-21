@@ -3,13 +3,38 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { startAdmin, CANARY, keysFixture } from './click-all-server.mjs';
+import { startAdmin, CANARY, keysFixture, commandsFixture } from './click-all-server.mjs';
 import { routes } from '../admin-ui/src/core/router.js';
 
 const sizes = [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080],[2560,1440]];
 const controls = 'button,a[href],input,select,textarea,[tabindex="0"]';
 const out = process.env.OUT_DIR || 'admin-next-report';
 const report = [];
+async function stubCatalog(page, bodies) {
+  await page.route('**/admin/api/fullapp', route => {
+    const req = route.request();
+    const body = req.method() === 'POST' ? req.postDataJSON() : null;
+    if (body) bodies.set(body.action,req.postDataBuffer());
+    return route.fulfill({json:commandsFixture(body)});
+  });
+}
+async function classicCatalog(context, base) {
+  const classic = await context.newPage();
+  const bodies = new Map();
+  try {
+    classic.setDefaultTimeout(8000);
+    await stubCatalog(classic,bodies);
+    await classic.goto(base + '/admin/commands');
+    await classic.locator('[data-fcnt]').filter({hasText:'2 of 3 commands allowed'}).first().waitFor();
+    await classic.locator('#fawords').fill('/issues');
+    await classic.locator('#faperm').selectOption('issues');
+    await classic.locator('#fakind').selectOption('R');
+    await classic.locator('#farisk').selectOption('2');
+    await classic.locator('#fafind').click();
+    await classic.locator('#farows').getByText('list-issues',{exact:true}).waitFor();
+    return bodies;
+  } finally { await classic.close(); }
+}
 const connectFixture = {installations:[{id:'21',account:'publicorg',state:'pending',permissions:{contents:'read'}}],
   gone:[{id:'22',account:'former',state:'approved, not installed any more'}]};
 const fixturePem = 'BEGIN PRIVATE KEY fixture';
@@ -113,6 +138,8 @@ async function exercise(browser, width, height, colorScheme) {
   }
   let api = 0;
   const chunks = [];
+  const catalogBodies = new Map();
+  await stubCatalog(page,catalogBodies);
   page.on('pageerror', e => errors.push(e.name));
   page.on('request', req => {
     const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands)\.[a-f0-9]{20}\.js$/);
@@ -235,6 +262,7 @@ async function exercise(browser, width, height, colorScheme) {
       if (id === 'home') await page.locator('.metric strong >> nth=0').waitFor();
       if (id === 'agents') await page.locator('input[name=agents]').waitFor();
       if (id === 'access') await page.locator('.keys input[type=password]').waitFor();
+      if (id === 'commands') await page.getByText('2 of 3 commands allowed',{exact:true}).waitFor();
       await inventory();
       await tabWalk();
       await themes();
@@ -735,6 +763,26 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Tokens'));
         await checkKeys();
         await page.unroute('**/admin/api/tokens');
+      }
+      if (id === 'commands') {
+        const reference = await classicCatalog(context,server.base);
+        await click(button('Refresh levels'));
+        await page.getByText('2 of 3 commands allowed',{exact:true}).waitFor();
+        await click('main input[name=find]');
+        await page.locator('main input[name=find]').fill('/issues');
+        for (const [name,value] of [['permission','issues'],['kind','R'],['max_risk','2']]) {
+          const field = page.locator(`main select[name="${name}"]`);
+          await click(field);
+          await field.selectOption(value);
+        }
+        await click(button('Find'));
+        await page.getByText('list-issues',{exact:true}).waitFor();
+        await scan(page);
+        for (const key of ['count','find']) {
+          assert.ok(reference.has(key));
+          assert.deepEqual(catalogBodies.get(key),reference.get(key));
+        }
+        assert.ok(chunks.includes('commands') && chunks.includes('keys'));
       }
       if (classic && id !== 'home' && id !== 'agents') {
         await click('main a');
