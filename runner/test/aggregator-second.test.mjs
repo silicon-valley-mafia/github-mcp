@@ -86,6 +86,11 @@ test('A12/13: embedded and explicit paging agree, REST partial pages resume with
   }
   assert.deepEqual(ids,[1,2,3,4,5]);
 });
+test('A13: minimal verbosity does not shorten opaque cursors',async()=>{
+  const {slim}=await import('../verbosity.mjs');
+  const v={_auto_paging:{complete:false,next:{after:'a'.repeat(1000)}}};
+  assert.deepEqual(slim(v,'minimal'),v);
+});
 test('A14/15: valid multi-cut JSON and one shared text budget; unrelated structured data survives',()=>{
   const x='x'.repeat(12000);const result=fitJson({a:x,b:x,c:x,d:x},10000);
   assert.ok(result.info.cuts.length>=2);assert.ok(result.value);

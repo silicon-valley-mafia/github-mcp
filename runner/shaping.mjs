@@ -147,7 +147,10 @@ export function shapeReply(reply, toolName, cfg, stats) {
   const shares=new Map();
   // Pagination already allocated the primary block. Drop optional display
   // notes before allowing a second pass to invalidate its continuation.
-  const paged=textItems.find(c=>c.text.includes('"_auto_paging"') && c.text.length<=cfg.maxChars);
+  const paged=!res.isError && textItems.find(c=>{
+    if(c.text.length>cfg.maxChars || !c.text.includes('"_auto_paging"'))return false;
+    try {return typeof JSON.parse(c.text)?._auto_paging?.complete==='boolean';} catch {return false;}
+  });
   if(paged) {
     const remaining=cfg.maxChars-paged.text.length;
     const extra='Additional display notes omitted to preserve the page continuation.';
