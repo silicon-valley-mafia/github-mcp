@@ -50,6 +50,12 @@ async function fixture(t,scenario) {
   const id=await keyId(env.MCP_KEY);
   const profile={tier:'full',enabled:true,deny_tools:['delete_branch']};
   const policy={seeded:true,version:1,connections:{[id]:profile},updated_at:new Date(now).toISOString()};
+  const firstKey=env.MCP_KEY, secondKey='bulk-budget-fixture-second';
+  if(scenario==='fair') {
+    env.MCP_KEY+=','+secondKey;
+    policy.connections[await keyId(secondKey)]={...profile};
+  }
+  let serve;
   save('profiles',policy);
   save('tools',{hash:'a',tools:[{name:'get_me'}]});
   if(scenario!=='cold'){save('runner',runner);storage.set('reg',runner);}
@@ -73,6 +79,7 @@ async function fixture(t,scenario) {
     const msg=JSON.parse(init.body);
     const header=new Headers(init.headers).get('x-audit');
     if(header)events.push(...JSON.parse(Buffer.from(header,'base64url')));
+    if (serve) return serve(init);
     forwarded.push([msg.id,u.host]);
     if(measuring && ['death','handover'].includes(scenario) && u.host===new URL(runner.url).host){
       if(forwarded.length===50){
@@ -87,10 +94,10 @@ async function fixture(t,scenario) {
     }
     return Response.json({jsonrpc:'2.0',id:msg.id,result:{content:[]}});
   });
-  async function rpc(n,name='get_me',args={}){
+  async function rpc(n,name='get_me',args={},key=firstKey){
     const list=name==='list';
     const req=new Request('https://fixture.workers.dev/mcp',{method:'POST',
-      headers:{authorization:'Bearer '+env.MCP_KEY,'content-type':'application/json'},
+      headers:{authorization:'Bearer '+key,'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id:n,method:list?'tools/list':'tools/call',params:list?{}:{name,arguments:args}})});
     const start=performance.now();
     const res=await worker.fetch(req,env,{waitUntil:p=>waits.push(p)});
@@ -99,6 +106,13 @@ async function fixture(t,scenario) {
     assert.equal(res.status,200);
     assert.equal(out.id,n);
     assert.ok(out.result && !out.error);
+    const text=out.result.content?.[0]?.text || '';
+    if (/^(QUEUE_FULL|QUEUE_TIMEOUT|RUNNER_BUSY|RUNNER_STARTING|RATE_LIMITED|TIMEOUT)\b/.test(text)) {
+      assert.equal(out.result.isError,true);
+      const seconds=JSON.parse(text.split('\n').at(-1)).retry_after_s;
+      assert.ok(Number.isInteger(seconds) && seconds>=1 && seconds<=120);
+      assert.equal(res.headers.get('retry-after'),String(seconds));
+    }
     answers.push(n);
     return out.result;
   }
@@ -111,6 +125,7 @@ async function fixture(t,scenario) {
   forwarded.length=answers.length=0;
   for(const key of Object.keys(counts))counts[key]=0;
   return {counts,rpc,env,db,storage,profile,events,forwarded,answers,
+    secondKey, route:fn=>{serve=fn;},
     advance:ms=>{now+=ms;save('profiles',policy);},
     failAudit:on=>{failed=on;},drain:()=>Promise.all(waits.splice(0))};
 }
@@ -298,4 +313,104 @@ test('audit: timer drains a returned batch then its short tail without more traf
   assert.equal(new Set(f.events.map(e=>e.branch)).size,21);
   assert.equal(f.events.at(-1).branch,'tail');
   assert.equal(queue.length,0);
+});
+
+import {wakeRetry} from '../src/retry.js';
+test('wake hint: marked countdown, recent observation, expired and absent samples',()=>{
+  const sample={at:100000,ms:12345};
+  assert.equal(wakeRetry(100000,sample,120000),40);
+  assert.equal(wakeRetry(0,sample,120000),13);
+  assert.equal(wakeRetry(0,sample,3700000),30);
+  assert.equal(wakeRetry(0,undefined,120000),30);
+});
+
+import {statusView} from '../src/admin-status.js';
+import {makeQueue, queueConfig, withQueue} from '../../runner/queue.mjs';
+
+test('bulk: A=200 then B=5; B p95 within two service rounds, no extra KV/DO', {timeout:15000}, async t=>{
+  const f=await fixture(t,'fair');
+  const q=makeQueue(queueConfig({QUEUE:'on',QUEUE_CONCURRENCY:'5'}));
+  const gates=[], starts=[], waits=[];
+  let round=0, draining=false;
+  const handle=withQueue(async(req,res)=>{
+    let body='';
+    for await (const chunk of req) body+=chunk;
+    const {id}=JSON.parse(body);
+    starts.push(id);
+    if(id>=200) waits.push(round);
+    if(!draining) await new Promise(resolve=>gates.push(resolve));
+    res.writeHead(200,{'content-type':'application/json'});
+    res.end(JSON.stringify({jsonrpc:'2.0',id,result:{content:[]}}));
+  },q);
+  f.route(async init=>{
+    let status,headers,response;
+    await handle({method:'POST',url:'/mcp',headers:Object.fromEntries(new Headers(init.headers)),
+      async *[Symbol.asyncIterator](){yield Buffer.from(init.body);}}, {
+      writeHead(s,h){status=s;headers=h;},end(body){response=new Response(body,{status,headers});}
+    });
+    return response;
+  });
+  const until=async predicate=>{
+    const end=performance.now()+4000;
+    while(!predicate()) {
+      assert.ok(performance.now()<end,JSON.stringify(q.stats()));
+      await new Promise(resolve=>setImmediate(resolve));
+    }
+  };
+  const a=Array.from({length:200},(_,i)=>f.rpc(i));
+  let b=[];
+  try {
+    await until(()=>q.stats().refused_full===145 && gates.length===5);
+    assert.equal(q.stats().waiting,50);
+    b=Array.from({length:5},(_,i)=>f.rpc(200+i,'get_me',{},f.secondKey));
+    await until(()=>q.stats().waiting===55);
+    for(round=1;round<=2;round++) {
+      gates.splice(0).forEach(release=>release());
+      await until(()=>gates.length===5);
+    }
+    assert.equal(waits.length,5);
+    assert.ok(waits[Math.ceil(waits.length*0.95)-1]<=2);
+    assert.deepEqual(starts.slice(5,15).map(id=>id>=200),[false,true,false,true,false,true,false,true,false,true]);
+  } finally {
+    draining=true;
+    gates.splice(0).forEach(release=>release());
+  }
+  const results=await Promise.all([...a,...b]);
+  const refused=results.filter(r=>r.isError);
+  assert.equal(refused.length,145);
+  for(const r of refused) assert.match(r.content[0].text,/^QUEUE_FULL/);
+  assert.equal(new Set(starts).size,60);
+  assert.equal(q.stats().finished,60);
+  assert.equal(q.stats().waiting,0);
+  await f.drain();
+  for(const key of ['get','put','delete','list','do'])
+    assert.equal(f.counts[key],budget.limits.warm[budget.columns.indexOf(key)],key);
+});
+
+test('bulk: tunnel 429 keeps MCP 200 and caps upstream retry at 120 seconds',async t=>{
+  const f=await fixture(t,'busy');
+  f.route(()=>new Response(null,{status:429,headers:{'retry-after':'121'}}));
+  const r=await f.rpc(1);
+  assert.match(r.content[0].text,/^RUNNER_BUSY/);
+  assert.equal(JSON.parse(r.content[0].text.split('\n').at(-1)).retry_after_s,120);
+});
+
+test('bulk: held forward counts once in detailed health and audit, then releases',async t=>{
+  const f=await fixture(t,'gauge');
+  f.env.AUDIT='on';
+  let release,entered;
+  const hold=new Promise(r=>{release=r;}), ready=new Promise(r=>{entered=r;});
+  f.route(async()=>{entered();await hold;return Response.json({jsonrpc:'2.0',id:1,result:{content:[]}});});
+  const call=f.rpc(1);
+  await ready;
+  try {
+    const health=await healthDetail(f.env);
+    assert.equal(health.in_flight,1);
+    const view=statusView({health,live:{in_flight:3}});
+    assert.equal(view.worker_in_flight,1);
+    assert.equal(view.in_flight,3);
+    assert.equal(f.events.at(-1).in_flight,1);
+  } finally {release();}
+  await call;
+  assert.equal((await healthDetail(f.env)).in_flight,0);
 });

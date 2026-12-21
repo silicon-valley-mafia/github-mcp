@@ -14,6 +14,8 @@
 // other branches and writes that name no branch (issues, uploads, gists...) never wait. BRANCH_LOCK=off turns it
 // off; QUEUE=on includes it anyway. Scope: one runner. Across runners (hand-over overlap, split layout) the Worker
 // takes the same turn first (worker/src/branch-lock.js, Durable Object per branch), so the two never race.
+import { makeTurns } from './fair-queue.mjs';
+import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
 import { lockKeyFor } from "../worker/src/branch-lock.js";
 
 export function queueConfig(env = process.env) {
@@ -31,6 +33,7 @@ export function queueConfig(env = process.env) {
     mode: enabled ? "queue" : branchLock ? "branch_lock" : "off",
     concurrency: num(env.QUEUE_CONCURRENCY, 4, 1, 64),
     maxPending: num(env.QUEUE_MAX_PENDING, 100, 0, 10000),
+    shareMax: num(env.QUEUE_SHARE_MAX, 50, 1, 100),
     maxWaitMs: num(env.QUEUE_MAX_WAIT_MS, 60000, 100, 105000),
   };
 }
@@ -49,6 +52,9 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
   let running = 0;
   const locked = new Set();
   const waiting = []; // { key, start, resolve, reject, timer }
+  const turns = makeTurns(waiting);
+  let meanMs = 1000;
+  const retry = () => retrySeconds(meanMs * Math.ceil((waiting.length + 1) / (mode === 'queue' ? limit : 1)));
   const stats = { started: 0, finished: 0, failed: 0, refused_full: 0, timed_out: 0, dropped_gone: 0, max_waiting: 0, max_wait_ms: 0 };
 
   const runnable = (key) => running < limit && (key === null || !locked.has(key));
@@ -56,11 +62,11 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
   const reserve = (key) => { running++; if (key !== null) locked.add(key); };
 
   function pump() {
-    for (let i = 0; i < waiting.length && running < limit; i++) {
-      const w = waiting[i];
-      if (!runnable(w.key)) continue;
-      // Same-key arrival order: an earlier waiter for this key always goes first (it is earlier in the array).
-      waiting.splice(i, 1); i--;
+    while (waiting.length && running < limit) {
+      const i = mode === 'queue' ? turns.next(runnable) : waiting.findIndex(w => runnable(w.key));
+      if (i < 0) break;
+      const [w] = waiting.splice(i, 1);
+      turns.remove(w.id, true);
       clearTimeout(w.timer);
       reserve(w.key);
       w.resolve();
@@ -72,19 +78,25 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
   // Returns once a slot (and the key's lock) is reserved for the caller. `signal` (optional AbortSignal): when it
   // fires while the call is still WAITING, the call leaves the queue and never runs (CLIENT_GONE). A call that has
   // already started is never interrupted (it may be changing something).
-  async function acquire(key, signal) {
+  async function acquire(key, signal, id, share) {
     if (signal && signal.aborted) { stats.dropped_gone++; throw goneError(); }
     if (runnable(key) && !waiting.some((w) => w.key === key && key !== null)) { reserve(key); return; }
     if (waiting.length >= cfg.maxPending) {
       stats.refused_full++;
       throw new QueueError("QUEUE_FULL", `${waiting.length} calls are already waiting (QUEUE_MAX_PENDING ${cfg.maxPending}).`);
     }
+    const cap = Math.ceil(cfg.maxPending * share / 100);
+    if (mode === 'queue' && turns.count(id) >= cap) {
+      stats.refused_full++;
+      throw new QueueError('QUEUE_FULL', `${cap} calls are already waiting for this connection (QUEUE_SHARE_MAX ${share}%).`);
+    }
     await new Promise((resolve, reject) => {
-      const w = { key, start: now(), resolve, reject, timer: null };
+      const w = { id, key, start: now(), resolve, reject, timer: null };
       const leave = (err, counter) => {
         const i = waiting.indexOf(w);
         if (i < 0) return; // already handed a slot (or already left)
         waiting.splice(i, 1);
+        turns.remove(id, false);
         clearTimeout(w.timer);
         stats[counter]++;
         if (signal) signal.removeEventListener("abort", onAbort);
@@ -95,6 +107,7 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
       w.resolve = () => { if (signal) signal.removeEventListener("abort", onAbort); resolve(); };
       w.timer = setTimeout(() => leave(new QueueError("QUEUE_TIMEOUT", `waited ${cfg.maxWaitMs} ms without a free slot${key ? ` (writes to ${key} are busy)` : ""}.`), "timed_out"), cfg.maxWaitMs);
       if (signal) signal.addEventListener("abort", onAbort, { once: true });
+      turns.add(id);
       waiting.push(w);
       stats.max_waiting = Math.max(stats.max_waiting, waiting.length);
     });
@@ -105,11 +118,13 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
     mode,
     stats: () => ({ enabled: cfg.enabled, mode, running, waiting: waiting.length, locked: locked.size, ...stats }),
     // Runs fn when allowed. Errors from fn pass through unchanged; the slot and the lock are always released.
-    async run(key, fn, signal) {
+    retry,
+    async run(key, fn, signal, id = '', share = cfg.shareMax ?? 50) {
       if (mode === "off") return fn();
       if (mode === "branch_lock" && key === null) return fn(); // nothing to lock: not counted, never waits
       const t0 = now();
-      await acquire(key, signal);
+      await acquire(key, signal, id, share);
+      const started = now();
       stats.max_wait_ms = Math.max(stats.max_wait_ms, now() - t0);
       stats.started++;
       try {
@@ -120,6 +135,7 @@ export function makeQueue(cfg = queueConfig(), now = () => Date.now()) {
         stats.failed++;
         throw e;
       } finally {
+        meanMs = 0.8 * meanMs + 0.2 * Math.max(1, now() - started);
         running--;
         if (key !== null) locked.delete(key);
         pump();
@@ -153,14 +169,18 @@ export function withQueue(httpHandler, queue) {
     const ev = typeof res.on === "function" && typeof res.off === "function";
     if (ev) res.on("close", onClose);
     try {
-      return await queue.run(lockKeyFor(msg, mode === "branch_lock"), () => httpHandler(replay, res), gone.signal);
+      const id = String(req.headers?.['x-mcp-conn'] || '');
+      const pct = Number(req.headers?.['x-mcp-queue-share']);
+      const share = Number.isInteger(pct) && pct >= 1 && pct <= 100 ? pct : undefined;
+      return await queue.run(lockKeyFor(msg, mode === "branch_lock"), () => httpHandler(replay, res), gone.signal, id, share);
     } catch (e) {
       if (!(e instanceof QueueError)) throw e;
       if (e.code === "CLIENT_GONE") return; // nobody is listening any more
       if (res.writableEnded || res.destroyed) return;
-      res.writeHead(200, { "content-type": "application/json", "cache-control": "no-store" });
+      const seconds = queue.retry();
+      res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text",
-        text: `${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.` }] } }));
+        text: retryText(`${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.`, seconds) }] } }));
     } finally {
       if (ev) res.off("close", onClose);
     }

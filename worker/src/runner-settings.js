@@ -105,6 +105,10 @@ export const RUNNER_SETTINGS = {
     def: 7, lo: 1, hi: 30, off: 0, unit: "days", scope: "workflow",
     help: "Scheduled health check (e2e.yml): every this many days the full end-to-end test runs against the live server; a failure e-mails you like any failed run (1 .. 30; off = no scheduled run, the Run button still works). Read by the workflow at each run: no restart needed.",
   },
+  QUEUE_SHARE_MAX: {
+    def: 50, lo: 1, hi: 100, unit: '%', scope: 'worker',
+    help: 'With QUEUE on, the maximum percentage of waiting places one connection can use (rounded up). Changes affect new admissions only.',
+  },
 };
 export const RUNNER_SETTING_NAMES = Object.keys(RUNNER_SETTINGS);
 // Rows with scope "worker" are read by the Worker (KV settings, applied at once), not by the runner at its start.

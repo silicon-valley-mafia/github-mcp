@@ -1,3 +1,25 @@
+import { retryHeaders, retrySeconds, retryText, wakeRetry } from './retry.js';
+import { rateDelay } from './profiles.js';
+import { POLICY_MS } from './hot-reads.js';
+
+// Includes calls waiting for wake, branch admission or a runner slot.
+let inFlight = 0, serviceMs = 1000;
+// Cloudflare Quick Tunnels reject requests above 200 concurrent forwards (#79).
+const QUICK_TUNNEL_CONCURRENCY = 200;
+const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight / QUICK_TUNNEL_CONCURRENCY)));
+let wakeSamples = {};
+function observeWake(role, registeredAt) {
+  const mark = wakeMem[role];
+  const ms = Number(registeredAt) - mark;
+  if (mark && ms > 0 && ms <= WAKE_DEDUP_MS) wakeSamples[role] = { at: Number(registeredAt), ms };
+}
+function wakeDelay(role = 'a') {
+  return wakeRetry(wakeMem[role], wakeSamples[role], Date.now());
+}
+function hinted(response, seconds) {
+  if (seconds) response.headers.set('retry-after', String(seconds));
+  return response;
+}
 import {resetBursts, waitShared, claimOnce, incident, listSlot, listResponse} from './burst.js';
 import {recentSettings, runnerQuotaSettings} from './cron-state.js';
 import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
@@ -96,7 +118,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { wakeSamples = {}; serviceMs = 1000; resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -267,7 +289,8 @@ function json(obj, status = 200, extra = {}) {
   });
 }
 const rpcResult = (id, result) => json({ jsonrpc: "2.0", id, result });
-const rpcError = (id, code, message, status = 200) => json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } }, status);
+const rpcError = (id, code, message, status = 200, seconds) => json({ jsonrpc: '2.0', id: id ?? null,
+  error: { code, message, ...(seconds ? { data: { retry_after_s: seconds } } : {}) } }, status, retryHeaders(seconds));
 const toolText = (id, text, isError) => rpcResult(id, { content: [{ type: "text", text }], isError: !!isError });
 
 async function getRunner(env, fresh = false, role = "a") {
@@ -286,6 +309,7 @@ async function getRunner(env, fresh = false, role = "a") {
     }
   }
   if (mems[role] !== m) return fresh || mems[role].kv !== binding ? r : mems[role].runner;
+  if (r && !sameRunner(m.runner, r)) observeWake(role, r.at);
   mems[role] = { kv: env.__rawState || env.STATE, runner: r || null, at: Date.now() };
   return mems[role].runner;
 }
@@ -846,6 +870,9 @@ async function handleMcp(request, env, ctx) {
     }
   }
   // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
+  const counted = method === 'tools/call';
+  if (counted) inFlight++;
+  try {
   const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
   // F4 skills (src/skills.js): answered here for both eras, same for every connection, no runner and no GitHub call.
   if (method === "skills/list" || method === "skills/get" || (method === "resources/read" && params && isSkillUri(params.uri))) {
@@ -861,9 +888,10 @@ async function handleMcp(request, env, ctx) {
   // completion/complete (src/completions.js) may run as a github_api tools/call; any refusal or failure on that path
   // answers an empty suggestion list (a convenience must never show an error to the person typing).
   let completion = null;
-  const tt = (text, isError) => (completion ? reply(EMPTY_COMPLETION)
-    : resourceUri ? json({ jsonrpc: "2.0", id, error: { code: -32603, message: text } })
-    : reply({ content: [{ type: "text", text }], isError: !!isError }));
+  const tt = (text, isError, seconds) => hinted(completion ? reply(EMPTY_COMPLETION)
+    : resourceUri ? rpcError(id, -32603, text, 200, seconds)
+    : reply({ content: [{ type: 'text', text: retryText(text, seconds) }], isError: !!isError }), seconds);
+  const refusal = (text, seconds) => method === 'tools/call' ? tt(text, true, seconds) : rpcError(id, -32603, text, 200, seconds);
   // A repo name is suggested only if this connection could read that repo (same check as a real read).
   const readable = (c) => (c ? (o, r) => checkCall(c.profile, "list_files", { owner: o, repo: r }).ok : () => true);
   const LIST_CACHE = { ttlMs: 60000, cacheScope: "private" }; // tool list depends on the connection profile
@@ -901,7 +929,7 @@ async function handleMcp(request, env, ctx) {
   }
   const profileError = error => {
     if (!(error instanceof ProfilePending)) throw error;
-    return rpcError(id, -32000, 'Profile synchronization pending; retry shortly.', 503);
+    return rpcError(id, -32000, 'Profile synchronization pending; retry shortly.', 503, retrySeconds(POLICY_MS));
   };
   if (method === "completion/complete") {
     const plan = completionPlan(params);
@@ -982,7 +1010,7 @@ async function handleMcp(request, env, ctx) {
     }
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
-      if (!cached) return tt(STARTING_TEXT, true);
+      if (!cached) return tt(STARTING_TEXT, true, wakeDelay());
       const found = searchTools(visible, params?.arguments || {});
       return tt(JSON.stringify(found, null, 1), !!found.error);
     }
@@ -1028,9 +1056,10 @@ async function handleMcp(request, env, ctx) {
     if (!verdict.ok) return tt(`PERMISSION_DENIED (${verdict.code}, connection ${conn.id}): ${verdict.reason}${/Nothing was read or changed\.\s*$/.test(String(verdict.reason)) ? "" : " Nothing was read or changed."}`, true);
     const rateAt = Date.now(); // 3f-3: the limiter's own clock (a settings read may lie between checkCall and here)
     if (!rateOk(conn.id, conn.profile.calls_per_minute, rateAt)) {
+      const retryAt = rateAt + rateDelay(conn.id, conn.profile.calls_per_minute, rateAt);
       const sent = refuse("rate_limited"); if (sent) await sent;
       tapDecision(ctx, env, conn, "call", String(name || ""), false, "rate_limited", rateAt); // 3f-2 / 3f-3: stamped at the limiter
-      return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true);
+      return tt(`RATE_LIMITED (connection ${conn.id}): more than ${conn.profile.calls_per_minute} calls in the last minute for this connection. Wait about 60 seconds and repeat the same call. Nothing was read or changed.`, true, retrySeconds(retryAt - Date.now()));
     }
     tapDecision(ctx, env, conn, "call", String(name || ""), true, "ok", callAt); // 3f-2: allowed by checkCall and the rate limit
   }
@@ -1079,7 +1108,7 @@ async function handleMcp(request, env, ctx) {
       if (record) await record('PC_OFFLINE','refuse',params);
       return pcError(id);
     }
-    return pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params },undefined,observe(params));
+    return await pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params },undefined,observe(params));
   }
   const confirmedNow = userConfirmed && !fileConfirmed; // this request carried the person's yes (F2 form)
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
@@ -1106,7 +1135,7 @@ async function handleMcp(request, env, ctx) {
     const w = await wake(env, role);
     if (w.startsWith("error")) return method === "tools/call" ? tt(`Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
     runner = await waitForRunner(env, role);
-    if (!runner) return method === "tools/call" ? tt(STARTING_TEXT, true) : rpcError(id, -32603, STARTING_TEXT);
+    if (!runner) return refusal(STARTING_TEXT, wakeDelay(role));
   }
   // F3 files extension (src/files.js): a `file` argument becomes the tool's own content_base64 (inline) or upload_id
   // (out of band: upload_required first, then the retry with requestState, consumed once).
@@ -1135,7 +1164,7 @@ async function handleMcp(request, env, ctx) {
       held = await acquireBranch(env, { method, params });
     } catch (e) {
       if (!(e instanceof BranchBusy)) throw e;
-      return tt(`QUEUE_TIMEOUT (retryable): ${e.message}. Nothing was read or changed. Wait a few seconds and repeat the same call.`, true);
+      return tt(`QUEUE_TIMEOUT (retryable): ${e.message}. Nothing was read or changed. Wait a few seconds and repeat the same call.`, true, retrySeconds(e.retryMs));
     }
     // Lock unreachable: the write goes ahead (runner lock still applies) but never silently - KV note for /status,
     // a console warning, and lock: "open" on this call's audit line.
@@ -1151,6 +1180,8 @@ async function handleMcp(request, env, ctx) {
     if (isTest) ev.test = "1";
     if (trace) ev.trace = trace;
     const queue = bufferFor(env).queue;
+    // Only the runner-bound audit summary carries load. The PC inbox has a closed projection.
+    ev.in_flight = inFlight;
     const header = auditHeader([...queue.slice(0,39),ev]);
     sent = header.sent;
     // auditHeader reduces to a suffix. Remove only that exact range, never
@@ -1197,6 +1228,7 @@ async function handleMcp(request, env, ctx) {
   if (method === 'tools/call') {
     const connectionId=conn ? String(conn.id) : await keyId(clientKey);
     auditExtra = { ...auditExtra, 'x-mcp-conn': connectionId };
+    if (env.QUEUE_SHARE_MAX) auditExtra['x-mcp-queue-share'] = String(env.QUEUE_SHARE_MAX);
   }
   if (unwrapped) {
     if (Array.isArray(runner.caps) && runner.caps.includes("unwrap")) auditExtra = { ...auditExtra, "x-mcp-unwrap": "1" };
@@ -1216,7 +1248,9 @@ async function handleMcp(request, env, ctx) {
   }
   let res, timedOut = false;
   try {
+    const startedAt = Date.now();
     res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra);
+    if (res?.ok && !res.headers.get('retry-after')) serviceMs = 0.8 * serviceMs + 0.2 * Math.max(1, Date.now() - startedAt);
     // Holding a branch: read the (small) write reply fully before the turn ends, so the next write starts only after
     // this one is complete. A reply that breaks off mid-way counts as "outcome unknown" (the write may have happened).
     if (held && held.token && res) {
@@ -1248,7 +1282,7 @@ async function handleMcp(request, env, ctx) {
     const text = effect === "read"
       ? `TIMEOUT (retryable): ${name} took too long and was stopped. Nothing was changed (it is a read). Repeat the call, or ask for less (smaller range / fewer items).`
       : `OUTCOME_UNKNOWN (verify before retrying): ${name} took too long; the change MAY OR MAY NOT have been made. Check the current state first (e.g. read the file / branch head). Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
-    return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
+    return refusal(text, effect === 'read' ? busyDelay() : undefined);
   }
   // #79 part 7 (live 2026-12-02, 300 calls at once): a Cloudflare quick tunnel proxies at most 200 requests in flight
   // and answers the rest with a bare 429 at the edge, before the runner sees them. Report it as a clear retryable
@@ -1256,10 +1290,10 @@ async function handleMcp(request, env, ctx) {
   if (res && res.status === 429) {
     try { await res.body?.cancel(); } catch {}
     if (sent.length > 1) requeue(bufferFor(env).queue,sent.slice(0,-1));
-    const text = "RUNNER_BUSY (retryable): too many calls in flight at once (the runner's tunnel takes at most 200 at the " +
+    const text = "RUNNER_BUSY (retryable): too many calls in flight at once (the runner's tunnel takes at most " + QUICK_TUNNEL_CONCURRENCY + " at the " +
       "same moment). This call did not reach the runner: nothing was read or changed. Wait a few seconds and repeat it, " +
       "and send fewer calls in parallel.";
-    return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
+    return refusal(text, Number(res.headers.get('retry-after')) > 0 ? retrySeconds(1000 * Number(res.headers.get('retry-after'))) : busyDelay());
   }
   if (!res || DEAD_STATUSES.has(res.status)) {
     if (sent.length > 1) requeue(bufferFor(env).queue,sent.slice(0,-1)); // keep earlier refusals
@@ -1276,7 +1310,7 @@ async function handleMcp(request, env, ctx) {
       const text = effect === "read"
         ? `RUNNER_BUSY (retryable): ${name} did not get through to the runner (a short network problem; the runner is up). Nothing was changed (it is a read). Repeat the same call.`
         : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
-      return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
+      return refusal(text, effect === 'read' ? busyDelay() : undefined);
     }
 
     // TODO 376b M2c (gaOA01 review): a dropped connection (no response) or a 502/503 from the tunnel can come AFTER the
@@ -1293,7 +1327,7 @@ async function handleMcp(request, env, ctx) {
       }
     }
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
-    return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
+    return refusal(text, text === STARTING_TEXT ? wakeDelay(role) : undefined);
   }
   if (res.status === 401 || res.status === 403) {
     return rpcError(id, -32603, "Runner refused the request (runner key mismatch). Check RUNNER_KEY in both places.");
@@ -1312,10 +1346,13 @@ async function handleMcp(request, env, ctx) {
     res.body?.cancel().catch(()=>{});
     return tt(`OUTCOME_UNKNOWN: runner HTTP ${res.status}. Verify the destination before retrying.`,true);
   }
+  const delay = Number(res.headers.get('retry-after'));
+  const retry = retryHeaders(delay > 0 ? retrySeconds(delay * 1000) : undefined);
   // No decoding or copying for classic file reads. Keep validation for
   // mutations, where a cut or mismatched 200 reply changes retry safety.
   if(!modern && !completion && !resourceUri && !writing && res.ok){
     return new Response(res.body,{status:res.status,headers:{
+      ...retry,
       'content-type':res.headers.get('content-type')||'application/json','cache-control':'no-store'
     }});
   }
@@ -1356,9 +1393,12 @@ async function handleMcp(request, env, ctx) {
         } catch {}
       }
     }
-    return json(modernMessage(m, SERVER_INFO), res.status === 200 ? 200 : res.status);
+    return json(modernMessage(m, SERVER_INFO), res.status === 200 ? 200 : res.status, retry);
   }
-  return json(matched, res.status);
+  return json(matched, res.status, retry);
+  } finally {
+    if (counted) inFlight--;
+  }
 }
 
 // F3: <MCP address>/files/u/<token> (PUT, upload) and /files/d/<token> (GET, download). Same keys as /mcp; the signed
@@ -1512,6 +1552,7 @@ async function handleRegister(request, env) {
   // spare run right after this one registered. The mark is freed when this runner is reported dead (forgetRunner
   // releases marks up to runner.at) or signs off, and expires after WAKE_DEDUP_MS anyway.
   await lockCall(env, 'served', runner.retry && lastRecorded ? runner : runner.at, role);
+  observeWake(role, runner.at);
   wakeMem[role] = 0;
   // PR #402 review 2: a newer runner that registered on this instance meanwhile keeps the cache.
   // (Timestamps can tie within a millisecond: the lock's serialized order decides.)
@@ -1744,6 +1785,7 @@ async function healthBody(env, detailed) {
     // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
     branch_lock_open: blo || null,
     // #194: the last wake decision per role (started on which slot / waited for which run / force-cancelled runs).
+    in_flight: inFlight,
     last_wake: await wakeEvidence(env,'a'),
     last_wake_b: await wakeEvidence(env,'b'),
   };
@@ -1753,7 +1795,7 @@ async function healthBody(env, detailed) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_session_minutes", "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN"];
+export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_session_minutes", "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN", "QUEUE_SHARE_MAX"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
@@ -1958,7 +2000,7 @@ export default {
       return json({ error: "not found" }, 404);
     } catch (e) {
       if (e instanceof ProfilePending && (path === '/wake' || path.startsWith('/mcp/files/'))) {
-        return json({error:'Profile synchronization pending; retry shortly.'},503);
+        return json({error:'Profile synchronization pending; retry shortly.'},503,retryHeaders(retrySeconds(POLICY_MS)));
       }
       // low list: say what broke (Workers logs / wrangler tail), and answer /mcp in JSON-RPC so clients show it
       try { console.error("unhandled", request.method, path, (e && e.stack) || String(e)); } catch {}
