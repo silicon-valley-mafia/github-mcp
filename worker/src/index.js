@@ -96,7 +96,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { resetBursts(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -188,9 +188,41 @@ export function traceIdOf(...sources) {
 }
 const metaTrace = (p) => (p && typeof p === "object" && p._meta && typeof p._meta === "object" ? p._meta.traceparent : undefined);
 const auditOn = (env) => String(env.AUDIT || "on").toLowerCase() !== "off";
-function queueAudit(ev) {
-  auditQueue.push(ev);
-  if (auditQueue.length > 200) auditQueue = auditQueue.slice(-200);
+let auditBuffers = new WeakMap();
+function bufferFor(env) {
+  const binding = env.__rawState || env.STATE;
+  if (!auditBuffers.has(binding)) auditBuffers.set(binding,{queue:[]});
+  const buffer = auditBuffers.get(binding);
+  auditQueue = buffer.queue; // last active buffer for the test accessor only
+  return buffer;
+}
+function requeue(queue, events) {
+  queue.unshift(...events);
+  // Refusals are best effort across prolonged outages. Never grow the isolate unboundedly.
+  if (queue.length > 4096) {
+    console.warn('Refusal audit backlog full; oldest events discarded:',queue.length-4096);
+    queue.splice(0,queue.length-4096);
+  }
+}
+function queueAudit(env,ctx,ev) {
+  const buffer = bufferFor(env);
+  const queue = buffer.queue;
+  queue.push(ev);
+  // Local legacy deployments retain immediate delivery. Otherwise exactly one
+  // invocation owns the short tail timer; a full batch need not wait for it.
+  if (env.AUTH_GUARD && queue.length < 20) {
+    if (buffer.timer) return;
+    const ticket = buffer.timer = {};
+    ctx.waitUntil((async()=>{
+      await new Promise(resolve=>setTimeout(resolve,250));
+      if (buffer.timer !== ticket) return;
+      buffer.timer = null;
+      if (queue.length) await sendQueuedAudit(env,queue);
+    })());
+  } else {
+    buffer.timer = null;
+    ctx.waitUntil(sendQueuedAudit(env,queue));
+  }
 }
 function auditHeader(events) {
   let list = events.slice(-40);
@@ -199,19 +231,20 @@ function auditHeader(events) {
     list = list.slice(Math.ceil(list.length / 2));
     v = btoa(unescape(encodeURIComponent(JSON.stringify(list)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
-  return v;
+  return {value:v, sent:list};
 }
-async function sendQueuedAudit(env, runner) {
-  if (!auditQueue.length || !runner) return;
-  const events = auditQueue;
-  auditQueue = [];
+async function sendQueuedAudit(env, queue) {
+  // Claim before awaiting anything: an allowed forward cannot take these too.
+  const events = queue.splice(0,20);
   try {
+    const runner = await getRunner(env);
+    if (!runner) return requeue(queue,events);
     const r = await runnerFetch(env, runner, "/audit", {
       method: "POST", headers: { "content-type": "application/json", "x-runner-key": env.RUNNER_KEY },
       body: JSON.stringify({ events }), signal: AbortSignal.timeout(10000),
     });
     if (!r.ok) throw new Error(String(r.status));
-  } catch { auditQueue = [...events, ...auditQueue].slice(-200); }
+  } catch { requeue(queue,events); }
 }
 
 async function runnerKeyOk(request, env) {
@@ -406,6 +439,7 @@ async function lockCall(env, op, arg, role = "a") {
 // Order of checks: in-memory mark (same instance), then the Durable Object lock (all instances, atomic); only when
 // the lock is unavailable the KV mark "waking" is used (not atomic, may be stale). run.sh also exits at once if
 // the Worker no longer shows a pending start.
+let fallbackNotes = {};
 let wakeMem = { a: 0, b: 0 };
 // With the Durable Object lock bound, the in-memory mark only absorbs calls arriving together (20 s); after that the
 // lock decides, so a release sent to ANOTHER instance (e.g. a runner reporting a failed start) takes effect everywhere.
@@ -547,11 +581,13 @@ async function noteWake(env, role, o) {
   const value = {at:new Date().toISOString(),...o};
   if (env.WAKE_LOCK && (await lockCall(env,'decision',value,role))?.ok) return;
   const key = role === 'b' ? 'last_wake_b' : 'last_wake';
+  const binding = env.__rawState || env.STATE;
+  const old = fallbackNotes[role];
+  const fields = JSON.stringify(o);
+  if (old?.binding === binding && old.fields === fields && Date.parse(value.at)-old.at < 86400000) return;
   try {
-    const old = await env.STATE.get(key,'json');
-    const {at,...fields} = old || {};
-    if (at && JSON.stringify(fields)===JSON.stringify(o) && Date.now()-Date.parse(at)<86400000) return;
     await env.STATE.put(key,JSON.stringify(value),{expirationTtl:86400*7});
+    fallbackNotes[role] = {binding,fields,at:Date.parse(value.at)};
   } catch {}
 }
 async function wakeEvidence(env,role) {
@@ -977,8 +1013,7 @@ async function handleMcp(request, env, ctx) {
       const rev = auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code);
       if (isTest) rev.test = "1";
       if (trace) rev.trace = trace;
-      queueAudit(rev);
-      ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
+      queueAudit(env,ctx,rev);
     };
     if (!verdict.ok) { const sent = refuse(verdict.code); if (sent) await sent; }
     if (!verdict.ok) tapDecision(ctx, env, conn, "call", String(name || ""), false, verdict.code, callAt); // 3f-2: a refusal is observed too
@@ -1017,8 +1052,7 @@ async function handleMcp(request, env, ctx) {
       if (auditOn(env)) {
         const ev = auditEvent(principal, String(params.name || ""), params.arguments || {}, "deny", "user_declined");
         if (trace) ev.trace = trace;
-        queueAudit(ev);
-        ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
+        queueAudit(env,ctx,ev);
       }
       return tt(g.cancel, true);
     }
@@ -1110,9 +1144,13 @@ async function handleMcp(request, env, ctx) {
     if (userConfirmed) ev.code = "user_confirmed";
     if (isTest) ev.test = "1";
     if (trace) ev.trace = trace;
-    sent = [...auditQueue, ev];
-    auditQueue = [];
-    auditExtra = { "x-audit": auditHeader(sent) };
+    const queue = bufferFor(env).queue;
+    const header = auditHeader([...queue.slice(0,39),ev]);
+    sent = header.sent;
+    // auditHeader reduces to a suffix. Remove only that exact range, never
+    // the whole queue or entries not represented on the wire.
+    queue.splice(Math.min(queue.length,39)-(sent.length-1),sent.length-1);
+    auditExtra = { 'x-audit': header.value };
   }
   // Re-encoding a big call costs about as much Worker CPU as reading it (#79 part 4), so a runner that says it can
   // unwrap (caps "unwrap", runner 0.20.0+) gets the caller's bytes unchanged plus x-mcp-unwrap and unwraps them itself
@@ -1211,14 +1249,14 @@ async function handleMcp(request, env, ctx) {
   // error instead of passing the empty 429 on.
   if (res && res.status === 429) {
     try { await res.body?.cancel(); } catch {}
-    if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200);
+    if (sent.length > 1) requeue(bufferFor(env).queue,sent.slice(0,-1));
     const text = "RUNNER_BUSY (retryable): too many calls in flight at once (the runner's tunnel takes at most 200 at the " +
       "same moment). This call did not reach the runner: nothing was read or changed. Wait a few seconds and repeat it, " +
       "and send fewer calls in parallel.";
     return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
   }
   if (!res || DEAD_STATUSES.has(res.status)) {
-    if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200); // keep earlier refusals
+    if (sent.length > 1) requeue(bufferFor(env).queue,sent.slice(0,-1)); // keep earlier refusals
     if (res) { try { await res.body?.cancel(); } catch {} }
     // Live 2026-12-09 07:43 UTC (run 48240499822): ONE failed forward made the Worker drop a healthy runner; it was never
     // asked again (it registers only at start), sat idle for 15 min holding its concurrency slot, and 4 wake runs
