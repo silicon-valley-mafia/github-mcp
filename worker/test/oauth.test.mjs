@@ -806,6 +806,29 @@ test('signing cutover rejects old OAuth sessions and separated logins survive a 
   assert.equal((await refresh(rotated,fresh)).status,200);
 });
 
+test('long DCR ID: approval, refresh and full or shortened grant seeding agree at the GET limit', async () => {
+  const {clientIdDigest,grantDigestPage}=await import('../src/auth-guard.js');
+  const {env,ctx}=setup();
+  const {client,tok,status}=await signIn(env,ctx,{redirect_uris:[CB,'https://client.example/'+ 'a'.repeat(650)],token_endpoint_auth_method:'none'});
+  assert.equal(status,200);
+  const id=client.client_id;
+  assert.ok(id.length>600);
+  const expected=await clientIdDigest(id.slice(0,600));
+  assert.equal(await clientIdDigest(id),expected);
+  const gid=tok.refresh_token.split('.')[1];
+  const grant=await env.STATE.get('oauth_grant:'+gid,'json');
+  for(const client_id of [id,grant.client_id]) {
+    const page=await grantDigestPage({list:async()=>({keys:[{name:'oauth_grant:'+gid}],list_complete:true}),get:async()=>({...grant,client_id})});
+    assert.deepEqual([...page.digests],[expected]);
+  }
+  for(let i=1;i<60;i++) assert.equal((await call(env,ctx,'/oauth/authorize')).status,400);
+  assert.equal((await call(env,ctx,'/oauth/authorize')).status,429);
+  assert.equal((await consent(env,ctx,id)).status,200);
+  const refresh=await call(env,ctx,'/oauth/token',form({grant_type:'refresh_token',client_id:id,refresh_token:tok.refresh_token}));
+  assert.equal(refresh.status,200);
+  assert.equal((await consent(env,ctx,id)).status,200);
+});
+
 test('Basic without colon returns invalid_client on token and revoke', async () => {
   const {env,ctx}=setup();
   for(const path of ['/oauth/token','/oauth/revoke']) {
