@@ -924,26 +924,35 @@ export async function loadProfiles(env) {
   const raw = env.STATE ? await env.STATE.get("profiles", "json") : null;
   return raw && raw.connections ? raw : { version: 1, connections: {} };
 }
+import {callPolicy,policyChanged} from './hot-reads.js';
 // Agent review G17 (2026-12-13): the profiles value carries every connection's version history (up to ~2 MB) and was
 // JSON-parsed on EVERY tools/list and tools/call. The hot path (connectionProfile) now reads it as text and parses only
-// when the text differs from the last one this isolate parsed (the KV read stays, so a change - emergency stop,
-// switch-off - still applies on the very next call). The memo keeps the parse WITHOUT history (never needed there).
+// when the text differs. The guarded classic request path also memoizes the
+// authorization projection for 5 s. Unwrapped and writer paths stay fresh.
 // Read-only: callers that change and save profiles keep using loadProfiles (a fresh copy every time).
 let profilesMemo = null;
 export const _profilesMemo = () => profilesMemo;
 export function _resetProfilesMemo() { profilesMemo = null; }
-export async function loadProfilesForCall(env) {
+export async function loadProfilesForCall(env, id) {
+  if (env.AUTH_GUARD && env.__rawState && !env.__stateLocked && !hasWriter(env)) {
+    return callPolicy(env, id, () => readCallProfiles(env,true));
+  }
+  return (await readCallProfiles(env,false)).data;
+}
+async function readCallProfiles(env, strict) {
   const empty = { version: 1, connections: {} };
-  if (!env.STATE) return empty;
+  if (!env.STATE) return {data:empty};
   const text = await env.STATE.get("profiles", "text");
-  if (typeof text !== "string") return text && text.connections ? text : empty; // test doubles that hand back objects
-  if (profilesMemo && profilesMemo.kv === env.STATE && profilesMemo.text === text) return profilesMemo.data;
-  let raw = null;
-  try { raw = JSON.parse(text); } catch { raw = null; }
+  if (typeof text !== 'string') return {text,data:text?.connections ? text : empty};
+  const kv = env.__rawState || env.STATE;
+  if (profilesMemo?.kv === kv && profilesMemo.text === text) return profilesMemo;
+  let raw;
+  try { raw = JSON.parse(text); } catch { if (strict) throw Error('Invalid profile document'); return {data:empty}; }
+  if (strict && !raw?.connections) throw Error('Missing profile connections');
   let data = raw && raw.connections ? raw : empty;
   if (data !== empty && data.history) { data = { ...data }; delete data.history; }
-  profilesMemo = { kv: env.STATE, text, data };
-  return data;
+  profilesMemo = { kv, text, data };
+  return profilesMemo;
 }
 // Caller owns validation and lock. Only writer reads have a Book base.
 // Do not reload, retry, normalize or await before the original put.
@@ -956,7 +965,15 @@ export async function policyTxn(env, kind, data) {
   const base = bookBase(data);
   if (base) return bookPut(env,kind,data,text,base,put);
   if (hasWriter(env)) await guardedPut(data,text,put,kind);
-  else await put(text);
+  else {
+    const receipt = await put(text);
+    if (env.AUTH_GUARD) policyChanged(env.__rawState || env.STATE, data);
+    // KV may already be committed. Do not report a confirmed emergency
+    // change if other isolates cannot yet see its guard revision.
+    if (receipt?.guardSaved === false && (kind === 'stop' || kind === 'connection')) {
+      throw Error('Profile written to KV but guard synchronization was not confirmed. Verify before retrying.');
+    }
+  }
   notePolicyPut(env, data, text, kind);
 }
 

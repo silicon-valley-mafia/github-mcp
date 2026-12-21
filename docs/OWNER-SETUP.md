@@ -187,7 +187,7 @@ Everything on the page (each section, status panel, hand-over, emergency stop, c
   denied tools, expiry date, label, workflow writes (`off` default / `on` / include `owner/repo` and exclude `!owner/repo` - see
   [PERMISSIONS.md](PERMISSIONS.md#per-connection-permissions-worker-040--todo-76-part-b-now-built)).
 - Two ways to set them (same store):
-  - **Admin page** (section 4) — changes apply on the next call.
+  - **Admin page** (section 4) — confirmed profile changes apply immediately in the saving isolate and within 5 seconds in other guarded isolates.
   - **Config secret `PROFILES_CONFIG`** — JSON applied on every deploy; listed connections are replaced, others are
     left alone. Use a profile object per 16-character lowercase hexadecimal connection ID. Invalid IDs, rows or tiers reject the whole import before saving. An emergency stop stays in force: connections requested on are held off until Resume, just as on backup restore. The control response lists `held_off_by_emergency_stop` and `widened` when applicable. Review the admin event log for wider access. Identical stored settings leave history and snapshots untouched. Example:
     ```json

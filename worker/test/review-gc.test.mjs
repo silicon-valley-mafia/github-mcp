@@ -50,7 +50,8 @@ test("G17: another KV namespace or a missing value never gets the memo; loadProf
   assert.notEqual(x, y, "writers keep getting their own copy");
   assert.ok(x.history, "writers still see the history");
   const src = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
-  assert.match(src, /async function connectionProfile[\s\S]{0,600}let data = await loadProfilesForCall\(env\);/);
+  // #550: require the actual caller ID so missing rows cannot hit the memo.
+  assert.match(src, /async function connectionProfile[\s\S]{0,600}const id = await keyId\(key\);\s+let data = await loadProfilesForCall\(env, id\);/);
 });
 
 test("G13: Reset on a live OAuth sign-in keeps its row (default tier, label); ended or non-OAuth rows are deleted", async () => {

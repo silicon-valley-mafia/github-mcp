@@ -141,7 +141,9 @@ const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf
 // S4c-05: authorize GET window and seeding approved DCR IDs alongside URL clients.
 // #542 follow-up: normalize full and stored DCR IDs through clientIdDigest.
 // #543: only the isolated cron dispatch and import differ from main.
-const AUTH_GUARD_SHA256 = 'f5ddf002a1bfde0e1c214d27c888e2c7f3df5c48f7b3c277260060d0329ef667';
+// #550: profile-only hot text response, oversized revision and save receipt.
+// Sign-in, admin document and event queue behavior stay pinned.
+const AUTH_GUARD_SHA256 = '14e91976a9dfb68a6466547f0f036c73f36ef982db6a02831db3d91d121f4f93';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 
