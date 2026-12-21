@@ -6,7 +6,7 @@ import { fileURLToPath } from 'node:url';
 const root = new URL('./', import.meta.url);
 const result = await build({
   absWorkingDir: fileURLToPath(root), entryPoints: ['src/app.js'],
-  bundle: true, format: 'esm', minifyWhitespace: true, charset: 'utf8', write: false
+  bundle: true, format: 'esm', minify: true, charset: 'utf8', write: false
 });
 const css = (await readFile(new URL('src/app.css', root), 'utf8')).replaceAll('\r\n', '\n');
 const assets = [result.outputFiles[0].text, css].map((body, i) => ({
