@@ -935,7 +935,11 @@ export const _profilesMemo = () => profilesMemo;
 export function _resetProfilesMemo() { profilesMemo = null; }
 export async function loadProfilesForCall(env) {
   if (env.AUTH_GUARD && env.__rawState && !env.__stateLocked && !hasWriter(env)) {
-    return callPolicy(env, () => readCallProfiles(env));
+    // Do not retain the wrapper (or a full profile history) in profilesMemo.
+    return callPolicy(env, () => env.STATE.get('profiles','json').then(value => {
+      const data = typeof value === 'string' ? JSON.parse(value) : value;
+      return data?.connections ? data : {version:1,connections:{}};
+    }));
   }
   return readCallProfiles(env);
 }

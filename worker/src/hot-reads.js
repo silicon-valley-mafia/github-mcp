@@ -26,7 +26,7 @@ async function recentProfile(env) {
     const ns = env.AUTH_GUARD;
     const stub = ns.get(ns.idFromName('auth'));
     const r = await stub.fetch('https://auth-guard/', {method:'POST',
-      body:JSON.stringify({op:'doc_get',name:'profiles'})});
+      signal:AbortSignal.timeout(1500),body:JSON.stringify({op:'doc_get',name:'profiles'})});
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }

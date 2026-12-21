@@ -1663,13 +1663,14 @@ async function runTimedReconcile(env, now) {
 }
 export { timedReconcile as _timedReconcile }; // tests
 
+const independentPoll = Symbol('settings-independent runner poll');
 async function withSettings(env) {
-  if (!env.STATE) return env;
+  if (!env.STATE || env[independentPoll]) return env;
   let local = settingsMem;
   if (local.kv !== env.STATE || local.v === undefined || Date.now() - local.at >= SETTINGS_TTL_MS) {
     const before = local, started = Date.now();
     const [stored, recent] = await Promise.all([
-      env.STATE.get('settings','json').catch(()=>before.kv===env.STATE ? before.v : null),
+      Promise.resolve().then(()=>env.STATE.get('settings','json')).catch(()=>before.kv===env.STATE ? before.v : null),
       recentSettings(env).catch(()=>null),
     ]);
     const v = recent && (!stored?.updated_at || recent.updated_at >= stored.updated_at) ? recent : stored;
@@ -1708,7 +1709,8 @@ export default {
     // not the settings overlay. Never apply this shortcut to MCP or admin.
     const independent = ['/runner/tokens','/runner/connect','/runner/tokens/status','/runner/connect/status'].includes(path) ||
       (path === '/health' && ['runner','runner_b'].includes(request.headers.get('x-runner-poll')) && await runnerKeyOk(request,rawEnv));
-    const env = wrapState(independent ? rawEnv : await withSettings(rawEnv));
+    if (independent) rawEnv = Object.assign(Object.create(rawEnv),{[independentPoll]:true});
+    const env = wrapState(await withSettings(rawEnv));
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
       // A broken separate configuration must never skip confirmation or use transport credentials.
