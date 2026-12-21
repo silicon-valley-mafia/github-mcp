@@ -1,6 +1,6 @@
 import { request } from '../core/api.js';
 import { action, element, link, segments, undoToast } from '../ui/components.js';
-import { agentSheet } from './agent-edit.js';
+import { agentSheet } from '../ui/components.js';
 
 const keysPath = '/admin/api/tokens';
 const connectPath = '/admin/api/connect';

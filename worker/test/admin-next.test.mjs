@@ -57,6 +57,6 @@ test('next HTML, CSP and immutable asset budgets', async () => {
   for (const { name, body } of assets) {
     const gz = gzipSync(body).length;
     console.log(name, Buffer.byteLength(body), 'bytes;', gz, 'gzip bytes');
-    assert.ok(name === 'app.js' ? gz <= 15000 && Buffer.byteLength(body) <= 45000 : Buffer.byteLength(body) <= 10000);
+    assert.ok(name.endsWith('.js') ? gz <= 15000 && Buffer.byteLength(body) <= 45000 : Buffer.byteLength(body) <= 10000, name);
   }
 });

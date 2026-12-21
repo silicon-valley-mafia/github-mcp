@@ -112,8 +112,11 @@ async function exercise(browser, width, height, colorScheme) {
     }
   }
   let api = 0;
+  const chunks = [];
   page.on('pageerror', e => errors.push(e.name));
   page.on('request', req => {
+    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands)\.[a-f0-9]{20}\.js$/);
+    if (chunk) chunks.push(chunk[1]);
     if (/^\/admin\/(api|next-data)\//.test(new URL(req.url()).pathname)) api++;
   });
   await page.addInitScript(() => {
@@ -164,12 +167,17 @@ async function exercise(browser, width, height, colorScheme) {
     assert.equal(github, 0);
     await scan(page);
     await screenshot('home');
+    assert.deepEqual(chunks, []);
+    await page.route('**/admin/assets/agents.*.js', r => r.abort(), {times:1});
     await page.evaluate(() => { window.phase6bMarker = true; });
     await click('nav a[href="/admin/next/agents"]');
     await page.waitForURL(root + '/agents');
     assert.ok(await page.evaluate(() => window.phase6bMarker), 'navigation reloaded the document');
     assert.equal(await page.locator('h1').textContent(),'Agents');
     assert.equal(await page.locator('h1').evaluate(el => el === document.activeElement),true);
+    await click(page.getByRole('button',{name:'Retry Agents',exact:true}));
+    await page.locator('input[name=agents]').waitFor();
+    assert.deepEqual(chunks,['agents','agents']);
     await page.goBack();
     assert.equal(await page.locator('h1').textContent(),'Home');
     await page.goForward();

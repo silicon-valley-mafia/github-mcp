@@ -1,5 +1,5 @@
 import { request } from "../core/api.js";
-import { action, element, segments, chips, reviewBar, undoToast } from "../ui/components.js";
+import { agentSheet, action, element, segments, chips, reviewBar, undoToast } from "../ui/components.js";
 
 // Keep the classic rf() field order, including strings for numeric text inputs.
 export function agentWire(row,values,build,historyAt){
@@ -43,26 +43,6 @@ export function agentOff(rows,build){
     if(!row.profile.enabled)throw new Error("Select enabled agents only.");
     return agentWire(row,{...agentValues(row),enabled:false},build);
   });
-}
-
-export function agentSheet(title){
-  const sheet=element("dialog");
-  sheet.setAttribute("aria-label",title);
-  sheet.append(element("h2",title));
-  sheet.onclose=()=>sheet.remove();
-  sheet.onkeydown=event=>{
-    if(event.key!=="Tab")return;
-    const nodes=[...sheet.querySelectorAll("button:enabled,input:enabled")].filter(node=>node.getClientRects().length);
-    const first=nodes[0];
-    const last=nodes.at(-1);
-    if(first&&document.activeElement===(event.shiftKey?first:last)){
-      event.preventDefault();
-      (event.shiftKey?last:first).focus();
-    }
-  };
-  document.body.append(sheet);
-  sheet.showModal();
-  return sheet;
 }
 
 function agentMessage(box){
