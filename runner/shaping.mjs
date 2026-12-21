@@ -76,11 +76,13 @@ export function fitJson(value, maxChars) {
   if (total <= maxChars) return { value, info: null };
   const budget = Math.max(1000, maxChars - NOTE_ROOM);
   let cur = value;
+  const cuts=[];
   // Up to 3 rounds: shorten the biggest list / string each time.
   for (let round = 0; round < 3 && ser(cur).length > budget; round++) {
     const b = biggest(cur);
     if (!b) break;
     const target = getAt(cur, b.path);
+    cuts.push(pathName(b.path));
     const over = ser(cur).length - budget;
     if (b.kind === "list") {
       let lo = 0, hi = target.length; // largest k with size <= budget
@@ -90,17 +92,17 @@ export function fitJson(value, maxChars) {
       }
       const info = { kind: "list", at: pathName(b.path), returned: lo, total: target.length };
       cur = setAt(cur, b.path, target.slice(0, lo));
-      if (ser(cur).length <= budget) return { value: cur, info: { ...info, chars_before: total } };
+      if (ser(cur).length <= budget) return { value: cur, info: { ...info, chars_before: total, cuts } };
       if (lo === 0) continue;
     } else {
       const keep = Math.max(0, target.length - over - 80);
       cur = setAt(cur, b.path, cutString(target, keep));
       if (ser(cur).length <= budget) {
-        return { value: cur, info: { kind: "text", at: pathName(b.path), returned: keep, total: target.length, chars_before: total } };
+        return { value: cur, info: { kind: "text", at: pathName(b.path), returned: keep, total: target.length, chars_before: total, cuts } };
       }
     }
   }
-  return { value: summary(value, budget), info: { kind: 'summary', chars_before: total } };
+  return { value: summary(value, budget), info: { kind: 'summary', chars_before: total, cuts } };
 }
 
 export function noteFor(info, maxChars) {
@@ -109,7 +111,7 @@ export function noteFor(info, maxChars) {
     : info.kind === "text"
       ? `kept the first and last part of ${info.at} (${info.returned} of ${info.total} characters; the middle was cut)`
       : `kept the first ${info.returned} of ${info.total} characters`;
-  return `OUTPUT TRIMMED by custom-github-mcp (reply budget ${maxChars} characters; full reply ${info.chars_before}): ${what}. ` +
+  return `OUTPUT TRIMMED by custom-github-mcp (reply budget ${maxChars} characters; full reply ${info.chars_before}): ${what}.${info.cuts?.length>1 ? ' Cuts: '+info.cuts.join(', ').slice(0,120)+'.' : ''} ` +
     "Only the displayed reply was shortened. For reads, use paging or narrower filters. Verify writes before retrying.";
 }
 
@@ -134,28 +136,40 @@ export function shapeReply(reply, toolName, cfg, stats) {
   if (!res || !Array.isArray(res.content)) return reply;
   let changed = false;
   const notes = [];
-  // Budget is for the whole reply: share it between the text items by size.
-  const textItems = res.content.filter((c) => c && c.type === "text" && typeof c.text === "string");
-  const totalText = textItems.reduce((n, c) => n + c.text.length, 0);
-  if (totalText <= cfg.maxChars) return reply;
-  let structured = res.structuredContent;
-  const content = res.content.map((c) => {
-    if (!(c && c.type === "text" && typeof c.text === "string")) return c;
-    const share = Math.max(10000, Math.floor(cfg.maxChars * (c.text.length / totalText)));
-    const r = shapeText(c.text, share);
-    if (!r.info) return c;
-    changed = true;
-    notes.push(noteFor(r.info, cfg.maxChars));
-    if (r.value !== undefined && structured && typeof structured === "object") structured = r.value;
-    return { ...c, text: r.text };
-  });
-  if (!changed) return reply;
-  if (stats) stats.trimmed++;
-  const out = { ...res, content: [...content, ...notes.map((text) => ({ type: "text", text }))] };
-  if (res.structuredContent !== undefined) {
-    if (structured === res.structuredContent) delete out.structuredContent; // could not shape it: do not resend it
-    else out.structuredContent = structured;
+  const isText = c => c?.type === 'text' && typeof c.text === 'string';
+  const textItems=res.content.filter(isText);
+  const total=textItems.reduce((sum,c)=>sum+c.text.length,0);
+  if(total<=cfg.maxChars)return reply;
+  // Reserve one bounded notice across all blocks. Redistribute unused space
+  // from short blocks; do not give each block a full minimum allowance.
+  const room=Math.min(512,Math.floor(cfg.maxChars/8));
+  let left=cfg.maxChars-room, count=textItems.length;
+  const shares=new Map();
+  for(const item of [...textItems].sort((a,b)=>a.text.length-b.text.length)) {
+    const share=Math.min(item.text.length,Math.floor(left/count--));
+    left-=share;shares.set(item,share);
   }
+  let structured=res.structuredContent;
+  const content=[];
+  for(const item of res.content) {
+    if(!isText(item)||shares.get(item)>=item.text.length){content.push(item);continue;}
+    const share=shares.get(item);
+    const r=shapeText(item.text,share);
+    let text=r.text;
+    if(text.length>share) text=r.value!==undefined ? (share>=4?'null':'') : item.text.slice(0,share);
+    if(text)content.push({...item,text});
+    if(r.info)notes.push(noteFor(r.info,cfg.maxChars));
+    if(r.value!==undefined && structured!==undefined && text===r.text) {
+      try { if(ser(JSON.parse(item.text))===ser(res.structuredContent))structured=r.value; } catch {}
+    }
+    changed=true;
+  }
+  if(!changed)return reply;
+  const note=notes.length===1 ? notes[0] : `OUTPUT TRIMMED: ${notes.length} text blocks shortened; verify writes before retrying.`;
+  content.push({type:'text',text:note.slice(0,room)});
+  if(stats)stats.trimmed++;
+  const out={...res,content};
+  if(structured!==undefined)out.structuredContent=structured;
   return { ...reply, result: out };
 }
 
