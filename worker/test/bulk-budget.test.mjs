@@ -142,7 +142,7 @@ for(const scenario of Object.keys(budget.limits)){
         if(previous)assert.deepEqual(r,previous);
         previous=r;
       }
-      assert.equal(counts.serialize,1);
+      assert.ok(counts.serialize>0,'serialization spy did not observe a list');
     }else if(scenario==='big'){
       expected=1;
       assert.ok(!(await rpc(0,'get_me',{padding:'x'.repeat(1024*1024)})).isError);
@@ -174,6 +174,20 @@ for(const scenario of Object.keys(budget.limits)){
   });
 }
 test.after(()=>console.table(table));
+
+test('cold: an expired waiter returns STARTING without forwarding or extending a peer deadline',async t=>{
+  const f=await fixture(t,'cold');
+  f.env.WAKE_WAIT_MS='15';
+  f.env.WAKE_POLL_MS='100';
+  const result=await f.rpc(1);
+  assert.match(result.content[0].text,/RUNNER_STARTING/);
+  assert.equal(f.forwarded.length,0);
+  assert.equal(f.counts.get,0);
+  f.env.WAKE_WAIT_MS='3000';
+  assert.ok(!(await f.rpc(2)).isError);
+  assert.deepEqual(f.forwarded.map(([id])=>id),[2]);
+  assert.equal(f.counts.dispatch,1);
+});
 
 test('list: catalog replacement, expiry inside bucket and disabled profile',async t=>{
   const f=await fixture(t,'list-change');

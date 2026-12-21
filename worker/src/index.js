@@ -243,6 +243,7 @@ async function sendQueuedAudit(env, queue) {
       method: "POST", headers: { "content-type": "application/json", "x-runner-key": env.RUNNER_KEY },
       body: JSON.stringify({ events }), signal: AbortSignal.timeout(10000),
     });
+    try { await r.body?.cancel(); } catch {}
     if (!r.ok) throw new Error(String(r.status));
   } catch { requeue(queue,events); }
 }
@@ -578,7 +579,7 @@ export async function wakePlan(env, repo, wf, role, now = Date.now()) {
 // Keep the expiring waking marker for admin, run.sh and the KV fallback.
 // Move only the detailed decision. Old deployments still expose their KV note.
 async function noteWake(env, role, o) {
-  const value = {at:new Date().toISOString(),...o};
+  const value = {at:(env.WAKE_LOCK ? new Date(Date.now()) : new Date()).toISOString(),...o};
   if (env.WAKE_LOCK && (await lockCall(env,'decision',value,role))?.ok) return;
   const key = role === 'b' ? 'last_wake_b' : 'last_wake';
   const binding = env.__rawState || env.STATE;
@@ -1081,9 +1082,8 @@ async function handleMcp(request, env, ctx) {
     // after a sign-off). Live 2026-12-02: wake_runner said "up" twice after a cancel while every call got
     // RUNNER_STARTING. So ask the runner itself (/status) before saying "up"; two tries so one network blip doesn't
     // replace a healthy runner.
-    if (r && ((await runnerAlive(env, r)) || (await runnerAlive(env, r)))) return tt(upText(r), false);
-    if (r) await forgetRunner(env, r);
-    const w = await wake(env);
+    const w = r ? await recoverFailure(env,r,'a',2) : await wake(env);
+    if (w === null) return tt(upText(r), false);
     if (w.startsWith("error")) return tt(`Could not start the runner: ${w}`, true);
     r = await waitForRunner(env);
     return tt(r ? upText(r) : "Runner is starting; it should be up within about 60 seconds.", false);
