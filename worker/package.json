@@ -2,6 +2,7 @@
   "name": "custom-github-mcp-worker",
   "private": true,
   "type": "module",
+  "scripts": { "build:admin-ui": "node admin-ui/build.mjs" },
   "devDependencies": {
     "esbuild": "0.28.2"
   }
