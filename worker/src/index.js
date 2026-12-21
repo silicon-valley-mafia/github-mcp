@@ -1,3 +1,4 @@
+import {callCatalog, catalogChanged, resetHotReads} from './hot-reads.js';
 import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
@@ -93,7 +94,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -236,6 +237,7 @@ async function getRunner(env, fresh = false, role = "a") {
       try { await env.STATE.put(KEYS[role].runner, JSON.stringify(r)); } catch {}
     }
   }
+  if (mems[role] !== m && !fresh) return mems[role].runner;
   mems[role] = { runner: r || null, at: Date.now() };
   return mems[role].runner;
 }
@@ -866,7 +868,7 @@ async function handleMcp(request, env, ctx) {
   if (pc && method === 'tools/call' && (!params || typeof params.name !== 'string' ||
       ['github','github_call','github_tools','full_app'].includes(params.name))) return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
-    const cached = await env.STATE.get("tools", "json");
+    const cached = await callCatalog(env);
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
@@ -1398,7 +1400,9 @@ async function handleRegister(request, env) {
     const hash = Array.from(await digest(canonicalCatalog(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
     const old = await env.STATE.get("tools", "json");
     if (!old || (old.hash !== hash && (!Array.isArray(old.tools) || canonicalCatalog(old.tools) !== canonicalCatalog(b.tools)))) {
-      await env.STATE.put("tools", JSON.stringify({ hash, tools: b.tools, at: Date.now() }));
+      const catalog = { hash, tools: b.tools, at: Date.now() };
+      await env.STATE.put("tools", JSON.stringify(catalog));
+      if (env.AUTH_GUARD) catalogChanged(env,catalog);
       toolsSaved = true;
     }
   }
@@ -1472,6 +1476,14 @@ export const HEALTH_MEMO_MS = 10000;
 let healthMemo = null;
 export function _resetHealthMemo() { healthMemo = null; }
 async function handleHealth(request, env) {
+  // run.sh only needs its own fresh registration and the saver hint. Do
+  // not warm the routing memo here or repair missing records on a poll.
+  const slot = request.headers.get('x-runner-poll');
+  if ((slot === 'runner' || slot === 'runner_b') && await runnerKeyOk(request, env)) {
+    const r = await env.STATE.get(slot, 'json');
+    return json({ok:true, [slot+'_run_id']:r?.run_id ? String(r.run_id) : null,
+      ...(await saverOn(env) ? {cf_quota_saver:true} : {})});
+  }
   const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
   if (detailed) return json(await healthBody(env, true));
   if (healthMemo && healthMemo.kv === env.STATE && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
@@ -1652,10 +1664,11 @@ export { timedReconcile as _timedReconcile }; // tests
 
 async function withSettings(env) {
   if (!env.STATE) return env;
-  if (settingsMem.v === undefined || Date.now() - settingsMem.at > SETTINGS_TTL_MS) {
+  if (settingsMem.v === undefined || Date.now() - settingsMem.at >= SETTINGS_TTL_MS) {
+    const before = settingsMem, started = Date.now(); // a concurrent save wins
     let v = null;
     try { v = await env.STATE.get("settings", "json"); } catch { v = settingsMem.v || null; }
-    settingsMem = { v: v || null, at: Date.now() };
+    if (settingsMem === before) settingsMem = { v: v || null, at: started };
   }
   const s = settingsMem.v;
   if (!s || !s.values) return env;

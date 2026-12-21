@@ -1,3 +1,4 @@
+import {policyChanged} from './hot-reads.js';
 import {cronOperation} from './cron-state.js';
 // G9-G12 step 1 (agent review 2026-12-13, owner yes 2026-12-14): sign-in guards that must not lose a write.
 // Before: login lockout counters and OAuth grants were KV read-modify-write, so
@@ -506,10 +507,12 @@ function view(env, raw, locked) {
       };
       if (p === "put") return async (k, v, o) => {
         await t.put(k, v, o);
+        if (k === 'profiles') policyChanged(raw, v);
         if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
       };
       if (p === "delete") return async (k) => {
         await t.delete(k);
+        if (k === 'profiles') policyChanged(raw);
         if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, gone: true });
       };
       const v = t[p];
@@ -522,6 +525,7 @@ function derive(env, raw, locked) {
   e.STATE = view(env, raw, locked);
   e.__rawState = raw;
   e.__stateLocked = locked;
+  if (!locked) e.__recentProfile = () => call(env, {op:'doc_get',name:'profiles'});
   return e;
 }
 export function wrapState(env) {

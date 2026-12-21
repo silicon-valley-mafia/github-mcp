@@ -924,15 +924,22 @@ export async function loadProfiles(env) {
   const raw = env.STATE ? await env.STATE.get("profiles", "json") : null;
   return raw && raw.connections ? raw : { version: 1, connections: {} };
 }
+import {callPolicy} from './hot-reads.js';
 // Agent review G17 (2026-12-13): the profiles value carries every connection's version history (up to ~2 MB) and was
 // JSON-parsed on EVERY tools/list and tools/call. The hot path (connectionProfile) now reads it as text and parses only
-// when the text differs from the last one this isolate parsed (the KV read stays, so a change - emergency stop,
-// switch-off - still applies on the very next call). The memo keeps the parse WITHOUT history (never needed there).
+// when the text differs. The guarded classic request path also memoizes the
+// authorization projection for 30 s. Unwrapped and writer paths stay fresh.
 // Read-only: callers that change and save profiles keep using loadProfiles (a fresh copy every time).
 let profilesMemo = null;
 export const _profilesMemo = () => profilesMemo;
 export function _resetProfilesMemo() { profilesMemo = null; }
 export async function loadProfilesForCall(env) {
+  if (env.__recentProfile && !env.__stateLocked && !hasWriter(env)) {
+    return callPolicy(env, () => readCallProfiles(env));
+  }
+  return readCallProfiles(env);
+}
+async function readCallProfiles(env) {
   const empty = { version: 1, connections: {} };
   if (!env.STATE) return empty;
   const text = await env.STATE.get("profiles", "text");

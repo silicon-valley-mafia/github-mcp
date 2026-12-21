@@ -392,7 +392,7 @@ replaced() {
   local h cur ok
   # Only skip routine polls. Handover and dropped-registration recovery stay prompt.
   if [ "${HEALTH_LOOPS:-3}" = 9 ] && [ "${HANDED:-0}" = 0 ] && [ "${DROPPED:-0}" = 0 ] && [ $(( LOOP % 9 )) != 0 ]; then return 1; fi
-  h=$(curl -sS -m 10 -H "X-Runner-Key: $RUNNER_KEY" "$WORKER_URL/health" 2>/dev/null || true)
+  h=$(curl -sS -m 10 -H "X-Runner-Key: $RUNNER_KEY" -H "X-Runner-Poll: $HKEY" "$WORKER_URL/health" 2>/dev/null || true)
   ok=$(printf '%s' "$h" | jq -r '.ok // empty' 2>/dev/null || true)
   HEALTH_LOOPS=3
   if [ "$(printf '%s' "$h" | jq -r '.cf_quota_saver // false' 2>/dev/null)" = true ]; then HEALTH_LOOPS=9; fi
