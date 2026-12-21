@@ -849,6 +849,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (request.method === 'POST') {
     try { postBody = await readBody(request); }
     catch (error) {
+      if (path === '/admin/next-data/agent-review' && error instanceof AdminBodyError && error.message !== 'too large') return j({ error: 'Invalid JSON object' }, 400);
       // These handlers own the shadow_only response. Null is invalid for all
       // three; keep size failures as 413 and never substitute an empty save.
       if (!(error instanceof AdminBodyError) || error.message === 'too large' || !timedAdminOn(env) ||
@@ -860,6 +861,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const defaults = profileFor({ connections: {} }, '', env);
     if (request.method === 'GET') return j({ defaults });
     if (request.method !== 'POST') return notFound();
+    if (!postBody || typeof postBody !== 'object' || Array.isArray(postBody)) return j({ error: 'Invalid preview' }, 400);
     const { id, base, profile } = postBody;
     if (!/^[a-f0-9]{16}$/.test(id) || !base || !profile || typeof profile !== 'object') return j({ error: 'Invalid preview' }, 400);
     const data = await loadProfiles(env);

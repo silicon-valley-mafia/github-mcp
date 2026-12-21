@@ -1,3 +1,4 @@
+import { nextPage } from '../src/admin-next/page.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { agentValues, agentWire, agentOff } from '../admin-ui/src/pages/agent-edit.js';
@@ -44,6 +45,11 @@ test('bulk only switches off; refuses duplicates, disabled rows and 51', () => {
   for (const bad of [[],[row,row],[...rows,row],[{...row,profile:{...base,enabled:false}}]]) assert.throws(()=>agentOff(bad,'v2'));
 });
 
+test('shell escapes build text inside a quoted attribute', async () => {
+  const html = await nextPage(true,'both','nonce',`a"<&>'`).text();
+  assert.ok(html.includes('data-build="a&quot;&lt;&amp;&gt;&#39;"'));
+});
+
 test('review requires login, returns shared risk warnings and never seeds or saves', async t => {
   const server = await startAdmin({listen:false});
   t.after(()=>server.close());
@@ -54,6 +60,10 @@ test('review requires login, returns shared risk warnings and never seeds or sav
   assert.equal((await post(path,{})).status,401);
   const login = await post('/admin/login',{passcode:server.passcode,password:server.password});
   headers.cookie = login.headers.get('set-cookie').split(';')[0];
+  for (const [type,body] of [['text/plain','not json'],['application/json','{'],['application/json','null'],['application/json','[]']]) {
+    const response = await send(path,{method:'POST',headers:{...headers,'content-type':type},body});
+    assert.equal(response.status,400,body);
+  }
   const original = server.m.get('profiles');
   const {defaults} = await (await send(path,{headers})).json();
   const fresh = {id,profile:defaults};
