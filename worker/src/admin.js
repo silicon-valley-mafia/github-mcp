@@ -1,3 +1,5 @@
+import { home, minutes as sessionMinutes, scope as stopScope, rememberChecks } from './admin-next/home.js';
+import { homeQuota } from './cf-quota.js';
 import {readCron} from './cron-state.js';
 import { nextPage, nextAsset } from './admin-next/page.js';
 import { cachedQuota, quotaStatus, quotaRules, quotaSettings } from './cf-quota.js';
@@ -82,7 +84,7 @@ import {inboxOn} from './pc-inbox-client.js';
 import {blocked,runnerBlocked,fallbackAdmin,fallbackPanel,fallbackScript} from './pc-fallback.js';
 import {inboxAdmin,inboxPanel,inboxScript,inboxStyle} from './pc-inbox-admin.js';
 
-const SESSION_MS = 60 * 60 * 1000;
+const sessionCookie = (token, seconds) => `gm_admin=${token}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${seconds}`;
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
 const FAIL_MAX = 5;
 const LOG_MAX = 50;
@@ -292,6 +294,9 @@ async function exportState(env) {
 // the sender did not mention keep their stored value (an older sender, e.g. deploy.yml before TOOL_LISTING existed,
 // must not wipe a newer setting); a key sent as "" is cleared. Only a real change is snapshotted (#91).
 export const SETTING_RULES = {
+  admin_stop_commands: x => ['on','off'].includes(x),
+  admin_stop_code: x => ['on','off'].includes(x),
+  admin_session_minutes: x => /^\d+$/.test(x) && +x >= 5 && +x <= 480,
   DEFAULT_TIER: (x) => x === "" || TIERS.includes(x),
   PROFILES: (x) => ["", "on", "off"].includes(x),
   AUDIT: (x) => ["", "on", "off"].includes(x),
@@ -815,16 +820,18 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     const token = randomHex(32);
     const now = Date.now();
-    s.sessions = [...(s.sessions || []).filter((x) => x.exp > now), { h: await sha256hex(token), exp: now + SESSION_MS }].slice(-5);
+    s.sessions = [...(s.sessions || []).filter((x) => x.exp > now), { h: await sha256hex(token), exp: now + sessionMinutes(env) * 60000 }].slice(-5);
     logEvent(s, `login ok (${[c.passOk && "passcode", c.pwOk && "master password"].filter(Boolean).join(" + ")})`);
     await saveState(env, s);
     await guard.success(env, 'admin', ip);
-    return j({ ok: true }, 200, { "set-cookie": `gm_admin=${token}; Path=/admin; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_MS / 1000}` });
+    return j({ ok: true }, 200, { "set-cookie": sessionCookie(token, sessionMinutes(env) * 60) });
   }
 
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
   if (foreignAdminWrite(request)) return originRefusal();
   if (path === '/admin/next-data/quota' && request.method === 'GET') return j({ cloudflare: cachedQuota(env) });
+  if (request.method === 'GET' && path === '/admin/api/home') return j(await home(env, s, clientKeys, scrubEvent));
+  if (request.method === 'GET' && path === '/admin/api/quota') return j({cloudflare:await homeQuota(env)});
   // Validate once before handlers with their own catch blocks (including logout).
   let postBody = null;
   if (request.method === 'POST') {
@@ -853,6 +860,35 @@ async function handleAdminLocked(request, env, path, deps) {
     return result?j(result.data,result.status):notFound();
   }
 
+  if (path === '/admin/api/session' && ['GET','POST'].includes(request.method)) {
+    const token = cookieOf(request), hash = await sha256hex(token);
+    const current = s.sessions.find(row => row.h === hash);
+    const minutes = sessionMinutes(env), now = Date.now();
+    const end = Date.parse(s.expires_at) || Infinity;
+    const info = () => ({minutes, now, exp:Math.min(current.exp,end)});
+    if (request.method === 'GET') return j(info());
+    if (postBody.action === 'stay') {
+      if (current.exp <= now || end <= now) return j({error:'login required'},401);
+      current.exp = Math.min(end,now + minutes * 60000);
+      await saveState(env,s);
+      return j(info(),200,{'set-cookie':sessionCookie(token,Math.ceil((current.exp-now)/1000))});
+    }
+    if (postBody.action === 'everywhere') {
+      s.sessions = [];
+      logEvent(s,'All admin sessions ended');
+      await saveState(env,s);
+      return j({ok:true},200,{'set-cookie':sessionCookie('',0)});
+    }
+    if (postBody.action !== 'length' || !Number.isInteger(postBody.minutes)) return j({error:'invalid session action'},400);
+    const result = await applySettings(env,{admin_session_minutes:postBody.minutes},'admin page',deps.onSettings,{quotaOnly:true});
+    return result.error ? j({error:result.error},400) : j({...info(),minutes:postBody.minutes});
+  }
+  if (path === '/admin/api/stop-scope' && request.method === 'POST') {
+    const {commands,code} = postBody;
+    if (typeof commands !== 'boolean' || typeof code !== 'boolean') return j({error:'invalid scope'},400);
+    const result = await applySettings(env,{admin_stop_commands:commands?'on':'off',admin_stop_code:code?'on':'off'},'admin page',deps.onSettings,{quotaOnly:true});
+    return result.error ? j({error:result.error},400) : j({commands,code});
+  }
   if (path === "/admin/logout" && request.method === "POST") {
     const h = await sha256hex(cookieOf(request));
     s.sessions = (s.sessions || []).filter((x) => x.h !== h);
@@ -1353,6 +1389,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/tests" && request.method === "GET") {
     const ids = Object.keys(TEST_SUITES);
     const runs = await Promise.all(ids.map((k) => latestRun(env, TEST_SUITES[k].file)));
+    rememberChecks(env,runs);
     return j({ suites: ids.map((k, i) => ({ id: k, name: TEST_SUITES[k].name, file: TEST_SUITES[k].file, last: runs[i],
       started_here: (s.last_tests && s.last_tests[k]) || null })) });
   }
@@ -1548,22 +1585,36 @@ async function handleAdminLocked(request, env, path, deps) {
     const data = (await seedExistingKeys(env, clientKeys(env), b.action === 'stop' && b.confirm === 'stop')).data;
     if (b.action === "stop") {
       if (b.confirm !== "stop") return j({ error: "send {action: \"stop\", confirm: \"stop\"}" }, 400);
-      if (data.paused) return j({ error: `already stopped since ${data.paused.at}` }, 409);
+      if (data.paused && b.again !== true) return j({ error: `already stopped since ${data.paused.at}` }, 409);
       const all = new Set(Object.keys(data.connections));
       for (const k of clientKeys(env)) all.add(await keyId(k));
       const ids = [...all].filter((id) => profileFor(data, id, env).enabled);
       for (const id of ids) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: false }, profileFor(data, id, env).tier);
-      data.paused = { at: new Date().toISOString(), ids };
+      const scope = stopScope(env);
+      data.paused = { at: data.paused?.at || new Date().toISOString(), ids:[...new Set([...(data.paused?.ids || []), ...ids])] };
+      if (scope.code && !data.code_guard?.lock) data.code_guard = {...data.code_guard,lock:true,since:new Date().toISOString()};
       logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
       await policyTxn(env, "stop", data);
+      // Commit the agent stop even if the separate App switch is unavailable.
+      let partial = false;
+      if (scope.commands) {
+        try {
+          const cfg = normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY,'json'));
+          if (cfg.on) await env.STATE.put(FULL_APP_CFG_KEY,JSON.stringify({on:false,app:cfg.app,at:new Date().toISOString()}));
+        } catch { partial = true; }
+      }
+      if (scope.code || scope.commands) logEvent(s,`Stop scope: code lock ${scope.code?'on':'unchanged'}, App commands ${partial?'unknown':scope.commands?'off':'unchanged'}`);
       noteLifecycle(env, { kind: "stop", stop_at: data.paused.at, at: data.updated_at }); // 3d: committed Stop, at the document's own version
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: emergency stop");
+      if (partial) return j({error:'Agents stopped. Check App commands.',stopped:ids},503);
       return j({ ok: true, stopped: ids, snapshot, note: "applies to the next call of each connection (the Worker reads permissions per call; Cloudflare KV can take up to about 60 s to reach every location)" });
     }
     if (b.action === "resume") {
       if (!data.paused) return j({ error: "no emergency stop is active" }, 409);
-      const back = (data.paused.ids || []).filter((id) => data.connections[id]);
+      if (b.ids !== undefined && (!Array.isArray(b.ids) || b.ids.some(id => typeof id !== 'string'))) return j({error:'ids must be a list of agent IDs'},400);
+      const selected = new Set(b.ids ?? data.paused.ids);
+      const back = (data.paused.ids || []).filter(id => selected.has(id) && Object.hasOwn(data.connections,id));
       for (const id of back) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: true }, profileFor(data, id, env).tier);
       logEvent(s, `emergency stop lifted: ${back.length} connection(s) switched back on`);
       const stopAt = data.paused.at;
