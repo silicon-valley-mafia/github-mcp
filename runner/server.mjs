@@ -495,7 +495,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const explainNotFound = makeNotFoundExplainer(gh);
   const checkMerge = makeMergeChecker(gh);
   const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge })
-    : createHandler({ runnerKey, token, gmsUrl, tools: shaper.tools(tools), remote: shaper.remote(rem),
+    : createHandler({ runnerKey, token, gmsUrl, tools, shapeResult: shaper.object, remote: shaper.remote(rem),
       callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge });
   return { ...h, http: withRedaction(h.http, red) };
 }

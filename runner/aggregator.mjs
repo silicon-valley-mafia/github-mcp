@@ -1438,7 +1438,7 @@ export function runnerMcpMaxBytes(env = process.env) {
   // Includes Infinity for off. Allow space for the Worker's forwarding envelope.
   return Math.max(8, workerMiB + 1) * 1048576;
 }
-export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = null, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
   const maxBytes = runnerMcpMaxBytes();
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
@@ -1490,13 +1490,16 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
         return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, bad)}` }], isError: true } };
       }
       try {
-        const out = await tools[params.name](params.arguments || {});
+        const raw = await tools[params.name](params.arguments || {});
+        const uncertain = !!(raw?.outcome_unknown || raw?.partly_saved);
+        const isError = uncertain || raw?.refused === true || raw?.failed === true;
+        const out = shapeResult ? shapeResult(raw, params.name) : raw;
         // Bug hunt 2026-12-10: a refused write (write_binary / upload_chunk / upload_release_asset checksum mismatch, asset
         // name taken) answered isError: false, so a client that only checks the flag saw success. Tools mark such
         // replies refused: true; the body stays the same, only the flag changes. Real no-ops (dry runs, nothing to undo)
         // are not refusals.
-        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError: !!(out && typeof out === "object" && (out.refused === true || out.failed === true)) };
-        if (out?.outcome_unknown || out?.partly_saved) result._meta = { outcome_unknown:true };
+        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError };
+        if (uncertain) result._meta = { outcome_unknown:true };
         // #83 P2 resources: links a tool hands out also travel as MCP resource_link items (Copilot Studio reads those
         // with resources/read; the Worker serves github:// uris). The JSON copy stays for text-only clients.
         if (out && Array.isArray(out.resource_links)) {
