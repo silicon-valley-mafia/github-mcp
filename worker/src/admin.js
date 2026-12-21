@@ -1591,6 +1591,9 @@ async function handleAdminLocked(request, env, path, deps) {
       const ids = [...all].filter((id) => profileFor(data, id, env).enabled);
       for (const id of ids) data.connections[id] = normalizeProfile({ ...profileFor(data, id, env), enabled: false }, profileFor(data, id, env).tier);
       const scope = stopScope(env);
+      // A freshly saved scope may not have reached this isolate. Honour additional restrictions immediately.
+      if (b.scope?.commands === true) scope.commands = true;
+      if (b.scope?.code === true) scope.code = true;
       data.paused = { at: data.paused?.at || new Date().toISOString(), ids:[...new Set([...(data.paused?.ids || []), ...ids])] };
       if (scope.code && !data.code_guard?.lock) data.code_guard = {...data.code_guard,lock:true,since:new Date().toISOString()};
       logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
