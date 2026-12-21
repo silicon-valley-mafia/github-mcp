@@ -491,7 +491,9 @@ test('known metadata URL survives global exhaustion; refresh and revoke require 
   let hits=0;
   globalThis.fetch=async()=>{hits++;return Response.json({client_id:id,redirect_uris:[CB]});};
   try {
-    assert.equal((await consent(env,ctx,id)).status,200);
+    const initial=await consent(env,ctx,id);
+    assert.equal(initial.status,200);
+    assert.equal((await approve(env,ctx,reqOf(await initial.text()))).status,302,'owner approval earns the exemption');
     for(let i=0;i<199;i++) assert.equal(await reserveMetadata(env,`192.0.2.${i}`),true);
     _resetOAuth();
     assert.equal((await consent(env,ctx,other)).status,429);
@@ -513,6 +515,52 @@ test('known metadata URL survives global exhaustion; refresh and revoke require 
     assert.equal((await revoke(id,next.refresh_token)).status,200);
     assert.equal((await refresh(id,next.refresh_token)).status,400);
     assert.equal(hits,2,'no network lookup for refresh or revocation');
+  } finally {globalThis.fetch=original;_resetOAuth();}
+});
+test('pre-existing URL grant survives cold seeding and rotates without approval or a metadata request',async()=>{
+  const {env,ctx}=setup(), original=globalThis.fetch;
+  const id='https://existing.example/client', gid='9'.repeat(32);
+  const refresh_token=`gmr.${gid}.${'1'.repeat(64)}`;
+  const refresh_hash=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(refresh_token))).toString('hex');
+  const grant={gid,client_id:id,client_name:'Existing',conn:await keyId(`oauth:${gid}`),created:new Date().toISOString(),refresh_hash,hashes:[{h:refresh_hash,until:0}]};
+  const key=`oauth_grant:${gid}`;
+  await env.STATE.put(key,JSON.stringify(grant));
+  const access=await sign(env,'gma',{g:gid,aud:`${HOST}/mcp`,exp:Date.now()+60000});
+  let hits=0;
+  globalThis.fetch=async()=>{hits++;return Response.json({client_id:id,redirect_uris:[CB]});};
+  try {
+    for(let i=0;i<200;i++) assert.equal(await reserveMetadata(env,`192.0.2.${i}`),true);
+    assert.equal(await env.STATE.get(key),JSON.stringify(grant),'seeding is read-only');
+    assert.equal((await mcp(env,ctx,access,'ping')).status,200);
+    const renewed=await call(env,ctx,'/oauth/token',form({client_id:id,grant_type:'refresh_token',refresh_token}));
+    assert.equal(renewed.status,200); assert.ok((await renewed.json()).refresh_token);
+    assert.equal(hits,0);
+    assert.equal((await consent(env,ctx,id)).status,200);
+    assert.equal(hits,1);
+  } finally {globalThis.fetch=original;_resetOAuth();}
+});
+
+test('valid outsider documents, denial and incorrect passwords cannot earn or evict an exemption',async()=>{
+  const {env,ctx}=setup(), original=globalThis.fetch;
+  let hits=0;
+  globalThis.fetch=async url=>{hits++;return Response.json({client_id:String(url),redirect_uris:[CB]});};
+  const owner='https://approved.example/id';
+  const other=i=>`https://unapproved.example/${i}`;
+  try {
+    const request=reqOf(await (await consent(env,ctx,owner)).text());
+    assert.equal((await approve(env,ctx,request)).status,302);
+    for(let i=0;i<101;i++) {
+      const params=new URLSearchParams({client_id:other(i),redirect_uri:CB,response_type:'code',code_challenge_method:'S256',code_challenge:await challengeOf(VERIFIER)});
+      const page=await call(env,ctx,`/oauth/authorize?${params}`,{headers:{'cf-connecting-ip':`192.0.2.${i}`}});
+      assert.equal(page.status,200);
+      if(i===0) assert.equal((await approve(env,ctx,reqOf(await page.text()),'', 'deny')).status,403);
+      if(i===1) assert.equal((await approve(env,ctx,reqOf(await page.text()),'wrong')).status,401);
+    }
+    for(let i=0;i<98;i++) assert.equal(await reserveMetadata(env,`198.51.100.${i}`),true);
+    _resetOAuth();
+    for(const i of [0,1,100]) assert.equal((await consent(env,ctx,other(i))).status,429);
+    assert.equal((await consent(env,ctx,owner)).status,200);
+    assert.equal(hits,103);
   } finally {globalThis.fetch=original;_resetOAuth();}
 });
 test("grant cache expires after five seconds and KV errors never renew access", async (t) => {

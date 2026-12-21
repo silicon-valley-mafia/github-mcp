@@ -1,4 +1,4 @@
-import {reserveMetadata, acceptMetadata, metadataEvent, evCall} from './auth-guard.js';
+import {reserveMetadata, approveMetadata, metadataEvent, evCall} from './auth-guard.js';
 import {scrubEvent} from './admin-events.js';
 // custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
 // Claude (claude.ai / Desktop / mobile, Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity only
@@ -192,9 +192,7 @@ async function cimdClient(url, env, request) {
     const can = Array.isArray(d.token_endpoint_auth_methods_supported)
       ? d.token_endpoint_auth_methods_supported.map(String) : [d.token_endpoint_auth_method || "none"];
     if (!can.includes('none')) throw new Error('unsupported authentication');
-    // Only a fully validated document earns the exemption.
     v = { id: url, name: String(d.client_name || x.hostname).slice(0, 100), uris, method: "none", kind: "cimd" };
-    await acceptMetadata(env,digest);
   } catch {
     // Never log the exception, document body, URL, or credentials. Only the
     // locally chosen stage and numeric HTTP status can reach the event queue.
@@ -372,6 +370,8 @@ async function authorizePost(request, env) {
     return consentPage(q, f.req, o, `Wrong password (${r.left} tries left before a 15-minute lock).`);
   }
   if (lock.left < FAIL_MAX) await guard.success(env, 'oauth', ip); // a right password clears earlier misses
+  // q.c comes from the signed approval request. Never promote a document on GET.
+  if (/^https:\/\//i.test(q.c)) await approveMetadata(env,await sha256hex(q.c));
   const code = await sign(env, "gmk", { g: randomHex(16), c: q.c, n: q.n, ru: q.ru, implicitRedirect: q.implicitRedirect, ch: q.ch, exp: Date.now() + CODE_TTL_MS });
   const approved = redirectWith(q.ru, { code, state: q.st, iss: o });
   // Some browsers apply form-action to redirects too. End the form submission
@@ -525,6 +525,8 @@ async function token(request, env) {
       return oauthError("invalid_grant", "refresh_token was already used; this sign-in has ended - connect again");
     }
     if (!r.ok) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
+    // Keep pre-upgrade grants warm without fetching metadata or changing token formats.
+    if (client.kind === 'cimd') await approveMetadata(env,await sha256hex(grant.client_id)).catch(()=>{});
     grantSeen.set(m[1], { ok: true, at: Date.now() });
     const access = await sign(env, "gma", { g: m[1], aud: resourceOf(o), exp: Date.now() + ACCESS_TTL_S * 1000 });
     return json({ access_token: access, token_type: "Bearer", expires_in: ACCESS_TTL_S, refresh_token: refresh, scope: "mcp" });
