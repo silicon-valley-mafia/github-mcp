@@ -7,6 +7,8 @@
 // #100 (runner 0.15.0): creates two private temporary repositories <E2E_REPO>-xs-<run> / -xt-<run> (deleted at the
 // end) and checks git_branch_transfer history / snapshot / move + LFS, and git_session_open extra_sources.
 import fs from "node:fs";
+import {randomUUID} from 'node:crypto';
+import {setupCall, SetupInfraError} from './e2e-git-setup.mjs';
 
 const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
@@ -29,6 +31,7 @@ async function rpc(method, params) {
     signal: AbortSignal.timeout(170000),
   });
   const text = await res.text();
+  if (res.status >= 500 && res.status <= 599) return {httpStatus:res.status,error:{message:`HTTP ${res.status}`}};
   const data = text.split("\n").filter((l) => l.startsWith("data: ")).map((l) => l.slice(6)).pop() || text;
   try { return JSON.parse(data); } catch { return { error: { message: `http ${res.status}: ${text.slice(0, 200)}` } }; }
 }
@@ -51,19 +54,44 @@ async function run(sid, args) {
   if (!ok(r) || !j || j.exit_code !== 0) throw new Error(`git ${args.join(" ")} failed: ${(j && j.stderr) || textOf(r)}`.slice(0, 300));
   return j;
 }
-const api = async (args) => json(await tool("github_api", args));
+const infra=[];
+const note=message=>{infra.push(message);console.warn(message);};
+const setupTool=(name,args)=>setupCall(name,()=>tool(name,args),{note});
+const api=async args=>json(await setupTool('github_api',args));
+async function createTemporary(name) {
+  // POST can succeed despite a 5xx. Never adopt or clean up a pre-existing
+  // repository: only a private repo with our unique marker is ours.
+  const description=`temporary, deleted by e2e-git ${randomUUID()}`;
+  const args={name,private:true,autoInit:false,description};
+  const reconcile=async()=>{
+    const reply=await setupTool('github_api',{path:`/repos/${O}/${name}`});
+    const value=json(reply)?.data;
+    if(value?.full_name?.toLowerCase()===`${O}/${name}`.toLowerCase() && value.private===true && value.description===description)
+      return {result:{content:[]}};
+    if(value?.full_name) throw new SetupInfraError('infra: ambiguous create; refusing to adopt an unrelated repository');
+    return null;
+  };
+  return setupCall('create_repository',()=>tool('create_repository',args),{note,reconcile});
+}
 
 let sid = null;
 const tmpRepos = [], extraSids = [];
 try {
-  await tool("wake_runner", {});
-  const list = await rpc("tools/list", {});
+  await setupTool('wake_runner',{});
+  const list = await setupCall('tools/list',()=>rpc('tools/list',{}),{note});
   // Prefix listing (#102) lists only a few tools: complete the catalogue (with schemas) through github_tools.
-  { const shown = list.result?.tools || []; let all = []; try { all = JSON.parse((await rpc("tools/call", { name: "github_tools", arguments: { limit: 200 } })).result.content[0].text).tools || []; } catch {} const miss = all.map((t) => t.name).filter((n) => !shown.some((s) => s.name === n)); for (let i = 0; i < miss.length; i += 20) { try { shown.push(...(JSON.parse((await rpc("tools/call", { name: "github_tools", arguments: { names: miss.slice(i, i + 20) } })).result.content[0].text).tools || [])); } catch {} } if (list.result) list.result.tools = shown; }
+  {
+    const shown=list.result?.tools || [];
+    const catalogue=async args=>json(await setupTool('github_tools',args))?.tools || [];
+    const all=await catalogue({limit:200});
+    const miss=all.map(t=>t.name).filter(n=>!shown.some(s=>s.name===n));
+    for(let i=0;i<miss.length;i+=20) shown.push(...await catalogue({names:miss.slice(i,i+20)}));
+    if(list.result) list.result.tools=shown;
+  }
   const names = (list.result?.tools || []).map((t) => t.name);
   check("tools listed", ["git_session_open", "git_session_write", "git_run", "git_push", "git_session_close", "git_branch_transfer"].every((n) => names.includes(n)), `${names.length} tools`);
 
-  const o = await tool("git_session_open", { owner: O, repo: R });
+  const o = await setupTool("git_session_open", { owner: O, repo: R });
   const oj = json(o);
   sid = oj && oj.session_id;
   check("open: clone", ok(o) && !!sid, sid ? `branch ${oj.branch}, ${oj.size_mb} MB` : textOf(o).slice(0, 150));
@@ -107,7 +135,7 @@ try {
   const mc = recent && Array.isArray(recent.data) ? recent.data.find((c) => /merge side/.test(c.commit && c.commit.message)) : null;
   check("merge commit has 2 parents", mc && mc.parents.length === 2, mc ? `parents ${mc.parents.length}` : "merge commit not found");
   if (lfsOk) {
-    const raw = await tool("github_api", { path: `/repos/${O}/${R}/contents/t/${BR}/blob.bin`, query: { ref: BR }, accept: "application/vnd.github.raw+json" });
+    const raw = await setupTool("github_api", { path: `/repos/${O}/${R}/contents/t/${BR}/blob.bin`, query: { ref: BR }, accept: "application/vnd.github.raw+json" });
     check("lfs: GitHub stores a pointer", /version https:\/\/git-lfs\.github\.com\/spec\/v1/.test(textOf(raw)), textOf(raw).slice(0, 60).replace(/\n/g, " "));
   }
 
@@ -129,12 +157,12 @@ try {
   // ---- #100 branch transfer between two temporary repositories (runner 0.15.0) ----
   const XS = `${R}-xs-${RUN}`, XT = `${R}-xt-${RUN}`;
   for (const n of [XS, XT]) {
-    const c = await tool("create_repository", { name: n, private: true, autoInit: false, description: "temporary, deleted by e2e-git" });
+    const c = await createTemporary(n);
     if (!ok(c)) throw new Error(`create_repository ${n}: ${textOf(c).slice(0, 200)}`);
     tmpRepos.push(n);
   }
   await sleep(3000);
-  const xo = json(await tool("git_session_open", { owner: O, repo: XS }));
+  const xo = json(await setupTool("git_session_open", { owner: O, repo: XS }));
   const xsid = xo && xo.session_id;
   if (!xsid) throw new Error("could not open a session on the empty source repository");
   extraSids.push(xsid);
@@ -159,7 +187,7 @@ try {
   const xtree = await api({ path: `/repos/${O}/${XT}/git/trees/xfer`, query: { recursive: 1 } });
   const xe = xtree && xtree.data && xtree.data.tree && xtree.data.tree.find((e) => e.path === "run.sh");
   check("transfer history: exec bit kept (100755)", xe && xe.mode === "100755", xe ? xe.mode : "missing");
-  const lo = await tool("git_session_open", { owner: O, repo: XT, ref: "xfer" });
+  const lo = await setupTool("git_session_open", { owner: O, repo: XT, ref: "xfer" });
   const lj = json(lo);
   if (lj && lj.session_id) extraSids.push(lj.session_id);
   let lfsHere = "";
@@ -177,11 +205,11 @@ try {
   const dflt = await tool("git_branch_transfer", { source_repo: XS, source_branch: "xfer", owner: O, repo: XT, branch: "nope", delete_source: true });
   check("refused: moving (deleting) the source's default branch", dflt.result?.isError && /default branch/.test(textOf(dflt)), textOf(dflt).slice(0, 100));
   const mv = await tool("git_branch_transfer", { source_repo: XS, source_branch: "xfer-move", owner: O, repo: XT, branch: "moved", delete_source: true });
-  const gone = await tool("github_api", { path: `/repos/${O}/${XS}/branches/xfer-move` });
+  const gone = await setupTool("github_api", { path: `/repos/${O}/${XS}/branches/xfer-move` });
   check("transfer move: target verified, source branch deleted", ok(mv) && json(mv).source_deleted === true && /404|Not Found/i.test(textOf(gone)) && (await commitsOf(XT, "moved"))[0] === sx[0],
     ok(mv) ? `deleted ${json(mv).source_deleted}` : textOf(mv).slice(0, 200));
 
-  const vo = await tool("git_session_open", { owner: O, repo: XT, extra_sources: [{ owner: O, repo: XS }] });
+  const vo = await setupTool("git_session_open", { owner: O, repo: XT, extra_sources: [{ owner: O, repo: XS }] });
   const vj = json(vo);
   if (vj && vj.session_id) extraSids.push(vj.session_id);
   let viaOk = false, viaNote = textOf(vo).slice(0, 200);
@@ -196,7 +224,7 @@ try {
   }
   check("extra_sources: fetch src1 + push = same history", viaOk, viaNote);
 } catch (e) {
-  check("run", false, String(e.message || e).slice(0, 300));
+  check(e instanceof SetupInfraError ? 'infra' : 'run', false, String(e.message || e).slice(0, 300));
 } finally {
   try { if (sid) await tool("git_session_close", { session_id: sid }); } catch {}
   for (const x of extraSids) { try { await tool("git_session_close", { session_id: x }); } catch {} }
@@ -208,4 +236,5 @@ try {
 const failed = results.filter((r) => !r.ok).length;
 fs.mkdirSync("e2e", { recursive: true });
 fs.writeFileSync("e2e/git-result.md", `### Git sessions test: ${results.length - failed} PASS, ${failed} FAIL\n\n| check | result | detail |\n|---|---|---|\n${results.map((r) => `| ${r.name} | ${r.ok ? "PASS" : "FAIL"} | ${r.detail.replace(/\|/g, "/")} |`).join("\n")}\n`);
+if(infra.length) fs.appendFileSync('e2e/git-result.md',`\n#### infra — transient setup/read failures\n${infra.map(line=>`- ${line}`).join('\n')}\n`);
 process.exit(failed ? 1 : 0);

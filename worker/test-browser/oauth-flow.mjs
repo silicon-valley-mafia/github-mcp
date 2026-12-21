@@ -25,6 +25,7 @@ const client=createServer((req,res)=>{
 });
 const doc='https://client.example/metadata.json';
 const pending=[], approvals=[], errors=[];
+let observeApproval;
 const server=createServer(async (req,res)=>{
   try {
     const chunks=[]; for await(const part of req) chunks.push(part);
@@ -39,6 +40,7 @@ const server=createServer(async (req,res)=>{
     if(req.url==='/oauth/authorize' && req.method==='POST') {
       approvals.push({mode:request.headers.get('sec-fetch-mode'),status:response.status,location:response.headers.has('location'),
         script:bytes.includes('location.replace(')});
+      observeApproval?.();
     }
     res.writeHead(response.status,Object.fromEntries(response.headers)); res.end(bytes);
   } catch {errors.push('fixture request failed');res.writeHead(500);res.end();}
@@ -77,9 +79,12 @@ try {
     // No manual callback navigation: Chromium must execute the real nonce script under CSP.
     // Inspect the POST itself before awaiting the callback: CSP can block an
     // external 302 after a form submission. A timeout is not a valid control.
-    const posted=page.waitForResponse(r=>r.url()===origin+'/oauth/authorize' && r.request().method()==='POST');
+    // Observe at the fixture boundary even if Chromium suppresses a CSP-blocked 302.
+    const posted=new Promise(resolve=>{observeApproval=resolve;});
     await page.getByRole('button',{name:'Approve',exact:true}).click({noWaitAfter:true});
-    await posted;
+    let timer;
+    try { await Promise.race([posted,new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error('missing approval POST')),15000);})]); }
+    finally {clearTimeout(timer);observeApproval=null;}
     const actual=approvals.at(-1);
     if (process.env.OAUTH_NEGATIVE_CONTROL==='1') {
       assert.deepEqual(actual,{mode:null,status:302,location:true,script:false});
