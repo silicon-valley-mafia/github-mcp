@@ -1,3 +1,4 @@
+import {resetBursts, waitShared, claimOnce, incident, listSlot, listResponse} from './burst.js';
 import {recentSettings, runnerQuotaSettings} from './cron-state.js';
 import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
 import { readRpc } from './rpc-reader.js';
@@ -95,7 +96,7 @@ export function roleFor(env, tool) { return layoutOf(env) === "split" && LAYER_B
 const KEYS = { a: { runner: "runner", waking: "waking", lock: "wake" }, b: { runner: "runner_b", waking: "waking_b", lock: "wake-b" } };
 const roleOf = (v) => (v === "b" ? "b" : "a");
 
-export function _resetMemory() { resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
+export function _resetMemory() { resetBursts(); fallbackNotes = {}; auditBuffers = new WeakMap(); resetHotReads(); cronUncounted = CRON_UNCOUNTED; mems = { a: { runner: undefined, at: 0 }, b: { runner: undefined, at: 0 } }; wakeMem = { a: 0, b: 0 }; auditQueue = []; settingsMem = { v: undefined, at: 0 }; }
 
 async function digest(s) {
   return new Uint8Array(await crypto.subtle.digest("SHA-256", enc.encode(String(s))));
@@ -152,7 +153,7 @@ async function connectionProfile(env, key) {
   if (data.paused && !Object.hasOwn(data.connections,id)) {
     return {id,profile:{...profileFor(data,id,env),enabled:false},codeGuard:codeGuardOf(data,env)};
   }
-  return { id, profile: profileFor(data, id, env), codeGuard: codeGuardOf(data, env) }; // + G8
+  return { id, revision:data.updated_at, profile: profileFor(data, id, env), codeGuard: codeGuardOf(data, env) }; // + G8
 }
 
 // ---------- audit events (TODO #76 Part B) ----------
@@ -187,9 +188,48 @@ export function traceIdOf(...sources) {
 }
 const metaTrace = (p) => (p && typeof p === "object" && p._meta && typeof p._meta === "object" ? p._meta.traceparent : undefined);
 const auditOn = (env) => String(env.AUDIT || "on").toLowerCase() !== "off";
-function queueAudit(ev) {
-  auditQueue.push(ev);
-  if (auditQueue.length > 200) auditQueue = auditQueue.slice(-200);
+let auditBuffers = new WeakMap();
+function bufferFor(env) {
+  const binding = env.__rawState || env.STATE;
+  if (!auditBuffers.has(binding)) auditBuffers.set(binding,{queue:[]});
+  const buffer = auditBuffers.get(binding);
+  auditQueue = buffer.queue; // last active buffer for the test accessor only
+  return buffer;
+}
+function requeue(queue, events) {
+  queue.unshift(...events);
+  // Refusals are best effort across prolonged outages. Never grow the isolate unboundedly.
+  if (queue.length > 4096) {
+    console.warn('Refusal audit backlog full; oldest events discarded:',queue.length-4096);
+    queue.splice(0,queue.length-4096);
+  }
+}
+function queueAudit(env,ctx,ev) {
+  const buffer = bufferFor(env);
+  const queue = buffer.queue;
+  queue.push(ev);
+  // Local legacy deployments retain immediate delivery. Otherwise exactly one
+  // invocation owns the short tail timer; a full batch need not wait for it.
+  if (env.AUTH_GUARD && queue.length < 20) {
+    if (buffer.timer) return;
+    const ticket = buffer.timer = {};
+    ctx.waitUntil((async()=>{
+      // Keep ownership across a successful send: a failed concurrent POST
+      // may have returned another batch while the tail was waiting.
+      try {
+        do {
+          await new Promise(resolve=>setTimeout(resolve,250));
+          if (buffer.timer !== ticket || !queue.length) return;
+          if (!await sendQueuedAudit(env,queue)) return;
+        } while (buffer.timer === ticket && queue.length);
+      } finally {
+        if (buffer.timer === ticket) buffer.timer = null;
+      }
+    })());
+  } else {
+    buffer.timer = null;
+    ctx.waitUntil(sendQueuedAudit(env,queue));
+  }
 }
 function auditHeader(events) {
   let list = events.slice(-40);
@@ -198,19 +238,22 @@ function auditHeader(events) {
     list = list.slice(Math.ceil(list.length / 2));
     v = btoa(unescape(encodeURIComponent(JSON.stringify(list)))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
   }
-  return v;
+  return {value:v, sent:list};
 }
-async function sendQueuedAudit(env, runner) {
-  if (!auditQueue.length || !runner) return;
-  const events = auditQueue;
-  auditQueue = [];
+async function sendQueuedAudit(env, queue) {
+  // Claim before awaiting anything: an allowed forward cannot take these too.
+  const events = queue.splice(0,20);
   try {
+    const runner = await getRunner(env);
+    if (!runner) return requeue(queue,events);
     const r = await runnerFetch(env, runner, "/audit", {
       method: "POST", headers: { "content-type": "application/json", "x-runner-key": env.RUNNER_KEY },
       body: JSON.stringify({ events }), signal: AbortSignal.timeout(10000),
     });
+    try { await r.body?.cancel(); } catch {}
     if (!r.ok) throw new Error(String(r.status));
-  } catch { auditQueue = [...events, ...auditQueue].slice(-200); }
+    return true;
+  } catch { requeue(queue,events); }
 }
 
 async function runnerKeyOk(request, env) {
@@ -322,6 +365,14 @@ export class WakeLock {
     if (u.pathname==='/storage') return json(await coordinate(this.state.storage,await request.json()));
     const now = Date.now();
     const last = Number((await this.state.storage.get("at")) || 0);
+    if (u.pathname === '/decision') {
+      const value = await request.json();
+      if (!Number.isFinite(Date.parse(value?.at))) return json({ok:false},400);
+      const previous = await this.state.storage.get('decision');
+      if (!previous || previous.at <= value.at) await this.state.storage.put('decision',value);
+      return json({ok:true});
+    }
+    if (u.pathname === '/last') return json({decision:await this.state.storage.get('decision') || null});
     if (u.pathname === "/claim") {
       const ms = Number(u.searchParams.get("ms")) || WAKE_DEDUP_MS;
       if (last && now - last < ms) return json({ granted: false, at: last });
@@ -385,7 +436,7 @@ async function lockCall(env, op, arg, role = "a") {
     const stub = env.WAKE_LOCK.get(env.WAKE_LOCK.idFromName(KEYS[role].lock));
     const q = op === "claim" ? `ms=${WAKE_DEDUP_MS}` : op === "served" ? `at=${Number(arg?.at ?? arg) || 0}${arg?.gen ? '&completed='+encodeURIComponent(arg.gen) : ''}`
       : op === "forget" ? `gen=${encodeURIComponent(String(arg || ""))}` : op === "reg" || op === "current" ? "" : `before=${Number(arg) || 0}`;
-    const init = op === "reg" ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(arg) } : { method: "POST" };
+    const init = op === "reg" || op === 'decision' ? { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(arg) } : { method: "POST" };
     const r = await stub.fetch(`https://wake-lock/${op}?${q}`, init);
     return await r.json();
   } catch {
@@ -397,6 +448,7 @@ async function lockCall(env, op, arg, role = "a") {
 // Order of checks: in-memory mark (same instance), then the Durable Object lock (all instances, atomic); only when
 // the lock is unavailable the KV mark "waking" is used (not atomic, may be stale). run.sh also exits at once if
 // the Worker no longer shows a pending start.
+let fallbackNotes = {};
 let wakeMem = { a: 0, b: 0 };
 // With the Durable Object lock bound, the in-memory mark only absorbs calls arriving together (20 s); after that the
 // lock decides, so a release sent to ANOTHER instance (e.g. a runner reporting a failed start) takes effect everywhere.
@@ -409,7 +461,7 @@ export async function wake(env, role = "a") {
   // No lock binding: take this instance's mark before the first await, or calls arriving together would all pass
   // the KV check and each dispatch a runner. (With the lock, the mark is only set once the lock grants.)
   if (!env.WAKE_LOCK) wakeMem[role] = Date.now();
-  const lock = await lockCall(env, "claim", 0, role);
+  const lock = env.WAKE_LOCK ? await claimOnce(env,role,()=>lockCall(env,'claim',0,role)) : null;
   if (lock) {
     if (!lock.granted) return "already-starting";
   } else {
@@ -532,19 +584,34 @@ export async function wakePlan(env, repo, wf, role, now = Date.now()) {
   const why = stuck.length ? `stuck run(s) ${stuck.map((x) => x.id).join(", ")} held the slot; starting on slot ${slot || "default"}` : null;
   return { slot, why, cancelled };
 }
-// Last wake decision per role (KV "last_wake[_b]"), shown on /health?detail for incident evidence.
+// Keep the expiring waking marker for admin, run.sh and the KV fallback.
+// Move only the detailed decision. Old deployments still expose their KV note.
 async function noteWake(env, role, o) {
-  try { await env.STATE.put(role === "b" ? "last_wake_b" : "last_wake", JSON.stringify({ at: new Date().toISOString(), ...o }), { expirationTtl: 86400 * 7 }); } catch {}
+  const value = {at:(env.WAKE_LOCK ? new Date(Date.now()) : new Date()).toISOString(),...o};
+  if (env.WAKE_LOCK && (await lockCall(env,'decision',value,role))?.ok) return;
+  const key = role === 'b' ? 'last_wake_b' : 'last_wake';
+  const binding = env.__rawState || env.STATE;
+  const old = fallbackNotes[role];
+  const fields = JSON.stringify(o);
+  if (old?.binding === binding && old.fields === fields && Date.parse(value.at)-old.at < 86400000) return;
+  try {
+    await env.STATE.put(key,JSON.stringify(value),{expirationTtl:86400*7});
+    fallbackNotes[role] = {binding,fields,at:Date.parse(value.at)};
+  } catch {}
 }
-
-async function waitForRunner(env, role = "a") {
-  const until = Date.now() + Number(env.WAKE_WAIT_MS ?? 40000);
-  while (Date.now() < until) {
-    await new Promise((r) => setTimeout(r, Number(env.WAKE_POLL_MS ?? 3000)));
-    const r = await getRunner(env, true, role);
-    if (r) return r;
-  }
-  return null;
+async function wakeEvidence(env,role) {
+  const key = role === 'b' ? 'last_wake_b' : 'last_wake';
+  const [kv,lock] = await Promise.all([env.STATE.get(key,'json').catch(()=>null),lockCall(env,'last',0,role)]);
+  const value = lock?.decision;
+  return value && Date.now()-Date.parse(value.at)<604800000 && (!kv || value.at>=kv.at) ? value : kv;
+}
+async function waitForRunner(env, role = 'a', rejectedGen = null) {
+  const binding = env.__rawState || env.STATE;
+  return waitShared(env,role,()=>{
+    const m = mems[role];
+    if (m.kv !== binding || (rejectedGen && m.runner?.gen === rejectedGen)) return null;
+    return m.runner;
+  },()=>getRunner(env,true,role));
 }
 
 // Returned as an ERROR (isError / JSON-RPC error), never as an empty result, so a client can't mistake it for "no data".
@@ -660,6 +727,17 @@ const instructionsFor = (env) => (skillsOn(env) ? INSTRUCTIONS + SKILLS_HINT : I
 const SERVER_INFO = { name: "custom-github-mcp", version: VERSION };
 // wake_runner's "up" answer also says how the Worker reaches the runner (#104: RUNNER_TUNNEL quick | named | auto).
 const upText = (r) => `custom GitHub MCP runner is up (${r && r.transport === "vpc" ? `named tunnel via Workers VPC, slot ${r.slot || "default"}` : "Quick Tunnel"}).`;
+
+function recoverFailure(env, runner, role, attempts, signal, ctx) {
+  return incident(env,role,runner,attempts,()=>runnerAlive(env,runner),async()=>{
+    await forgetRunner(env,runner,role);
+    const current = mems[role];
+    if (current.kv===(env.__rawState || env.STATE) && current.runner && !sameRunner(current.runner,runner)) return 'already-starting';
+    if (!ctx) return wake(env,role);
+    ctx.waitUntil(wake(env,role).catch(()=>{}));
+    return 'already-starting';
+  },signal);
+}
 
 async function runnerAlive(env, runner) {
   try {
@@ -882,11 +960,19 @@ async function handleMcp(request, env, ctx) {
       ['github','github_call','github_tools','full_app'].includes(params.name))) return invalid(pcError(id, 'PC_BAD_REQUEST'),params);
   if (method === "tools/list" || (method === "tools/call" && params && params.name === GITHUB_TOOLS_TOOL.name)) {
     const cached = await callCatalog(env);
+    const listAt = Date.now(); // the clock this listing is decided at (3f-2: the tap below gets the same one)
+    if (conn && mirrorOn(env)) tapDecision(ctx, env, conn, "list", method === "tools/call" ? GITHUB_TOOLS_TOOL.name : null, !connectionOff(conn.profile, listAt), "connection_off", listAt);
+    // Never cache a dynamic server App switch, a search, or an unguarded catalog.
+    const memo = method === 'tools/list' && env.AUTH_GUARD && cached?.hash && conn &&
+      (!conn.profile.full_app || conn.profile.full_app === 'off') && !connectionOff(conn.profile,listAt)
+      ? listSlot(env,cached,[conn.id,conn.revision,conn.profile,Math.floor(listAt/30000),
+        listingMode(env,conn.profile),env.LISTED_TOOLS,modern,origin,env.ICONS,filesOn(env),
+        modern && clientFiles(msg.params?._meta?.[META_CAPS]).declared]) : null;
+    if (memo?.text) return listResponse(id,memo.text);
     const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
     if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
     tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
     if (!cached) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {})); // G7
-    const listAt = Date.now(); // the clock this listing is decided at (3f-2: the tap below gets the same one)
     let visible = conn ? filterTools(conn.profile, tools, listAt) : tools;
     // full_app: hidden while switched off for the server or for this connection
     // (gaOA01 #11: the connection's own "off" is checked first, so connections without App commands never read KV)
@@ -894,9 +980,6 @@ async function handleMcp(request, env, ctx) {
       const connOff = !!(conn && (!conn.profile.full_app || conn.profile.full_app === "off"));
       if (connOff || !(await loadFullAppCfg(env)).on) visible = visible.filter((t) => t.name !== "full_app");
     }
-    // 3f-2: the listing is decided (filtered); observed for tools/list and github_tools alike
-    // (3f-3: guarded first, so with the mirror off not even the pure connectionOff predicate runs for the tap)
-    if (conn && mirrorOn(env)) tapDecision(ctx, env, conn, "list", method === "tools/call" ? GITHUB_TOOLS_TOOL.name : null, !connectionOff(conn.profile, listAt), "connection_off", listAt);
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
       if (!cached) return tt(STARTING_TEXT, true);
@@ -910,7 +993,11 @@ async function handleMcp(request, env, ctx) {
     const fat = visible.find((t) => t.name === "full_app");
     const listed = fat && !listed0.some((t) => t.name === "full_app") ? [...listed0, fat] : listed0;
     const outerList = (msg && msg.params) || {};
-    return reply({ tools: withIcons(modern ? withFileArgs(listed, outerList._meta && outerList._meta[META_CAPS], env) : listed, origin, env) }, LIST_CACHE);
+    const result = { tools: withIcons(modern ? withFileArgs(listed, outerList._meta && outerList._meta[META_CAPS], env) : listed, origin, env) };
+    if (!memo) return reply(result, LIST_CACHE);
+    const text = JSON.stringify(modern ? modernResult(result,SERVER_INFO,LIST_CACHE) : result);
+    if (text.length <= 1048576) memo.text = text;
+    return listResponse(id,text);
   }
 
   let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
@@ -933,8 +1020,7 @@ async function handleMcp(request, env, ctx) {
       const rev = auditEvent(conn.id, String(name || ""), (params && params.arguments) || {}, code === "rate_limited" ? "rate" : "deny", code);
       if (isTest) rev.test = "1";
       if (trace) rev.trace = trace;
-      queueAudit(rev);
-      ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
+      queueAudit(env,ctx,rev);
     };
     if (!verdict.ok) { const sent = refuse(verdict.code); if (sent) await sent; }
     if (!verdict.ok) tapDecision(ctx, env, conn, "call", String(name || ""), false, verdict.code, callAt); // 3f-2: a refusal is observed too
@@ -973,8 +1059,7 @@ async function handleMcp(request, env, ctx) {
       if (auditOn(env)) {
         const ev = auditEvent(principal, String(params.name || ""), params.arguments || {}, "deny", "user_declined");
         if (trace) ev.trace = trace;
-        queueAudit(ev);
-        ctx.waitUntil((async () => sendQueuedAudit(env, await getRunner(env)))().catch(() => {}));
+        queueAudit(env,ctx,ev);
       }
       return tt(g.cancel, true);
     }
@@ -1003,11 +1088,10 @@ async function handleMcp(request, env, ctx) {
     // after a sign-off). Live 2026-12-02: wake_runner said "up" twice after a cancel while every call got
     // RUNNER_STARTING. So ask the runner itself (/status) before saying "up"; two tries so one network blip doesn't
     // replace a healthy runner.
-    if (r && ((await runnerAlive(env, r)) || (await runnerAlive(env, r)))) return tt(upText(r), false);
-    if (r) await forgetRunner(env, r);
-    const w = await wake(env);
+    const w = r ? await recoverFailure(env,r,'a',2,request.signal) : await wake(env);
+    if (w === null) return tt(upText(r), false);
     if (w.startsWith("error")) return tt(`Could not start the runner: ${w}`, true);
-    r = await waitForRunner(env);
+    r = await waitForRunner(env,'a',r?.gen);
     return tt(r ? upText(r) : "Runner is starting; it should be up within about 60 seconds.", false);
   }
 
@@ -1066,9 +1150,13 @@ async function handleMcp(request, env, ctx) {
     if (userConfirmed) ev.code = "user_confirmed";
     if (isTest) ev.test = "1";
     if (trace) ev.trace = trace;
-    sent = [...auditQueue, ev];
-    auditQueue = [];
-    auditExtra = { "x-audit": auditHeader(sent) };
+    const queue = bufferFor(env).queue;
+    const header = auditHeader([...queue.slice(0,39),ev]);
+    sent = header.sent;
+    // auditHeader reduces to a suffix. Remove only that exact range, never
+    // the whole queue or entries not represented on the wire.
+    queue.splice(Math.min(queue.length,39)-(sent.length-1),sent.length-1);
+    auditExtra = { 'x-audit': header.value };
   }
   // Re-encoding a big call costs about as much Worker CPU as reading it (#79 part 4), so a runner that says it can
   // unwrap (caps "unwrap", runner 0.20.0+) gets the caller's bytes unchanged plus x-mcp-unwrap and unwraps them itself
@@ -1153,8 +1241,7 @@ async function handleMcp(request, env, ctx) {
   }
   if (timedOut || (res && TIMEOUT_STATUSES.has(res.status))) {
     if (res) { try { await res.body?.cancel(); } catch {} }
-    const alive = await runnerAlive(env, runner);
-    if (!alive) { await forgetRunner(env, runner, role); ctx.waitUntil(wake(env, role).catch(() => {})); }
+    await recoverFailure(env,runner,role,1,request.signal,ctx);
     const name = method === "tools/call" && params ? String(params.name || "") : method;
     let effect = "read";
     try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
@@ -1168,20 +1255,21 @@ async function handleMcp(request, env, ctx) {
   // error instead of passing the empty 429 on.
   if (res && res.status === 429) {
     try { await res.body?.cancel(); } catch {}
-    if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200);
+    if (sent.length > 1) requeue(bufferFor(env).queue,sent.slice(0,-1));
     const text = "RUNNER_BUSY (retryable): too many calls in flight at once (the runner's tunnel takes at most 200 at the " +
       "same moment). This call did not reach the runner: nothing was read or changed. Wait a few seconds and repeat it, " +
       "and send fewer calls in parallel.";
     return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
   }
   if (!res || DEAD_STATUSES.has(res.status)) {
-    if (sent.length > 1) auditQueue = [...sent.slice(0, -1), ...auditQueue].slice(-200); // keep earlier refusals
+    if (sent.length > 1) requeue(bufferFor(env).queue,sent.slice(0,-1)); // keep earlier refusals
     if (res) { try { await res.body?.cancel(); } catch {} }
     // Live 2026-12-09 07:43 UTC (run 48240499822): ONE failed forward made the Worker drop a healthy runner; it was never
     // asked again (it registers only at start), sat idle for 15 min holding its concurrency slot, and 4 wake runs
     // queued behind it, each replacing the last - agents got RUNNER_STARTING for 15 minutes. Like the timeout path and
     // wake_runner: ask the runner itself first; drop it only when it really does not answer.
-    if ((await runnerAlive(env, runner)) || (await runnerAlive(env, runner))) {
+    const w = await recoverFailure(env,runner,role,2,request.signal);
+    if (w === null) {
       const name = method === "tools/call" && params ? String(params.name || "") : method;
       let effect = "read";
       try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
@@ -1190,8 +1278,7 @@ async function handleMcp(request, env, ctx) {
         : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
       return method === "tools/call" ? tt(text, true) : rpcError(id, -32603, text);
     }
-    await forgetRunner(env, runner, role);
-    const w = await wake(env, role);
+
     // TODO 376b M2c (gaOA01 review): a dropped connection (no response) or a 502/503 from the tunnel can come AFTER the
     // runner received the call. For a write, "nothing was read or changed, call again" could make the caller repeat a
     // write that already landed. 521/522/523/530 mean the tunnel never reached the runner: those keep RUNNER_STARTING.
@@ -1657,8 +1744,8 @@ async function healthBody(env, detailed) {
     // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
     branch_lock_open: blo || null,
     // #194: the last wake decision per role (started on which slot / waited for which run / force-cancelled runs).
-    last_wake: await env.STATE.get("last_wake", "json").catch(() => null),
-    last_wake_b: await env.STATE.get("last_wake_b", "json").catch(() => null),
+    last_wake: await wakeEvidence(env,'a'),
+    last_wake_b: await wakeEvidence(env,'b'),
   };
 }
 
