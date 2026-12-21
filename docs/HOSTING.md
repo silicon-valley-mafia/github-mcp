@@ -235,7 +235,7 @@ The existing Worker GitHub identity needs Variables read on the deployment repo 
 
 ### Planning inventory (2026-12-21)
 
-Reference model, not a live meter: one continuously occupied slot (24 runner-hours), one watched repo, enabled OAuth with one established idle indexed grant, no legacy rows, one timed mirror seed batch, warm markers and a healthy ordinary weekday. No optional Connect, PC, pending grants, retries or user activity. Budget one settings lookup per incoming request even though the 30-second cache can save reads. Backstop reads reserve four keys/tick even before due. Count scheduled invocations separately from inbound HTTP, as a conservative allowance. DO means requests, not SQL rows.
+Reference model, not a live meter: one continuously occupied slot (24 runner-hours), one watched repo, enabled OAuth with one established idle KV grant, no legacy rows, one timed mirror seed batch, warm markers and a healthy ordinary weekday. No optional Connect, PC, pending grants, retries or user activity. Budget one settings lookup per incoming request even though the 30-second cache can save reads. Backstop reads reserve four keys/tick even before due. Count scheduled invocations separately from inbound HTTP, as a conservative allowance. DO means requests, not SQL rows.
 
 | Recurring source per UTC day | Worker | KV reads | KV writes | KV deletes | KV lists | DO requests |
 |---|---:|---:|---:|---:|---:|---:|
@@ -247,7 +247,7 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 | Admin, cleanup marker and snapshot marker (3/tick) | 0 | 864 | 0 | 0 | 0 | 0 |
 | Events due each tick, admin replay read every 15 min | 0 | 96 | 0 | 0 | 0 | 288 |
 | Storage recovery inspect | 0 | 0 | 0 | 0 | 0 | 288 |
-| OAuth sweep: state lock/unlock each tick, sweep stamp read each tick and written every 6 h; 4 profile and 4 index reads, 4 fresh profile checks and 4 guard lookups | 0 | 296 | 4 | 0 | 0 | 584 |
+| OAuth sweep: state lock/unlock each tick, sweep stamp read each tick and written every 6 h; 4 profile and 4 KV grant reads, 4 fresh profile checks | 0 | 296 | 4 | 0 | 0 | 580 |
 | OAuth approved-client seeding: 288 checks, 1 daily list and 1 grant read | 0 | 1 | 0 | 0 | 1 | 288 |
 | Timed mirror: profiles + pending + remembered + deletion receipts; active list, seed and note each tick | 0 | 1,152 | 0 | 0 | 0 | 864 |
 | Weekly housekeeping and 3 schedule backstops; daily E2E slot | 0 | 1,152 | 1 | 0 | 0 | 0 |
@@ -256,8 +256,8 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 | Per watched repo: 288 reads + 96 markers + 48 cron-cache reads + 4 cache refreshes in DO | 0 | 0 | 0 | 0 | 0 | 436 |
 | `registerDeferred` (writer routing off in this reference) | 0 | 0 | 0 | 0 | 0 | 0 |
 | Quota sampler, 48 opportunities inside existing cron | 0 | 0 | 0 | 0 | 0 | 0 |
-| **Planning subtotal** | **3,312** | **21,273** | **5** | **0** | **1** | **3,756** |
-| **Sustained saver cadence** | **2,352** | **11,673** | **5** | **0** | **1** | **3,756** |
+| **Planning subtotal** | **3,312** | **21,273** | **5** | **0** | **1** | **3,752** |
+| **Sustained saver cadence** | **2,352** | **11,673** | **5** | **0** | **1** | **3,752** |
 
 Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 scheduled. These are rates, not a forecast of 24 hours above 90%. Fixed writes fall from 393 to 5 (0.5% of 1,000), saving 388. `AUTH_GUARD` is required: `cron-state-v1` is a separate instance. Rerun and watch-list KV mirrors are written only for changed content, without timestamps; repo, cron and workflow markers are DO-only. Cold loads can read previous KV markers. Without the binding legacy local storage remains in KV.
 
@@ -271,10 +271,10 @@ Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 sche
 | Wake per dispatch; handover checks at 3/min while active | 1 | budget 5 | up to 2 | 0 | 0 | budget 2 |
 | Storage watch first after 2 min, then 360 min, per uncached check | 1 | 1 | 0 | 0 | 0 | 1 |
 | Warm tool request, settings/profile/runner; add branch lock acquire/release on guarded writes | 1 | budget 3 | **0 unconditional** | 0 | 0 | 0 or 2 |
-| Bearer cache miss on indexed grant | 0 | 1 | 0 | 0 | 0 | 1 |
-| OAuth hourly refresh per active connection (3,600 s lifetime) | 24 | budget 72 | **0 steady** | 0 | 0 | 48 |
-| OAuth grant issuance or first legacy migration, excluding policy writes | 0 extra | up to 1 | 1 | 0 | 0 | 1 |
-| Revocation or idle cleanup per grant, excluding policy updates | 0–1 | budget 2 | 0 | 1 | 0 | 1 |
+| Bearer cache miss on existing grant | 0 | 1 | 0 | 0 | 0 | 0 |
+| OAuth hourly refresh per active connection (3,600 s lifetime) | 24 | budget 72 | **24** | 0 | 0 | 48 |
+| Grant issuance (grant put only; exclude approval and policy changes) | 0 extra | up to 1 | 1 | 0 | 0 | 0 |
+| Revoke by access or refresh token, excluding policy updates | 1 | budget 2 | 0 | 1–2 | 0 | 0–1 |
 | Extra watched repo, before per-workflow slots | 0 | 0 warm | 0 | 0 | 0 | 436 |
 | Admin cleanup or snapshot dispatch failure, each sustained all day | 0 | included | up to 288 each | 0 | 0 | 0 |
 | Timed mirror provenance or deletion changes | 0 | included | 0–4/tick on change | 0 | 0–1/tick for one page when candidates exist | 1 per extra batch or observation |
@@ -284,4 +284,4 @@ Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 sche
 
 Weekly platform E2E, housekeeping, monthly drill and manual tests add actual calls, cleanup batches and lifecycle costs; the two Monday backstops add 2 writes. First profile creation, admin saves, failed-open branch locks, pending receipts and storage changes can write; **no KV counter is incremented per ordinary tool call**. Timed mirror compares pending, remembered and deletion documents before writing; an unresolved OAuth candidate may still cause 288 lists/day. SQLite rows are reported separately where supported, not inferred from RPC counts.
 
-**OAuth compatibility:** previously 24 refresh puts/day per hourly active connection (5 connections: 120, or 12% of the allowance). With AuthGuard, rotation, grace hashes, last use and idle expiry stay in durable storage. The existing grant key becomes a metadata-only index at first successful migration; new grants start indexed. Only metadata changes such as an idle-policy change need another put. KV-only local installations retain the old 24/day model. Never remove the AuthGuard binding, delete its storage or roll back to an index-unaware build after migration. Keep the existing signing root. A temporary guard failure is retryable, not permission to rotate a stale KV hash. No existing app needs to sign in again.
+**OAuth compatibility and total KV writes:** Grant storage, idle TTL, bearer checks and refresh follow main. There is no grant migration. Each successful refresh writes the grant to KV, including the new rotating hash. A 3,600-second access lifetime at one refresh per hour gives 24 writes per active connection per UTC day. Budget **5 + 24 × N** writes/day before other conditional work, in both normal and saver modes. One continuously active connection: **29**. Five: **125** (12.5% of 1,000). Count actual refreshes if the client refreshes earlier or retries. Existing grants need no re-sign-in.

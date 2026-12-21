@@ -1,3 +1,4 @@
+import {deferredScan} from './cron-state.js';
 import {clientIdDigest, reserveAuthorize, reserveMetadata, approveMetadata, metadataEvent, evCall} from './auth-guard.js';
 import {scrubEvent} from './admin-events.js';
 // custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
@@ -688,6 +689,8 @@ export async function liveConns(env) { // also read by the timed-access shadow r
 // Bounded cron recovery. Never recreate a revoked grant or replace an edited row.
 export async function registerDeferred(env) {
   if (!hasWriter(env)) return;
+  const scan=await deferredScan(env);
+  if(!scan)return;
   const cursorKey='policy_registration_cursor';
   const cursor=await env.STATE.get(cursorKey);
   const page = await env.STATE.list({prefix:pendingPrefix,limit:4,...(cursor?{cursor}:{})});
@@ -712,6 +715,7 @@ export async function registerDeferred(env) {
   }
   if (!page.list_complete && page.cursor) await env.STATE.put(cursorKey,page.cursor);
   else if (cursor) await env.STATE.delete(cursorKey);
+  await scan.ack(!!(!page.list_complete && page.cursor));
 }
 
 export async function oauthSweep(env, now = Date.now()) {
