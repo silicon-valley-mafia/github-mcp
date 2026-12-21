@@ -41,13 +41,13 @@ test('A08: concurrent cold calls share discovery independent of STRICT_ARGS',asy
     assert.deepEqual(results.map(r=>r.result.from),['hosted','hosted']);assert.equal(wrong,0);assert.equal(lists,1);
   }} finally {argStats.mode=saved;}
 });
-test('A09/10: resolve once by tool, one handshake per identity; ordinary 404 never replayed',async()=>{
+test('A09/10: resolve once by tool, one shared handshake per identity',async()=>{
   let starts=0,notifications=0,calls=0;const picked=[];
   const remote=makeRemote({token:name=>{picked.push(name);return name==='list_copilot_spaces'?'primary':'reserve';},sourceName:()=> 'primary',fetchImpl:async(u,i)=>{
     const m=JSON.parse(i.body);
     if(m.method==='initialize'){starts++;await new Promise(r=>setImmediate(r));return Response.json(rpc(m.id,{}),{headers:{'mcp-session-id':'s'+starts}});}
     if(!m.id){notifications++;return new Response(null,{status:202});}
-    calls++;assert.equal(notifications,starts);return new Response('repository not found',{status:404});
+    calls++;assert.equal(notifications,starts);return Response.json(rpc(m.id,{ok:true}));
   }});
   await runWithContext({requests:{}},async()=>{
     await Promise.all([1,2].map(id=>remote.call(call('list_copilot_spaces',id))));
@@ -145,18 +145,26 @@ test('#548: local calls do not wait for a stalled hosted refresh',{timeout:2000}
     assert.equal(local,3);assert.equal(hosted,2);
   } finally {release?.();}
 });
-test('#548: opaque 400/404 drops the session for the next explicit call only',async()=>{
-  for(const status of [400,404]){
-    const sent=[];let starts=0;
-    const remote=makeRemote({token:'fixture',fetchImpl:async(u,i)=>{
-      const m=JSON.parse(i.body);
-      if(m.method==='initialize')return Response.json(rpc(m.id,{}),{headers:{'mcp-session-id':'s'+(++starts)}});
-      if(!m.id)return new Response(null,{status:202});
-      sent.push(i.headers['mcp-session-id']);
-      return sent.length===1?new Response('opaque refusal',{status}):Response.json(rpc(m.id,{ok:true}));
-    }});
-    assert.equal((await remote.call(call('list_commits'))).result.isError,true);
-    assert.deepEqual(sent,['s1']);assert.equal(starts,1);
-    assert.ok((await remote.call(call('list_commits',2))).result.ok);assert.deepEqual(sent,['s1','s2']);
+for(const status of [400,404]) {
+  for(const scenario of ['read','read twice refused','write']) {
+    test(`#548: hosted ${status} ${scenario} respects the replay boundary`,async()=>{
+      const sent=[];let starts=0;
+      const remote=makeRemote({token:'fixture',fetchImpl:async(u,i)=>{
+        const m=JSON.parse(i.body);
+        if(m.method==='initialize')return Response.json(rpc(m.id,{}),{headers:{'mcp-session-id':'s'+(++starts)}});
+        if(!m.id)return new Response(null,{status:202});
+        sent.push(i.headers['mcp-session-id']);
+        if(sent.length===1 || (scenario==='read twice refused' && sent.length===2))return new Response('opaque refusal',{status});
+        return Response.json(rpc(m.id,{ok:true,content:[]}));
+      }});
+      const name=scenario==='write'?'add_issue_comment':'list_commits';
+      const first=await remote.call(call(name));
+      if(scenario==='read')assert.ok(first.result.ok);
+      else assert.equal(first.result.isError,true);
+      assert.deepEqual(sent,scenario==='write'?['s1']:['s1','s2']);
+      assert.equal(starts,sent.length);
+      assert.ok((await remote.call(call(name,2))).result.ok);
+      assert.equal(sent.at(-1),scenario==='read twice refused'?'s3':'s2');
+    });
   }
-});
+}

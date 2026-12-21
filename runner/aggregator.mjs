@@ -1369,12 +1369,18 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
       };
       const refusal = text => ({jsonrpc:'2.0', id:msg.id, result:{isError:true,content:[{type:'text',text}]}});
       return dispatched(msg, () => send(sentSession), async res => {
-        if (res.status === 404 || res.status === 400) {
-          // Invalidate only the handshake that sent this request. A late
-          // rejection must not evict another call's replacement session.
-          if (sessions.get(key) === active) sessions.delete(key);
+        // Only discovery and effectOf-confirmed reads may be resent. Reuse
+        // the chosen identity and count each real dispatch, including retries.
+        let session = active;
+        for (let attempt = 0; res.status === 400 || res.status === 404; attempt++) {
+          if (sessions.get(key) === session) sessions.delete(key);
           res.body?.cancel().catch(()=>{});
-          return refusal(`Hosted HTTP ${res.status}: session expired or request refused; nothing was sent again. Check arguments and retry to establish a new session.`);
+          if (attempt) return refusal(`Hosted HTTP ${res.status}: read refused after one session retry. Check arguments.`);
+          if (msg.method !== 'tools/list' && (msg.method !== 'tools/call' || isMutation(msg))) {
+            return refusal(`Hosted HTTP ${res.status}: session expired or request refused; nothing was sent again. Check arguments and retry to establish a new session.`);
+          }
+          session = handshake();
+          res = await send(await session);
         }
         if (res.status === 401 || res.status === 403) {
           await res.text().catch(() => {});
