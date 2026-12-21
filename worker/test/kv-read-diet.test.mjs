@@ -129,13 +129,50 @@ test('KV: filtering and expiry still run on cache hits, and caller decisions nev
   assert.deepEqual(f.reads,['settings','profiles','tools']);
 });
 
-test('KV: unavailable guard never renews authorization from stale KV',async t=>{
+test('KV: guard unavailable: served from fresh KV, not cached, next call retries the guard',async t=>{
+  const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const warn=t.mock.method(console,'warn',()=>{});
+  const read=()=>loadProfilesForCall(wrapState(f.env),f.id);
+  const get=f.env.AUTH_GUARD.get;
+  let attempts=0;
+  f.env.AUTH_GUARD.get=()=>{attempts++;throw Error('offline');};
+  assert.ok((await read()).connections[f.id].enabled);
+  assert.ok((await read()).connections[f.id].enabled);
+  assert.equal(attempts,2);assert.equal(warn.mock.callCount(),1);
+  now+=60000;await read();assert.equal(warn.mock.callCount(),2);
+  f.env.AUTH_GUARD.get=get;
+  await read();await read();
+  assert.deepEqual(f.objects,['doc_get']);
+  assert.deepEqual(f.reads,Array(4).fill('profiles'));
+});
+
+test('KV: a guard outage never serves an expired enabled policy or rolls back a fresh read',async t=>{
   const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
   const read=()=>loadProfilesForCall(wrapState(f.env),f.id);
   assert.ok((await read()).connections[f.id].enabled);
-  now+=5000;f.env.AUTH_GUARD.get=()=>{throw Error('offline');};
-  await assert.rejects(read(),/Cannot confirm/);await assert.rejects(read(),/Cannot confirm/);
-  assert.deepEqual(f.reads,['profiles','profiles','profiles']);
+  const previous=f.db.get('profiles');
+  now+=5000;f.env.AUTH_GUARD.get=()=>({fetch:async()=>new Response(null,{status:503})});
+  f.policy.connections[f.id].enabled=false;
+  f.policy.updated_at='2025-01-02T00:00:00.000Z';
+  f.db.set('profiles',JSON.stringify(f.policy));
+  assert.equal((await read()).connections[f.id].enabled,false);
+  f.db.set('profiles',previous);
+  await assert.rejects(read(),/Profile synchronization pending/);
+});
+
+test('KV: oversized profile marker ahead of KV returns retryable JSON-RPC 503',async t=>{
+  const f=await rig(t), get=f.env.AUTH_GUARD.get;
+  f.env.AUTH_GUARD.get=name=>({fetch:(url,init)=>JSON.parse(init.body).hot
+    ? Response.json({has:false,required:'2025-01-02T00:00:00.000Z'}) : get(name).fetch(url,init)});
+  const r=await worker.fetch(new Request('https://test.workers.dev/mcp',{
+    method:'POST',headers:{authorization:'Bearer '+f.env.MCP_KEY,'content-type':'application/json'},
+    body:JSON.stringify({jsonrpc:'2.0',id:42,method:'tools/list',params:{}})
+  }),f.env,{waitUntil(){}});
+  assert.equal(r.status,503);
+  const body=await r.json();
+  assert.equal(body.jsonrpc,'2.0');assert.equal(body.id,42);
+  assert.equal(body.error.code,-32000);assert.match(body.error.message,/retry shortly/);
+  assert.equal(f.forwards(),0);
 });
 
 test('KV: warm missing ID must reread before a permissive default; newly disabled ID cannot forward',async t=>{
