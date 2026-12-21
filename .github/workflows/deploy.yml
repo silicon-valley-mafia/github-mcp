@@ -6,7 +6,7 @@ on:
     branches: [main]
     paths: ["worker/**", "runner/**", "scripts/**", ".github/workflows/deploy.yml"]
   pull_request:
-    paths: ["worker/**", "runner/**", "scripts/**", ".github/workflows/deploy.yml"]
+    paths: ['**', '!**/*.md']
   workflow_dispatch:
 permissions:
   contents: read
@@ -358,3 +358,12 @@ jobs:
           rm -f set.json
           echo "$r" | jq '{ok, error, applied: (.applied // {} | with_entries(if .key == "MCP_ALLOWED_ORIGINS" then .value |= (if . == "" then "" else "[set]" end) else . end))}'
           [ "$(echo "$r" | jq -r '.ok')" = "true" ]
+
+  summary:
+    name: deploy test summary
+    needs: test
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - run: test '${{ needs.test.result }}' = success
