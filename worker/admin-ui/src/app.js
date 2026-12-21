@@ -3,9 +3,45 @@ import { routes, route } from "./core/router.js";
 import { appearance, element, link } from "./ui/components.js";
 import { dashboard, sessionButton, stopButton } from "./pages/home.js";
 import { gallery } from "./pages/gallery.js";
-import { agentsPage } from "./pages/agents.js";
+import * as ui from "./ui/components.js";
+import * as store from "./core/store.js";
 
-import { keysPage } from "./pages/keys.js";
+const shell = document.querySelector("script[type=module]");
+const sections = new Map();
+function loadSection(name) {
+  if (!sections.has(name)) {
+    const pending = new Promise((resolve,reject) => {
+      const script = document.createElement("script");
+      script.nonce = shell.nonce;
+      script.shared = {...ui, ...store, request};
+      script.src = shell.dataset[name];
+      script.onload = script.onerror = () => {
+        script.remove();
+        if (typeof script.mount === "function") resolve(script.mount);
+        else reject(new Error("Section unavailable"));
+      };
+      document.head.append(script);
+    });
+    sections.set(name,pending);
+    pending.catch(() => sections.delete(name));
+  }
+  return sections.get(name);
+}
+
+function section(name, title) {
+  const slot = element("div");
+  async function show() {
+    slot.replaceChildren(element("p","Loading " + title + "…","skeleton"));
+    try {
+      const mount = await loadSection(name);
+      if (slot.isConnected) slot.replaceChildren(mount());
+    } catch {
+      slot.replaceChildren(element("p","Could not load " + title + "."), ui.action("Retry " + title, show));
+    }
+  }
+  show();
+  return slot;
+}
 
 function start() {
   const main = document.querySelector("main");
@@ -56,8 +92,9 @@ function start() {
     main.replaceChildren(heading);
     if (componentPage) main.append(gallery());
     else if (key === "home") main.append(dashboard());
-    else if (key === "agents") main.append(agentsPage());
-    else if (key === "access") main.append(keysPage());
+    else if (key === "agents") main.append(section("agents",title));
+    else if (key === "access") main.append(section("keys",title));
+    else if (key === "commands") main.append(section("commands",title));
     else main.append(element("p", summary), link("Use the classic page for this now", classic));
     main.append(choices);
     if (moveFocus) {

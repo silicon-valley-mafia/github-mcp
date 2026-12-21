@@ -1,3 +1,6 @@
+// One instance per document, never persisted. Release drafts with their owners.
+export const drafts = new WeakMap();
+
 export function preference(value) {
   return value === "dark" || value === "light" ? value : "system";
 }
