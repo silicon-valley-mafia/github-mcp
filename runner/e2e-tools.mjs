@@ -11,6 +11,7 @@
 import fs from "node:fs";
 import crypto from "node:crypto";
 import { makeSpacer } from "./e2e-spacing.mjs";
+import { selfOverviewArgs } from "./e2e-overview.mjs";
 
 const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
@@ -287,10 +288,14 @@ async function main() {
     // Read-only: this repository's own overview must show its real layout.
     await t("repo_overview (this repository, read-only)", async () => {
       const [ow, rp] = process.env.GITHUB_REPOSITORY.split("/");
-      const r = await call("repo_overview", { owner: ow, repo: rp, ref: process.env.GITHUB_SHA, depth: 2, readme_chars: 200 });
+      const r = await call("repo_overview", selfOverviewArgs(ow, rp, process.env.GITHUB_SHA));
       ok(r.repository && r.repository.full_name === `${ow}/${rp}`, "repository facts missing");
       ok(r.last_commit && r.last_commit.sha === process.env.GITHUB_SHA, `last_commit is not this commit: ${r.last_commit && r.last_commit.sha}`);
-      ok(r.tree && r.tree.files > 50 && r.tree.entries.some((e) => e.path === "runner/") && r.tree.entries.some((e) => e.path === "runner/test/"), "outline lacks runner/ or runner/test/");
+      ok(r.tree && r.tree.files > 50 && Array.isArray(r.tree.entries), `invalid overview tree: files=${r.tree?.files}, errors=${JSON.stringify(r.errors)}`);
+      for (const path of ["runner/", "runner/test/"]) {
+        ok(r.tree.entries.some(e => e.path === path && e.type === "dir"),
+          `outline lacks ${path}: returned=${r.tree.entries.length}, entries_truncated=${r.tree.entries_truncated || 0}, github_truncated=${!!r.tree.github_truncated}`);
+      }
       ok(r.key_files && (r.key_files.ci || []).some((p) => p.endsWith("e2e-tools.yml")), "CI workflows not found");
       ok(r.key_files.readme && r.readme && r.readme.length <= 200, "README missing or not trimmed");
       ok(r.languages && r.languages.JavaScript > 50, `languages: ${JSON.stringify(r.languages)}`);
