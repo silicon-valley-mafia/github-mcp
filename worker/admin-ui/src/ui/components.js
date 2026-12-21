@@ -1,0 +1,172 @@
+import { theme } from "../core/store.js";
+
+export function element(tag, text = "", kind = "") {
+  const node = document.createElement(tag);
+  node.className = kind;
+  node.textContent = text;
+  return node;
+}
+export function action(text, handler, kind = "") {
+  const button = element("button", text, kind);
+  button.type = "button";
+  button.onclick = handler;
+  return button;
+}
+export function link(text, path) {
+  const anchor = element("a", text);
+  anchor.href = path;
+  return anchor;
+}
+export function appearance() {
+  const group = element("div", "", "choices");
+  group.setAttribute("role", "group");
+  group.setAttribute("aria-label", "Appearance");
+  const toast = element("div", "", "toast");
+  toast.setAttribute("role", "status");
+  document.body.append(toast);
+  let timer;
+  function apply(mode) {
+    document.documentElement.dataset.theme = mode;
+    for (const child of group.children) child.setAttribute("aria-pressed", String(child.value === mode));
+  }
+  for (const mode of ["system", "light", "dark"]) {
+    const button = action(mode, () => {
+      apply(theme(mode));
+      toast.textContent = "Appearance: " + mode;
+      clearTimeout(timer);
+      timer = setTimeout(() => {
+        toast.textContent = "";
+      }, 2400);
+    });
+    button.value = mode;
+    group.append(button);
+  }
+  apply(theme());
+  return group;
+}
+export function stopButton() {
+  const sheet = element("dialog");
+  sheet.setAttribute("aria-labelledby", "stop-title");
+  const title = element("h2", "Emergency stop");
+  title.id = "stop-title";
+  const cancel = action("Cancel", () => sheet.close());
+  sheet.append(title, element("p", "Nothing has stopped. Continue on the classic page to switch off enabled agents."), cancel, link("Open Emergency stop", "/admin#stop"));
+  document.body.append(sheet);
+  sheet.onkeydown = event => {
+    if (event.key !== "Tab") return;
+    event.preventDefault();
+    if (document.activeElement === cancel) sheet.lastElementChild.focus();
+    else cancel.focus();
+  };
+  return action("Stop", () => sheet.showModal(), "danger");
+}
+
+export function segments(label, options, select) {
+  const segmentGroup = element("div", "", "choices");
+  segmentGroup.setAttribute("role", "group");
+  segmentGroup.setAttribute("aria-label", label);
+  for (const option of options) {
+    const segment = action(option, () => {
+      for (const sibling of segmentGroup.children) sibling.setAttribute("aria-pressed", String(sibling === segment));
+      select(option);
+    });
+    segment.setAttribute("aria-pressed", String(segmentGroup.children.length === 0));
+    segmentGroup.append(segment);
+  }
+  return segmentGroup;
+}
+
+export function chips(options, changed) {
+  const picker = element("div", "", "chip-picker");
+  const label = element("label", "Search or type a label");
+  const search = element("input");
+  search.type = "search";
+  label.append(search);
+  const candidates = element("div", "", "chip-row");
+  const selected = element("ul", "", "chip-row");
+  selected.setAttribute("aria-label", "Selected labels");
+  const picked = new Set();
+  const feedback = element("p");
+  feedback.setAttribute("role", "status");
+  function add(value) {
+    if (!value || picked.has(value)) return;
+    picked.add(value);
+    const chip = element("li");
+    const remove = action("Remove " + value, () => {
+      picked.delete(value);
+      chip.remove();
+      feedback.textContent = "Removed " + value;
+      changed();
+      search.focus();
+    });
+    chip.append(remove);
+    selected.append(chip);
+    search.value = "";
+    feedback.textContent = "Added " + value;
+    changed();
+    search.oninput();
+    search.focus();
+  }
+  for (const candidate of options) candidates.append(action(candidate, () => add(candidate)));
+  const addTyped = action("Add typed label", () => add(search.value.trim()));
+  search.oninput = () => {
+    const term = search.value.trim().toLowerCase();
+    for (const choice of candidates.children) choice.hidden = !choice.textContent.toLowerCase().includes(term) || picked.has(choice.textContent);
+    addTyped.disabled = !term;
+  };
+  search.onkeydown = event => {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      add(search.value.trim());
+    }
+  };
+  search.maxLength = 40;
+  search.oninput();
+  picker.append(label, candidates, addTyped, selected, feedback);
+  return picker;
+}
+
+export function undoToast(message, undo) {
+  const box = element("div", "", "undo-toast");
+  const status = element("span", message);
+  status.setAttribute("role", "status");
+  box.append(status, action("Undo", () => {
+    undo();
+    box.remove();
+  }));
+  return box;
+}
+
+export function reviewBar(review) {
+  const bar = element("aside", "", "review-bar");
+  const count = element("span");
+  count.setAttribute("role", "status");
+  bar.append(count, action("Review and save", review));
+  function update(total) {
+    count.textContent = total + (total === 1 ? " change" : " changes");
+    bar.hidden = total === 0;
+  }
+  update(0);
+  return { bar, update };
+}
+
+export function demoStates() {
+  const card = element("section", "", "card");
+  const loading = element("p", "Loading example…", "skeleton");
+  loading.setAttribute("role", "status");
+  const empty = element("p", "Nothing to show.", "empty");
+  const result = element("p", "Example failed to load.", "banner");
+  result.setAttribute("role", "status");
+  const retry = action("Retry example", () => {
+    result.textContent = "Example loaded.";
+  });
+  const demoSwitch = action("Show example details", () => {
+    const checked = demoSwitch.getAttribute("aria-checked") === "true";
+    demoSwitch.setAttribute("aria-checked", String(!checked));
+    empty.hidden = checked;
+  });
+  demoSwitch.setAttribute("role", "switch");
+  demoSwitch.setAttribute("aria-checked", "true");
+  card.append(element("h2", "Example states"), loading, empty, result, retry, demoSwitch);
+  return card;
+}

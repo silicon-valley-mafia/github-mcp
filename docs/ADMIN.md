@@ -1,5 +1,13 @@
 # Admin page guide
 
+## New admin page (/admin/next, in progress)
+
+Select **Try the new page** in classic admin, or open `/admin/next` while admin is enabled. Both pages share one session. At login, follow the configured passcode and master password mode. Choose System, Light or Dark on this device. Home, Agents, GitHub access, Commands and More link to their classic sections. **Stop** opens directions to Emergency stop; it does not stop anything itself. Use **Log out** in either page to close the shared session. Navigation between new sections stays on the current document, and browser Back and Forward work. Use classic to change server settings.
+
+Home shows a read-only Cloudflare daily quota snapshot if the Worker has one cached. A missing measurement is not zero. **Refresh** loads `/admin/api/status` on demand, which can contact GitHub. No background polling.
+
+The unlisted `/admin/next/more/components` gallery shows example inputs, chips, a review sheet, and Undo. Gallery interactions are local demos and never change server settings.
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 This file explains the admin web page (`/admin`) of the Worker (0.42.0): what each section shows, what each button
@@ -118,6 +126,10 @@ when an agent misbehaves and you are not sure which key it uses.
 - If you tick **on** for a stopped connection's row and Save, that connection is switched on again early.
 
 ## Usage
+
+**Cloudflare daily quota** on `/admin/usage` shows saver state (off, armed or active), the Worker request threshold and both alert levels. The 8 UTC days (today plus the previous 7) show each counter as a percentage of its daily limit, independent of the runner date filter. Scroll tables sideways on phones; expand the script breakdown for counts. A dash means missing data, not zero. Without analytics, check the Account Analytics:Read setup hint.
+
+Follow **Edit quota settings** to `/admin/server#cf-settings`. Choose **On**, **Off** or **Use repository variable** (`CF_QUOTA_SAVER`, default off). Explicit choices override the deployment. Set the Worker threshold (50–99%, default 90%) and info, warning levels (two increasing whole percentages from 1 to 100, default `50,80`). **Save quota settings** updates the existing settings document without changing repository variables or requiring a deploy.
 
 **Own page since Worker 0.35.0:** `/admin/usage` (tab **Usage statistics** at the top of the admin page; same login,
 so a logged-in browser goes straight in). Opening it loads the last 7 days once; the settings page no longer shows usage.
@@ -852,6 +864,7 @@ GitHub instead:
 | Endpoint | Does |
 |---|---|
 | `GET /admin/api/state` | connections (each row with `history`: earlier versions, newest first), login mode, listed tools, events |
+| `POST /admin/api/quota-settings` | Save `cf_quota_saver` (empty inherits), `cf_quota_saver_percent`, `cf_quota_alert_percents` together as strings. |
 | `GET /admin/api/status` | status line data, alerts, last hand-over, emergency-stop state |
 | `GET /admin/api/suggest` | choices for the list fields: `repos` (+ `repos_error`), `workflows`, `tokens`, `tools`, `branches`, `paths`, `api`; reads only (one GitHub call per 5 min) |
 | `POST /admin/api/test` | `{id, tool, args:{owner, repo, branch, path}, profile?}` -> `{allowed, effect, code, reason}`; writes nothing |
