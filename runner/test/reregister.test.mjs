@@ -21,6 +21,7 @@ RUNNER_KEY=k; WORKER_URL=https://w; RUN_ID=${runId}; HKEY=${hkey}; HANDED=${hand
 ${funcs}
 if replaced; then echo "REPLACED $NEW_RUN"; fi
 reregister_if_dropped
+if [ "$REG_CODE" = 200 ]; then reregister_if_dropped; fi
 echo "DROPPED=$DROPPED REREGISTERED=$REREGISTERED"
 `;
   const r = spawnSync("bash", ["-c", script], { env: { ...process.env, HEALTH: health, REG_CODE: String(regCode) }, encoding: "utf8" });
@@ -37,7 +38,8 @@ test("Worker shows no runner: register again; still this runner: nothing; anothe
   let out = run(JSON.stringify({ ok: true, runner: "sleeping", runner_run_id: null }));
   assert.match(out, /REGISTER\n/);
   assert.match(out, /registered again \(1 so far\)/);
-  assert.match(out, /DROPPED=1 REREGISTERED=1/);
+  assert.match(out, /DROPPED=0 REREGISTERED=1/);
+  assert.equal(out.match(/^REGISTER$/gm)?.length, 1, 'no repeat before the next health check');
   out = run(JSON.stringify({ ok: true, runner: "up", runner_run_id: "7" }));
   assert.doesNotMatch(out, /REGISTER\n/);
   assert.match(out, /DROPPED=0/);

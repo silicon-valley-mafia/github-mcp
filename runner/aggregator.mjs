@@ -1358,17 +1358,29 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
       msg = stripProtocolMeta(msg);
       const credential = typeof token === 'function' ? token(msg.params?.name) : token;
       if (session === undefined) await init(credential);
-      return dispatched(msg, () => post(msg, session, credential), async res => {
-      if (session && !isMutation(msg) && (res.status === 404 || res.status === 400)) {
-        await res.text().catch(() => {});
-        await init(credential);
-        res = await post(msg, session, credential);
-      }
-      if (res.status === 401 || res.status === 403) {
-        await res.text().catch(() => {});
-        throw new Error(`hosted GitHub MCP refused the token (HTTP ${res.status})`);
-      }
-      return readMcpReply(res, "hosted GitHub MCP");
+      const sentSession = session;
+      const refusal = text => ({jsonrpc:'2.0', id:msg.id, result:{isError:true,content:[{type:'text',text}]}});
+      return dispatched(msg, () => post(msg, sentSession, credential), async res => {
+        if (sentSession && (res.status === 404 || res.status === 400)) {
+          const detail = await res.text().catch(() => '');
+          // A delayed refusal must not wipe a newer successful handshake.
+          if (session === sentSession) session = undefined;
+          if (isMutation(msg)) {
+            if (/session(?:[ _-]?id)?["' :_-]*(?:is )?(?:not found|expired|invalid|missing|terminated)|(?:invalid|expired|unknown|missing) (?:mcp[- ])?session|^gone$/i.test(detail)) {
+              return refusal('Hosted session expired; nothing was sent again. Retry to establish a new session.');
+            }
+            return refusal(`Hosted GitHub MCP rejected the request (HTTP ${res.status}); session reset. Nothing was replayed. Check arguments before retrying.`);
+          }
+          if (session === undefined) await init(credential);
+          res = await post(msg, session, credential);
+        }
+        if (res.status === 401 || res.status === 403) {
+          await res.text().catch(() => {});
+          const text = `hosted GitHub MCP refused the token (HTTP ${res.status})`;
+          if (isMutation(msg)) return refusal(text);
+          throw new Error(text);
+        }
+        return readMcpReply(res, 'hosted GitHub MCP');
       });
     },
   };

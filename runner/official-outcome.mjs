@@ -1,5 +1,8 @@
 import { effectOf } from '../worker/src/profiles.js';
 
+// Bare numbers are commonly PR numbers, paths or source lines, not statuses.
+export const ambiguousTransport = /\b(?:HTTP(?:\/\d(?:\.\d)?)?|GitHub API|status(?: code)?)\s*[:=]?\s*(?:5\d\d|408)\b|https?:\/\/\S+: (?:5\d\d|408)\b|\b(?:5\d\d|408) (?:Bad Gateway|Service Unavailable|Gateway Timeout|Internal Server Error|Request Timeout)\b|\bterminated\b|socket hang up|unexpected EOF|ECONNRESET|ECONNABORTED|timed? ?out|reset by peer|transport error|outcome_unknown/i;
+
 export function isMutation(msg) {
   if (msg?.method !== 'tools/call') return false;
   try { return effectOf(msg.params.name, msg.params.arguments || {}) !== 'read'; }
@@ -16,7 +19,7 @@ export async function dispatched(msg, send, decode) {
   if (!isMutation(msg)) return decode(await send());
   try {
     const response = await send();
-    if (response.status >= 500 || response.status === 408) {
+    if ((response.status >= 500 && response.status < 600) || response.status === 408) {
       await response.body?.cancel?.();
       return unknownWrite(msg);
     }
@@ -28,7 +31,7 @@ export async function dispatched(msg, send, decode) {
     if (!reply.result || typeof reply.result !== 'object' || Array.isArray(reply.result) ||
         (!response.ok && response.ok !== undefined && !reply.result.isError) ||
         (!Array.isArray(reply.result.content) && !reply.result.structuredContent)) return unknownWrite(msg);
-    if (reply.result.isError && reply.result.content?.some(c => /\b5\d\d\b|\bterminated\b|socket hang up|unexpected EOF|ECONNRESET|timed? ?out/i.test(c?.text || ''))) {
+    if (reply.result.isError && reply.result.content?.some(c => ambiguousTransport.test(c?.text || ''))) {
       return {...reply,result:{...reply.result,_meta:{...reply.result._meta,outcome_unknown:true},
         content:[...reply.result.content,...unknownWrite(msg).result.content]}};
     }
