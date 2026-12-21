@@ -287,6 +287,7 @@ jobs:
           if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4.169.1 secret put ADMIN_MASTER_PASSWORD
           else node ../scripts/worker-inbox-secrets.mjs remove-admin; fi
       - name: Verify and install Cloudflare analytics
+        continue-on-error: true
         working-directory: worker
         env:
           CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
@@ -294,8 +295,14 @@ jobs:
         run: |
           # Only absence selects the fallback. Never retry a rejected dedicated token with broader access.
           if node ../scripts/cf-analytics-preflight.mjs; then
-            printf '%s' "$CF_ANALYTICS_ACCOUNT" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_ACCOUNT
-            printf '%s' "$CF_ANALYTICS_TOKEN" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_TOKEN
+            if ! printf '%s' "$CF_ANALYTICS_ACCOUNT" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_ACCOUNT; then
+              echo '::warning::Cloudflare analytics account upload failed. Skipping token upload and continuing deployment.'
+              exit 1
+            fi
+            if ! printf '%s' "$CF_ANALYTICS_TOKEN" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_TOKEN; then
+              echo '::warning::Cloudflare analytics token upload failed after the account was updated. Check both bindings. Continuing deployment.'
+              exit 1
+            fi
           else
             echo '::warning::Cloudflare analytics check failed. Verify Account Analytics:Read on the selected account and API availability. Skipping both analytics secrets; existing bindings are unchanged.'
           fi
