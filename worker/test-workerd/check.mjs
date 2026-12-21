@@ -14,6 +14,11 @@ const run = async (name) => {
   return r.json();
 };
 
+const quotaProbe=await (await fetch(base+'/quota-redirect',{signal:AbortSignal.timeout(10000)})).json();
+assert.equal(quotaProbe.rejected,true);
+assert.equal(quotaProbe.outcome,'failed');
+assert.equal(quotaProbe.analyticsRejected,true);
+assert.ok(quotaProbe.modes.length>=3 && quotaProbe.modes.every(m=>m==='manual'));
 const a = await run("probe-a");
 console.log(JSON.stringify(a));
 assert.equal(a.read.shadow_only, true, "read over RPC"); assert.equal(a.read.available, false, "fresh object: never a grant");
