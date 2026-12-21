@@ -156,3 +156,23 @@ export function demoStates() {
   card.append(element("h2", "Example states"), loading, empty, result, retry, demoSwitch);
   return card;
 }
+
+export function agentSheet(title){
+  const sheet=element("dialog");
+  sheet.setAttribute("aria-label",title);
+  sheet.append(element("h2",title));
+  sheet.onclose=()=>sheet.remove();
+  sheet.onkeydown=event=>{
+    if(event.key!=="Tab")return;
+    const nodes=[...sheet.querySelectorAll("button:enabled,input:enabled")].filter(node=>node.getClientRects().length);
+    const first=nodes[0];
+    const last=nodes.at(-1);
+    if(first&&document.activeElement===(event.shiftKey?first:last)){
+      event.preventDefault();
+      (event.shiftKey?last:first).focus();
+    }
+  };
+  document.body.append(sheet);
+  sheet.showModal();
+  return sheet;
+}

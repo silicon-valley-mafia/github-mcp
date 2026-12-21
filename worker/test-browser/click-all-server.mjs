@@ -24,6 +24,37 @@ export function storageLock() {
   }})};
 }
 
+export function commandsFixture(body) {
+  if (!body) return {cfg:{on:false,app:'fixture'},count:3,risks:{1:1,2:2},apps:['fixture'],
+    permissions:[{kind:'R',key:'issues',title:'Issues'}],
+    connections:[{id:'0000000000000001',label:'Example',tier:'read-only',full_app:'2 -delete-*'}]};
+  if (body.action === 'count') return {allowed:2,total:3,by_risk:{1:1,2:1},text:body.full_app};
+  if (body.action === 'find') return {total:2,shown:2,commands:[
+    {command:'list-issues',path:'/repos/{owner}/{repo}/issues',risk:1,method:'GET',permissions:['issues:read']},
+    {command:'fixture-write',path:'/fixture/{owner}',risk:4,method:'POST',permissions:['issues:write']}
+  ]};
+  if (body.action === 'schema') {
+    const write = body.command === 'fixture-write';
+    return {command:body.command,method:write?'POST':'GET',risk:write?4:1,risk_text:'fixture',
+      path:'/fixture/{owner}',path_params:['owner'],permissions:['issues:read'],works_with_installation_token:true,
+      fields:{query:[{name:'page',type:'integer'}],body:[{name:'active',type:'boolean'}]},
+      docs:'https://docs.github.com/en/rest'};
+  }
+  if (body.action === 'accounts') return {text:JSON.stringify({app:'fixture',accounts:[
+    {account:'example',missing_permissions:1,missing:['issues']}]})};
+  if (body.action === 'set') {
+    // Classic faSet reads the saved configuration before refreshing the catalog.
+    const current = commandsFixture().cfg;
+    const on = body.on === undefined ? current.on : body.on === true;
+    const app = body.app === undefined ? current.app : String(body.app || '');
+    return {ok:true,cfg:{on,app,at:'2026-01-01T00:00:00.000Z'},
+      note:on ? 'applies to the next call (the tool list follows within 60 s)'
+        : 'refused for every connection from the next call (the tool list follows within 60 s)'};
+  }
+  if (['run','graphql'].includes(body.action)) return {text:JSON.stringify({status:200,token:'CANARY_COMMAND',result:'CANARY_OTHER'})};
+  throw new Error('Unexpected command fixture action');
+}
+
 export function keysFixture() {
   return { ok:true, prefer_default:'mine', groups:{}, groups_text:'', internal_token:'',
     tokens:[{name:'sample', account:'fixture', use:'read', scope:['demo'], prefer:'default', hint:'CANARY_HIDDEN'},

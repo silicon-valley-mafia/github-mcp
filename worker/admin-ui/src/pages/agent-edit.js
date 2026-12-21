@@ -1,5 +1,6 @@
 import { request } from "../core/api.js";
-import { action, element, segments, chips, reviewBar, undoToast } from "../ui/components.js";
+import { drafts } from "../core/store.js";
+import { agentSheet, action, element, segments, chips, reviewBar, undoToast } from "../ui/components.js";
 
 // Keep the classic rf() field order, including strings for numeric text inputs.
 export function agentWire(row,values,build,historyAt){
@@ -43,26 +44,6 @@ export function agentOff(rows,build){
     if(!row.profile.enabled)throw new Error("Select enabled agents only.");
     return agentWire(row,{...agentValues(row),enabled:false},build);
   });
-}
-
-export function agentSheet(title){
-  const sheet=element("dialog");
-  sheet.setAttribute("aria-label",title);
-  sheet.append(element("h2",title));
-  sheet.onclose=()=>sheet.remove();
-  sheet.onkeydown=event=>{
-    if(event.key!=="Tab")return;
-    const nodes=[...sheet.querySelectorAll("button:enabled,input:enabled")].filter(node=>node.getClientRects().length);
-    const first=nodes[0];
-    const last=nodes.at(-1);
-    if(first&&document.activeElement===(event.shiftKey?first:last)){
-      event.preventDefault();
-      (event.shiftKey?last:first).focus();
-    }
-  };
-  document.body.append(sheet);
-  sheet.showModal();
-  return sheet;
 }
 
 function agentMessage(box){
@@ -122,7 +103,7 @@ async function agentSubmit(body,done,owner,status,stale){
 
 // The advisory endpoint applies the Worker normalizer and shared assessChange.
 // A bulk preview must round-trip every field except enabled without any drift.
-async function agentReview(bodies,done,bulk=false,fresh=false,stale,checked){
+export async function agentReview(bodies,done,bulk=false,fresh=false,stale,checked,policyOnly=false){
   const sheet=agentSheet("Review and save");
   const cancel=action("Cancel review",()=>sheet.close());
   sheet.append(cancel);
@@ -146,6 +127,8 @@ async function agentReview(bodies,done,bulk=false,fresh=false,stale,checked){
       }
       if(result.invalid)throw new Error("Check workflows, token names, App commands and idle days.");
       const keys=agentDelta(current,after);
+      if(policyOnly && keys.some(key=>key!=="full_app"))throw new Error("Unrelated settings changed. Reload first.");
+      if(policyOnly && Number(after.full_app?.max_risk)>=4)danger=true;
       if(bulk&&(keys.join()!=="enabled"||after.enabled!==false))throw new Error("Bulk can only switch agents off.");
       if(!keys.length)throw new Error("No changes to save.");
       sheet.append(element("h3",(after.label||"Agent")+" · "+body.id));
@@ -299,7 +282,9 @@ function agentValid(box,values,status){
 export function agentEdit(host,row,redraw){
   const sheet=agentSheet("Edit agent");
   let baseline=row;
-  let values=agentValues(row);
+  drafts.set(sheet,agentValues(row));
+  const values=drafts.get(sheet);
+  sheet.addEventListener("close",()=>drafts.delete(sheet),{once:true});
   function fields(){
     sheet.replaceChildren(element("h2","Edit "+row.id));
     const status=agentMessage(sheet);

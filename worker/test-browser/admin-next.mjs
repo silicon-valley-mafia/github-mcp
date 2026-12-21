@@ -3,13 +3,65 @@ import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
-import { startAdmin, CANARY, keysFixture } from './click-all-server.mjs';
+import { startAdmin, CANARY, keysFixture, commandsFixture } from './click-all-server.mjs';
 import { routes } from '../admin-ui/src/core/router.js';
 
 const sizes = [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080],[2560,1440]];
 const controls = 'button,a[href],input,select,textarea,[tabindex="0"]';
 const out = process.env.OUT_DIR || 'admin-next-report';
 const report = [];
+async function stubCatalog(page, bodies, classic=false) {
+  await page.route('**/admin/api/fullapp', route => {
+    const req = route.request();
+    const body = req.method() === 'POST' ? req.postDataJSON() : null;
+    if (body) {
+      const key = body.action+(body.dry_run === false ? '-confirmed' : '');
+      bodies.set(key,req.postDataBuffer());
+    }
+    const reply = commandsFixture(body);
+    // Classic displays raw result text. Exercise its serializers with benign replies only.
+    if (classic && ['run','graphql'].includes(body?.action)) reply.text = '{"status":200}';
+    return route.fulfill({json:reply});
+  });
+}
+async function classicCatalog(context, base) {
+  const classic = await context.newPage();
+  const bodies = new Map();
+  try {
+    classic.setDefaultTimeout(8000);
+    await stubCatalog(classic,bodies,true);
+    await classic.goto(base + '/admin/commands');
+    assert.equal(await classic.locator('#farisk').inputValue(),'5');
+    await classic.locator('[data-fcnt]').filter({hasText:'2 of 3 commands allowed'}).first().waitFor();
+    await classic.locator('#fawords').fill('/issues');
+    await classic.locator('#faperm').selectOption('issues');
+    await classic.locator('#fakind').selectOption('R');
+    await classic.locator('#farisk').selectOption('2');
+    await classic.locator('#fafind').click();
+    await classic.locator('#farows').getByText('list-issues',{exact:true}).waitFor();
+    await classic.locator('[data-fu="list-issues"]').click();
+    await classic.locator('[data-pp="owner"]').fill('example');
+    await classic.locator('[data-fqf="page"]').evaluate(node => node.closest('details').open = true);
+    await classic.locator('[data-fqf="page"]').fill('2');
+    await classic.locator('[data-fbf="active"]').selectOption('true');
+    await classic.locator('#faracc').fill('example');
+    await classic.locator('#farq').fill('{"limit":3}');
+    await classic.locator('#farb').fill('{"other":false}');
+    await classic.locator('#fadry').click();
+    await classic.locator('#farmsg').filter({hasText:'preview ready'}).waitFor();
+    await classic.locator('#fagq').evaluate(node => node.closest('details').open = true);
+    await classic.locator('#fagq').fill('query { viewer { login } }');
+    await classic.locator('#fagv').fill('{}');
+    await classic.locator('#faga').fill('example');
+    await classic.locator('#fagdry').click();
+    await classic.locator('#fagmsg').filter({hasText:'preview ready'}).waitFor();
+    await classic.locator('#faacc').click();
+    await classic.locator('#faaccmsg').filter({hasText:'approved installation'}).waitFor();
+    await classic.locator('#fasave').click();
+    await classic.locator('#famsg').filter({hasText:'App commands'}).waitFor();
+    return bodies;
+  } finally { await classic.close(); }
+}
 const connectFixture = {installations:[{id:'21',account:'publicorg',state:'pending',permissions:{contents:'read'}}],
   gone:[{id:'22',account:'former',state:'approved, not installed any more'}]};
 const fixturePem = 'BEGIN PRIVATE KEY fixture';
@@ -112,8 +164,13 @@ async function exercise(browser, width, height, colorScheme) {
     }
   }
   let api = 0;
+  const chunks = [];
+  const catalogBodies = new Map();
+  await stubCatalog(page,catalogBodies);
   page.on('pageerror', e => errors.push(e.name));
   page.on('request', req => {
+    const chunk = new URL(req.url()).pathname.match(/^\/admin\/assets\/(agents|keys|commands)\.[a-f0-9]{20}\.js$/);
+    if (chunk) chunks.push(chunk[1]);
     if (/^\/admin\/(api|next-data)\//.test(new URL(req.url()).pathname)) api++;
   });
   await page.addInitScript(() => {
@@ -164,12 +221,36 @@ async function exercise(browser, width, height, colorScheme) {
     assert.equal(github, 0);
     await scan(page);
     await screenshot('home');
+    await page.evaluate(() => {
+      const append = document.head.append.bind(document.head);
+      let first;
+      window.sharedChecks = [];
+      document.head.append = (...nodes) => {
+        for (const script of nodes) {
+          if (!script.shared) continue;
+          const store = script.shared.drafts;
+          first ||= store;
+          window.sharedChecks.push([script.src.split('/').pop().split('.')[0],store instanceof WeakMap && store === first]);
+        }
+        return append(...nodes);
+      };
+    });
+    assert.deepEqual(chunks, []);
+    await page.route('**/admin/assets/agents.*.js', r => r.abort(), {times:1});
     await page.evaluate(() => { window.phase6bMarker = true; });
     await click('nav a[href="/admin/next/agents"]');
     await page.waitForURL(root + '/agents');
     assert.ok(await page.evaluate(() => window.phase6bMarker), 'navigation reloaded the document');
     assert.equal(await page.locator('h1').textContent(),'Agents');
     assert.equal(await page.locator('h1').evaluate(el => el === document.activeElement),true);
+    await click(page.getByRole('button',{name:'Retry Agents',exact:true}));
+    await page.locator('input[name=agents]').waitFor();
+    assert.deepEqual(chunks,['agents','agents']);
+    await click('nav a[href="/admin/next/access"]');
+    await page.locator('.keys input[type=password]').waitFor();
+    assert.deepEqual(await page.evaluate(()=>window.sharedChecks),[['agents',true],['agents',true],['keys',true]]);
+    await page.goBack();
+    await page.locator('input[name=agents]').waitFor();
     await page.goBack();
     assert.equal(await page.locator('h1').textContent(),'Home');
     await page.goForward();
@@ -227,6 +308,7 @@ async function exercise(browser, width, height, colorScheme) {
       if (id === 'home') await page.locator('.metric strong >> nth=0').waitFor();
       if (id === 'agents') await page.locator('input[name=agents]').waitFor();
       if (id === 'access') await page.locator('.keys input[type=password]').waitFor();
+      if (id === 'commands') await page.getByText('2 of 3 commands allowed',{exact:true}).waitFor();
       await inventory();
       await tabWalk();
       await themes();
@@ -727,6 +809,100 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Tokens'));
         await checkKeys();
         await page.unroute('**/admin/api/tokens');
+      }
+      if (id === 'commands') {
+        const reference = await classicCatalog(context,server.base);
+        await click(button('Refresh levels'));
+        await page.getByText('2 of 3 commands allowed',{exact:true}).waitFor();
+        const control = name => page.locator(`main [name="${name}"]`);
+        const fillControl = async (name,value) => {
+          await click(control(name));
+          await control(name).fill(value);
+        };
+        assert.equal(await control('max_risk').inputValue(),'5');
+        await click(control('server-app'));
+        await click(control('server-access'));
+        await click(button('Check installations'));
+        await page.getByText('1 approved installations',{exact:true}).waitFor();
+        const setReply = page.waitForResponse(r=>r.url().endsWith('/admin/api/fullapp') && r.request().method()==='POST' && r.request().postDataJSON().action==='set');
+        await click(button('Save server access'));
+        await click(button('Confirm and continue'));
+        await setReply;
+        await page.getByText('2 of 3 commands allowed',{exact:true}).waitFor();
+        await click(button('Switch off now'));
+        await click(button('Cancel'));
+        const conn = '0000000000000001';
+        const profile = {label:'Example',tier:'read-only',enabled:true,full_app:{max_risk:2,allow:[],deny:['delete-*']}};
+        const detail = server.base+'/admin/api/connection?id='+conn;
+        const preview = server.base+'/admin/next-data/agent-review';
+        const save = server.base+'/admin/api/connection';
+        let saved;
+        await page.route(detail,r=>r.fulfill({json:{id:conn,profile}}));
+        await page.route(preview,r=>r.fulfill({json:{current:profile,after:{...profile,full_app:{...profile.full_app,max_risk:4}},
+          assessment:{level:'danger',items:[{level:'danger',text:'Wider fixture access'}]}}}));
+        await page.route(save,r=>{ saved=r.request().postDataJSON(); return r.fulfill({json:{ok:true}}); });
+        await click(control('level-'+conn));
+        await control('level-'+conn).selectOption('4');
+        await fillControl('rules-'+conn,'-delete-*');
+        await page.getByText('Draft: 2 of 3 commands allowed',{exact:true}).waitFor();
+        await click(button('Review level for '+conn));
+        await page.locator('dialog.agent-risk').getByText('Wider fixture access').waitFor();
+        assert.equal(saved,undefined);
+        await click(button('Save changes'));
+        await page.locator('dialog[open]').waitFor({state:'hidden'});
+        assert.equal(saved.profile.full_app,'4 -delete-*');
+        for (const path of [detail,preview,save]) await page.unroute(path);
+        await click('main input[name=find]');
+        await page.locator('main input[name=find]').fill('/issues');
+        for (const [name,value] of [['permission','issues'],['kind','R'],['max_risk','2']]) {
+          const field = page.locator(`main select[name="${name}"]`);
+          await click(field);
+          await field.selectOption(value);
+        }
+        await click(button('Find'));
+        await page.getByText('list-issues',{exact:true}).waitFor();
+        await scan(page);
+        await click(button('Use list-issues'));
+        for (const [name,value] of [['path.owner','example'],['query.page','2'],['rest-account','example'],['rest-query','{"limit":3}'],['rest-body','{"other":false}']]) await fillControl(name,value);
+        await click(control('body.active'));
+        await control('body.active').selectOption('true');
+        assert.ok(await button('Run list-issues').isDisabled());
+        await click(button('Dry run list-issues'));
+        await button('Run list-issues').waitFor();
+        await click(page.locator('main summary').filter({hasText:'View filtered JSON'}).first());
+        assert.ok(!(await page.content()).includes('CANARY_'));
+        await click(button('Run list-issues'));
+        await click(button('Cancel'));
+        await fillControl('rest-account','changed');
+        assert.ok(await button('Run list-issues').isDisabled());
+        await fillControl('graphql','query { viewer { login } }');
+        await fillControl('graphql-variables','{}');
+        await fillControl('graphql-account','example');
+        await click(button('Dry run GraphQL'));
+        await page.getByText(/Preview ready · Risk 2/).waitFor();
+        for (const key of ['count','find','schema','run','graphql','accounts','set']) {
+          assert.ok(reference.has(key));
+          assert.deepEqual(catalogBodies.get(key),reference.get(key));
+        }
+        await click(button('Use fixture-write'));
+        await page.locator('article').filter({hasText:'fixture-write'}).locator('[name="path.owner"]').fill('example');
+        await click(button('Dry run fixture-write'));
+        await click(button('Run fixture-write'));
+        await page.locator('dialog.agent-risk').waitFor();
+        assert.ok(!catalogBodies.has('run-confirmed'));
+        await click(button('Confirm and continue'));
+        await page.getByText('Request completed.',{exact:true}).waitFor();
+        assert.equal(JSON.parse(catalogBodies.get('run-confirmed')).dry_run,false);
+        await fillControl('graphql','mutation Fixture { synthetic }');
+        await click(button('Dry run GraphQL'));
+        await click(button('Run GraphQL'));
+        await page.locator('dialog.agent-risk').getByText(/Risk 5/).waitFor();
+        assert.ok(!catalogBodies.has('graphql-confirmed'));
+        await click(button('Confirm and continue'));
+        await page.locator('dialog[open]').waitFor({state:'hidden'});
+        await page.getByText('Request completed.',{exact:true}).nth(1).waitFor();
+        assert.ok(!(await page.content()).includes('CANARY_'));
+        assert.ok(chunks.includes('commands') && chunks.includes('keys'));
       }
       if (classic && id !== 'home' && id !== 'agents') {
         await click('main a');
