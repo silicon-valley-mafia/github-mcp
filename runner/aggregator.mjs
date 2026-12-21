@@ -1260,12 +1260,13 @@ export function makeTools({ gh, fetchImpl = fetch }) {
 }
 
 // ---------- MCP plumbing ----------
+import { dispatched, isMutation } from './official-outcome.mjs';
 import { callWithRefRetry } from "./ref-retry.mjs";
 async function callOfficial(gmsUrl, token, body) {
   body = stripProtocolMeta(body); // see stripProtocolMeta: modern clients' per-request protocol keys
   // #124: the tool name lets the token pool keep user-scoped tools (get_me, ...) on the primary token
   if (typeof token === "function") token = token(body && body.params && body.params.name);
-  const res = await fetch(gmsUrl, {
+  return dispatched(body, () => fetch(gmsUrl, {
     method: "POST",
     headers: {
       "content-type": "application/json", accept: "application/json, text/event-stream",
@@ -1273,17 +1274,7 @@ async function callOfficial(gmsUrl, token, body) {
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(110000),
-  });
-  const text = await res.text();
-  const ct = res.headers.get("content-type") || "";
-  if (ct.includes("text/event-stream")) {
-    const datas = text.split(/\r?\n/).filter((l) => l.startsWith("data:")).map((l) => l.slice(5).trim()).filter(Boolean);
-    for (let i = datas.length - 1; i >= 0; i--) {
-      try { const m = JSON.parse(datas[i]); if (m && (m.result !== undefined || m.error !== undefined)) return m; } catch {}
-    }
-    throw new Error(`official server: no result in event stream (HTTP ${res.status})`);
-  }
-  try { return JSON.parse(text); } catch { throw new Error(`official server: HTTP ${res.status}`); }
+  }), res => readMcpReply(res, 'official server'));
 }
 
 // One MCP reply from a fetch Response (JSON or event stream).
@@ -1354,17 +1345,20 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
     const res = await post({ jsonrpc: "2.0", id: "init", method: "initialize",
       params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "custom-github-mcp", version: VERSION } } });
     if (!res.ok) { await res.text().catch(() => {}); throw new Error(`hosted GitHub MCP: initialize HTTP ${res.status}`); }
-    session = res.headers.get("mcp-session-id") || null;
-    await readMcpReply(res, "hosted GitHub MCP");
-    const n = await post({ jsonrpc: "2.0", method: "notifications/initialized" }, session);
+    const sid = res.headers.get('mcp-session-id') || null;
+    const hello = await readMcpReply(res, 'hosted GitHub MCP');
+    if (!hello?.result || hello.error) throw Error('hosted GitHub MCP: initialize refused');
+    const n = await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid);
     await n.text().catch(() => {});
+    if (!n.ok) throw Error('hosted GitHub MCP: initialized notification refused');
+    session = sid;
   }
   return {
     async call(msg) {
       msg = stripProtocolMeta(msg);
       if (session === undefined) await init();
-      let res = await post(msg, session);
-      if (session && (res.status === 404 || res.status === 400)) { // session expired: start a new one once
+      return dispatched(msg, () => post(msg, session), async res => {
+      if (session && !isMutation(msg) && (res.status === 404 || res.status === 400)) {
         await res.text().catch(() => {});
         await init();
         res = await post(msg, session);
@@ -1374,6 +1368,7 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
         throw new Error(`hosted GitHub MCP refused the token (HTTP ${res.status})`);
       }
       return readMcpReply(res, "hosted GitHub MCP");
+      });
     },
   };
 }

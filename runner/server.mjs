@@ -18,6 +18,8 @@ import { withTokenChoice } from "./token-choice.mjs";
 import { refRetryStats, refRetryTries } from "./ref-retry.mjs";
 import { makeUnsignedOfficialWrites } from "./commit-signing.mjs";
 import { setBigBlobPusher, makeGitBlobPusher } from "./big-blobs.mjs";
+import { dispatched } from './official-outcome.mjs';
+import { officialHealth } from './official-health.mjs';
 import { makeNotFoundExplainer, makeMergeChecker, CUSTOM_TOOLS, makeGh, makeRemote, makeTools, createHandler, commitChanges, argStats, makeOfficialWriteGuard, officialGuardStats, ghRetryStats, ghReadRetries, stripProtocolMeta } from "./aggregator.mjs";
 import { EXTRA_TOOLS, makeExtraTools } from "./extra-tools.mjs";
 import { FILE_TOOLS, makeFileTools } from "./file-tools.mjs";
@@ -326,12 +328,12 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
     body = stripProtocolMeta(body);
     // #124: the tool name lets the token pool keep user-scoped tools (get_me, ...) on the primary token
     if (typeof token === "function") token = token(body && body.params && body.params.name);
-    const res = await fetchImpl(gmsUrl, {
+    return dispatched(body, () => fetchImpl(gmsUrl, {
       method: "POST",
       headers: { "content-type": "application/json", accept: "application/json, text/event-stream",
         authorization: "Bearer " + token, "mcp-protocol-version": "2025-06-18" },
       body: JSON.stringify(body), signal: AbortSignal.timeout(110000),
-    });
+    }), async res => {
     const text = await res.text();
     let m = null;
     if ((res.headers.get("content-type") || "").includes("text/event-stream")) {
@@ -345,6 +347,7 @@ function makeCallOfficialOnce(fetchImpl = fetch) {
       throw new Error(`official server tools/list failed: ${String((m && m.error && m.error.message) || "no tool list").slice(0, 200)}`);
     }
     return m;
+    });
   };
 }
 
