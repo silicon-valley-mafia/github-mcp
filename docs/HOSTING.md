@@ -1,5 +1,10 @@
 # Hosting it yourself (HTTP mode)
 
+### Official backend health and shutdown
+
+The Actions runner checks the official binary PID separately from Node. Every 20 seconds a local `tools/list` probe has a 5-second timeout. `/status` exposes `official_health` with `degraded`, `failures`, `probes` and `restart_requests`. A dead PID or 3 consecutive failed probes triggers independent binary recovery with the last working feature flags, up to 5 restarts per run. Recovery refreshes local discovery without re-registering, replaying calls, or polling the Worker. A confirmed registration recovery clears the dropped flag.
+
+Background URL jobs contribute to `in_flight` until cleanup. Handover uses the existing 30-second grace and 24 drain checks spaced 5 seconds apart. The final signal drain shares `AUDIT_SHUTDOWN_MS` (default 20,000 ms); cancellation can impose a shorter external deadline. Inspect the destination for any unresolved saves.
 ### Runner registration limits
 
 `POST /runner/register` authenticates the runner key first. Quick Tunnel and VPC registrations require a JSON object measured on the incoming stream. The Worker environment variable `RUNNER_REGISTER_MAX_BYTES` defaults to 4,194,304 bytes (4 MiB). Set 1–16,777,216 bytes; invalid values use the default. Keep at least twice the measured schema payload available. `run_id` is required: send 1–20 decimal digits as a string; nonnegative safe JSON integers are also accepted. If supplied, `tools` must be an array of at most 512 objects with unique names matching `[A-Za-z0-9_.-]{1,128}`. Oversize bodies return HTTP 413; malformed registrations return HTTP 400 before route testing or state changes. For a Quick Tunnel only, `run.sh` can also send the literal `local` when outside Actions. VPC always requires a numeric ID. Registration is independent of `MCP_MAX_BODY_MB`.

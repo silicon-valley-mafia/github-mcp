@@ -81,7 +81,7 @@ stop_server() {
   # Cancelled from GitHub: ~7.5 s from SIGINT to SIGTERM, then a hard kill. Keep inside that.
   [ "$CANCELLED" = 1 ] && limit=4
   for i in $(seq 1 "$limit"); do kill -0 "$AGG_PID" 2>/dev/null || return 0; sleep 1; done
-  log "runner server still busy after ${limit}s; stopping it"
+  log "runner server still busy after ${limit}s; unresolved writes have unknown outcomes; verify before retrying"
   kill -KILL "$AGG_PID" 2>/dev/null
 }
 cleanup() {
@@ -129,7 +129,8 @@ log "tools ready (github-mcp-server ${GMS_VER}, cloudflared ${CF_VER})"
 #    instead of opening an MCP Apps form (feature mcp_apps_disable_form_deferral); if this server version rejects
 #    the flag, start without it.
 export GITHUB_TOOLSETS="${GMS_TOOLSETS:-all}"
-export GMS_WATCH_DIR=$(mktemp -d) || die "cannot prepare official supervisor"
+GMS_WATCH_DIR=$(mktemp -d) || die "cannot prepare official supervisor"
+export GMS_WATCH_DIR
 [ -d "$GMS_WATCH_DIR" ] || die "cannot prepare official supervisor"
 gms_up() { for i in $(seq 1 30); do [ "$(curl -s --max-time 2 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$GMS_PORT/" || true)" != "000" ] && return 0; sleep 1; done; return 1; }
 # #83 item 33: also ifc_labels (result._meta.ifc integrity/confidentiality labels) unless IFC_LABELS=off.
@@ -169,7 +170,7 @@ watch_gms() {
   if kill -0 "$GMS_PID" 2>/dev/null; then
     kill -TERM "$GMS_PID" 2>/dev/null || true
     sleep 2
-    kill -KILL "$GMS_PID" 2>/dev/null || true
+    if jobs -pr | grep -Fxq "$GMS_PID"; then kill -KILL "$GMS_PID" 2>/dev/null || true; fi
   fi
   wait "$GMS_PID" 2>/dev/null || true
   [ "$GMS_RESTARTS" -lt 5 ] || return 1
