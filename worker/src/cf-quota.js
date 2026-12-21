@@ -1,3 +1,4 @@
+import {inspectDO} from './cf-schema.js';
 // No KV, no caller-supplied endpoints, no raw upstream errors in reports.
 export const limits = Object.freeze({workers:100000, reads:100000, writes:1000, deletes:1000, lists:1000, objects:100000, rowsRead:5000000, rowsWritten:100000});
 const labels = {workers:'Worker requests',reads:'KV reads',writes:'KV writes',deletes:'KV deletes',lists:'KV lists',objects:'Durable Object requests',rowsRead:'SQLite rows read',rowsWritten:'SQLite rows written'};
@@ -13,9 +14,9 @@ const sets={
   sql:['durableObjectsPeriodicGroups','rowsRead rowsWritten',['rowsRead','rowsWritten']]
 };
 const actions=new Map(Object.entries({read:'reads',get:'reads',getwithmetadata:'reads',write:'writes',put:'writes',delete:'deletes',list:'lists'}));
-export function summarize(kind, rows, day) {
+export function summarize(kind, rows, day, keys=sets[kind][2]) {
   if (!Array.isArray(rows) || rows.length>=1000) return false;
-  const keys=sets[kind][2], totals=Object.fromEntries(keys.map(k=>[k,0])), scripts=new Map();
+  const totals=Object.fromEntries(keys.map(k=>[k,0])), scripts=new Map();
   for(const row of rows) {
     const dim=row?.dimensions || {}, name=dim.scriptName;
     const target=kind==='kv' ? [actions.get(String(dim.actionType).toLowerCase())] : keys;
@@ -42,31 +43,51 @@ export function summarize(kind, rows, day) {
 
 // One dataset per request: an unsupported dimension cannot erase other metrics.
 // Account-wide totals are never prorated among scripts. Each window is <=24h.
-async function query(env,send,kind,start,end,byScript) {
+async function query(env,send,kind,start,end,byScript,shape) {
   const [table,fields]=sets[kind];
   const dims=[kind==='kv'?'actionType':'',byScript?'scriptName':''].filter(Boolean).join(' ');
-  const query=`query FreeQuota($account:string!,$from:Time!,$to:Time!){ viewer { accounts(filter:{accountTag:$account}) { sample:${table}(limit:1000,filter:{datetime_geq:$from,datetime_lt:$to}) { ${dims?'dimensions { '+dims+' }':''} sum { ${fields} } } } } }`;
-  const variables={account:env.CF_ANALYTICS_ACCOUNT,from:iso(start).replace('.000Z','Z'),to:iso(end).replace(/\.\d+Z$/,'Z')};
+  const [lo,hi]=shape?.range || ['datetime_geq','datetime_lt'];
+  const scalar=shape?.scalar||'Time';
+  const query=`query FreeQuota($account:string!,$from:${scalar}!,$to:${scalar}!){ viewer { accounts(filter:{accountTag:$account}) { sample:${table}(limit:1000,filter:{${lo}:$from,${hi}:$to}) { ${dims?'dimensions { '+dims+' }':''} sum { ${shape?.sums.join(' ')||fields} } } } } }`;
+  const stamp=t=>iso(t).replace(/\.\d+Z$/,'Z');
+  const variables={account:env.CF_ANALYTICS_ACCOUNT,from:lo.startsWith('date_')?date(start-(lo==='date_gt'?DAY:0)):stamp(start),to:hi.startsWith('date_')?date(start):stamp(end-(hi==='datetime_leq'?1000:0))};
+  const data=await graph(env,send,query,variables);
+  if(data?.viewer?.accounts?.length===0) throw Error(permission);
+  return data?.viewer?.accounts?.[0]?.sample;
+}
+async function graph(env,send,query,variables={}) {
   const r=await send('https://api.cloudflare.com/client/v4/graphql',{method:'POST',redirect:'error',signal:AbortSignal.timeout(6000),headers:{authorization:'Bearer '+env.CF_ANALYTICS_TOKEN,'content-type':'application/json'},body:JSON.stringify({query,variables})});
   if([401,403].includes(r.status)) throw Error(permission);
   const result=await r.json();
   if(result?.errors?.some(x=>/forbidden|not authori[sz]ed|permission|access denied|does not have access/i.test(x.message))) throw Error(permission);
+  if(result?.errors?.some(x=>/unknown field|cannot query field|unknown argument|not supported|introspection.*disabled/i.test(x.message))) throw Error('unsupported');
   if(!r.ok||result?.errors?.length) throw Error(unavailable);
-  if(result?.data?.viewer?.accounts?.length===0) throw Error(permission);
-  return result?.data?.viewer?.accounts?.[0]?.sample;
+  return result.data;
 }
-export async function collectDay(env,send,start,end) {
-  const day={date:date(start),at:end,used:{},scripts:[],accountOnly:[]};
+async function discover(env,send) {
+  try {return await inspectDO(query=>graph(env,send,query));}
+  catch(e) {return {objects:null,sql:null,problem:e.message===permission?permission:e.message==='unsupported'?null:unavailable};}
+}
+export async function collectDay(env,send,start,end,schema) {
+  schema ??= await discover(env,send);
+  const day={date:date(start),at:end,used:{},scripts:[],accountOnly:[],unsupported:[]};
+  if(schema.problem)day.error=schema.problem;
   for(const kind of Object.keys(sets)) {
-    for(const byScript of [true,false]) {
+    const shape=schema[kind];
+    const keys=sets[kind][2];
+    if(shape===null) {if(!schema.problem)day.unsupported.push(...keys);continue;}
+    const wanted=kind==='sql'?shape.sums:keys;
+    day.unsupported.push(...keys.filter(k=>!wanted.includes(k)));
+    for(const byScript of (kind==='kv'||shape?.script===false?[false]:[true,false])) {
       try {
-        const rows=await query(env,send,kind,start,end,byScript);
-        if(!summarize(kind,rows,day)) throw Error(unavailable);
+        const rows=await query(env,send,kind,start,end,byScript,shape);
+        if(!summarize(kind,rows,day,wanted)) throw Error(unavailable);
         if(!byScript) day.accountOnly.push(kind);
         break;
       } catch(e) {
         if(e.message===permission) {day.error=permission; if(kind==='workers') return day; break;}
-        if(!byScript) day.error ||= unavailable;
+        if(!byScript && e.message==='unsupported') day.unsupported.push(...wanted);
+        else if(!byScript) day.error ||= unavailable;
       }
     }
   }
@@ -82,7 +103,7 @@ export function quotaView(snapshot,enabled=false,now=Date.now()) {
     const percent=used===null?null:used*100/limit;
     const threshold=percent>=80?80:percent>=50?50:0;
     if(threshold) alerts.push({level:threshold===80?'warn':'info',text:`Cloudflare Free: ${labels[key]} reached ${threshold}% (${used} of ${limit} today, UTC).`});
-    return {key,label:labels[key],limit,used,percent,projected:used!==null&&elapsed>0?Math.ceil(used*DAY/elapsed):null};
+    return {key,label:labels[key],state:day?.unsupported?.includes(key)?'unsupported':used===null?'unknown':'measured',limit,used,percent,projected:used!==null&&elapsed>0?Math.ceil(used*DAY/elapsed):null};
   });
   const saver=enabled && fresh && Number.isFinite(day.used?.workers) && day.used.workers>=90000;
   return {today,at:day?.at,rows,alerts,saver,enabled,days:snapshot?.days||[],error:snapshot?.error||day?.error||(!fresh?'Waiting for a fresh UTC snapshot.':null)};
@@ -149,7 +170,8 @@ export async function quotaTick(env,net,now=Date.now()) {
   const target=await file(env,net.fetch,now);
   const prior=target.data?.days||[];
   if(prior[0]?.at>=now-600000) return;
-  const current=await collectDay(env,send,start,now);
+  const schema=await discover(env,send);
+  const current=await collectDay(env,send,start,now,schema);
   if(current.error && prior[0]?.date===current.date && Object.keys(current.used).length===0) {
     const failed={days:prior,error:current.error};
     remember(env,now,failed); console.warn(current.error);
@@ -160,9 +182,11 @@ export async function quotaTick(env,net,now=Date.now()) {
   const missing=Array.from({length:7},(_,i)=>date(start-(i+1)*DAY)).some(d=>!prior.some(p=>p.date===d));
   for(let i=1;i<=7;i++) {
     const from=start-i*DAY, old=prior.find(d=>d.date===date(from));
-    if(old && (!old.error || missing)) { days.push(old); continue; }
+    if(old && (!old.error || missing || (old.attempts||1)>=3)) { days.push(old); continue; }
     if(net.left()<14||current.error===permission) {if(old)days.push(old); continue;}
-    days.push(await collectDay(env,send,from,from+DAY));
+    const historical=await collectDay(env,send,from,from+DAY,schema);
+    historical.attempts=(old?.attempts||0)+1;
+    days.push(historical);
   }
   if(!(net.left()>4)) return;
   const data={days};
