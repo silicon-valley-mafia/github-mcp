@@ -1,3 +1,4 @@
+import { seedQuota } from './home-fixture.mjs';
 import assert from 'node:assert/strict';
 import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -41,6 +42,7 @@ async function scan(page) {
 
 async function exercise(browser, width, height, colorScheme) {
   const server = await startAdmin();
+  await seedQuota(server.env);
   const page = await browser.newPage({ viewport: {width,height}, colorScheme });
   page.setDefaultTimeout(8000);
   const errors = [], seen = new Set(), clicked = new Set();
@@ -49,7 +51,7 @@ async function exercise(browser, width, height, colorScheme) {
     for (const el of await page.locator(controls).all()) if (await el.isVisible()) seen.add(await el.evaluate(key));
   };
   const click = async selector => {
-    const el = page.locator(selector);
+    const el = typeof selector === 'string' ? page.locator(selector) : selector;
     const name = await el.evaluate(key);
     await el.click();
     clicked.add(name);
@@ -112,7 +114,10 @@ async function exercise(browser, width, height, colorScheme) {
     const shell = page.waitForResponse(r => r.url() === root && r.request().isNavigationRequest());
     await signIn();
     const shellBytes = (await (await shell).body()).length;
-    await page.locator('.card button:enabled:not([role])').waitFor();
+    await page.locator('.metric strong >> nth=0').waitFor();
+    assert.equal(await page.locator('.metric strong').first().textContent(),'91000');
+    assert.equal(await page.locator('.tiles a').count(),4);
+    assert.ok(await page.locator('.inbox a').count());
     const firstViewApiCalls = api;
     const github = server.outbound.slice(before).filter(line => /github\.com/i.test(line)).length;
     console.log({width,height,colorScheme,loginBytes,shellBytes,api,github});
@@ -135,7 +140,7 @@ async function exercise(browser, width, height, colorScheme) {
       const current = root + '/' + id;
       await page.goto(current);
       assert.equal(await page.locator('h1').textContent(), label);
-      if (id === 'home') await page.locator('.card button:enabled:not([role])').waitFor();
+      if (id === 'home') await page.locator('.metric strong >> nth=0').waitFor();
       await inventory();
       await tabWalk();
       await themes();
@@ -148,30 +153,97 @@ async function exercise(browser, width, height, colorScheme) {
           await page.waitForURL(current);
         }
       }
-      await click(stop);
-      await inventory();
+      const openStop = async () => {
+        await click(stop);
+        await page.locator(`${stopSheet} input[name=commands]`).waitFor();
+      };
+      const button = text => page.getByRole('button',{name:text,exact:true});
+      await openStop();
       await scan(page);
-      for (const selector of [`${stopSheet} a`, `${stopSheet} button`]) {
-        await page.keyboard.press('Tab');
-        assert.ok(await page.locator(selector).evaluate(el => el === document.activeElement));
-      }
+      await page.keyboard.press('Shift+Tab');
+      assert.ok(await button('Stop now').evaluate(el => el === document.activeElement));
+      await page.keyboard.press('Tab');
+      assert.ok(await button('Cancel').evaluate(el => el === document.activeElement));
       await page.keyboard.press('Escape');
-      await page.locator(stopSheet).waitFor({state:'hidden'});
+      await page.locator(stopSheet).waitFor({state:'detached'});
       assert.ok(await page.locator(stop).evaluate(el => el === document.activeElement));
-      await click(stop);
-      await click(`${stopSheet} button`);
+      await openStop();
+      await click(button('Cancel'));
+      await page.locator(stopSheet).waitFor({state:'detached'});
       if (id === 'home') {
         await click('[role=switch]');
-        assert.equal(await page.locator('[role=switch]').getAttribute('aria-checked'), 'false');
+        assert.equal(await page.locator('[role=switch]').getAttribute('aria-checked'),'false');
         await click('[role=switch]');
-        await page.route('**/admin/api/status', r => r.fulfill({status:503,body:'unavailable'}), {times:1});
-        await click('.card button:not([role])');
-        await page.getByText('Retry', {exact:true}).waitFor();
+        await page.route('**/admin/api/home', r => r.fulfill({status:503,body:'unavailable'}), {times:1});
+        await click(button('Refresh'));
+        await button('Retry').waitFor();
         await inventory();
         await scan(page);
-        await click('.card button:not([role])');
-        await page.locator('.metric').first().waitFor();
+        await click(button('Retry'));
+        await page.locator('.metric strong').first().waitFor();
+        // Follow each actual link, including repeated destinations in separate alerts.
+        for (const selector of ['.tiles a','.inbox a','a:text-is("Edit quota settings")']) {
+          const links = page.locator(selector);
+          const count = await links.count();
+          assert.ok(count);
+          for (let i=0;i<count;i++) {
+            const anchor = links.nth(i);
+            const href = await anchor.getAttribute('href');
+            assert.match(href,/^\/admin(?:\/|$)/);
+            await click(anchor);
+            await page.waitForURL(server.base + href);
+            await page.goto(current);
+            await page.locator('.metric strong').first().waitFor();
+          }
+        }
+        const submit = async name => {
+          const loaded = page.waitForEvent('domcontentloaded');
+          await click(button(name));
+          await loaded;
+          await page.locator('.metric strong').first().waitFor();
+        };
+        await openStop();
+        await inventory();
+        await click('dialog input[name=commands]');
+        await click('dialog input[name=code]');
+        await click(button('Save scope'));
+        await page.getByText('Scope saved.',{exact:true}).waitFor();
+        await submit('Stop now');
+        assert.equal(server.stored().code_guard.lock,true);
+        const original = server.stored().paused.ids;
+        assert.ok(original.length >= 2);
+        server.env.MCP_KEY += ',new-browser-fixture';
+        await openStop();
+        await inventory();
+        await submit('Stop again');
+        const remembered = server.stored().paused.ids;
+        assert.equal(remembered.length,original.length+1);
+        await openStop();
+        await inventory();
         await scan(page);
+        for (const [i,key] of remembered.entries()) {
+          const selector = `dialog input[name="${key}"]`;
+          await click(selector);
+          if (i) await click(selector);
+        }
+        await submit('Resume');
+        assert.ok(!server.stored().paused);
+        for (const [i,key] of remembered.entries()) assert.equal(server.stored().connections[key].enabled,i!==0);
+        await click(button('Session'));
+        await page.locator('#minutes').waitFor();
+        await inventory();
+        await scan(page);
+        await click('dialog a');
+        assert.ok(await page.locator('#minutes').evaluate(el => el === document.activeElement));
+        await click('#minutes');
+        await page.fill('#minutes','45');
+        await click(button('Save length'));
+        await page.getByText('Saved for new logins and renewals.').waitFor();
+        await click(button('Stay logged in'));
+        await page.getByText('Session renewed.').waitFor();
+        assert.match(await page.locator('dialog strong').textContent(),/Time left: 4[45]:/);
+        await click(button('Cancel'));
+        await page.locator('dialog').waitFor({state:'detached'});
       }
       if (id === 'more/components') {
         const control = label => `button:text-is("${label}")`;
@@ -197,31 +269,33 @@ async function exercise(browser, width, height, colorScheme) {
         await scan(page);
         await screenshot('components');
       }
-      await click(stop);
-      await click(`${stopSheet} a`);
-      await page.waitForURL(server.base + '/admin#stop');
-      await page.locator('#stop').waitFor({state:'attached'});
-      await page.goto(current);
-      if (classic) {
+      if (classic && id !== 'home') {
         await click('main a');
         await page.waitForURL(server.base + classic);
         await page.goto(current);
       }
       await page.route('**/admin/logout', r => r.fulfill({status:503,body:'unavailable'}), {times:1});
-      await click('header button:not(.danger)');
-      await page.getByText('Could not log out. Try again.', {exact:true}).waitFor();
+      await click(button('Session'));
+      await click(button('Log out'));
+      await page.getByText('Outcome unknown. Check Home before repeating.',{exact:true}).waitFor();
+      await click(button('Cancel'));
     }
     await page.goto(root + '/home');
-    await page.locator('.card button:enabled:not([role])').waitFor();
+    await page.locator('.metric strong >> nth=0').waitFor();
     const admin = JSON.parse(server.m.get('admin'));
     for (const session of admin.sessions) session.exp = Date.now() - 1;
     server.m.set('admin', JSON.stringify(admin));
-    await click('.card button:not([role])');
+    await click('button:text-is("Refresh")');
     await page.locator('form').waitFor();
     await scan(page);
     await signIn();
     await page.locator('header button:not(.danger)').waitFor();
     await click('header button:not(.danger)');
+    await click('dialog button:text-is("Log out")');
+    await page.locator('form').waitFor();
+    await signIn();
+    await click('header button:not(.danger)');
+    await click('dialog button:text-is("Log out everywhere")');
     await page.locator('form').waitFor();
     const afterLogout = await page.request.get(server.base + '/admin/next-data/quota');
     assert.equal(afterLogout.status(),401);
