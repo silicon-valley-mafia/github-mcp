@@ -22,11 +22,33 @@ test('all Free thresholds, projection, opt-in and UTC reset',()=>{
   const reset=quotaView(high,true,now+43200000);
   assert.equal(reset.rows[0].used,null);assert.equal(reset.saver,false);assert.deepEqual(reset.alerts,[]);
 });
+function schemaResponse(query,omit=false) {
+  const field=(name,type)=>({name,type:{name:type}});
+  const table=(name,type)=>({...field(name,type),args:[field('filter','Filter')]});
+  const types={Viewer:{fields:[field('accounts','Account')]},Account:{fields:omit?[]:[table('durableObjectsInvocationsAdaptiveGroups','Inv'),table('durableObjectsPeriodicGroups','Periodic')]},
+    Filter:{inputFields:[field('datetime_geq','Time'),field('datetime_lt','Time')]},
+    Inv:{fields:[field('sum','InvSum'),field('dimensions','Dims')]},Periodic:{fields:[field('sum','SqlSum'),field('dimensions','Dims')]},
+    InvSum:{fields:[field('requests','Int')]},SqlSum:{fields:[field('rowsRead','Int'),field('rowsWritten','Int')]},Dims:{fields:[field('scriptName','String')]}};
+  if(query.includes('__schema'))return Response.json({data:{__schema:{queryType:{fields:[field('viewer','Viewer')]}}}});
+  return Response.json({data:Object.fromEntries([...query.matchAll(/(t\d+):__type\(name:"(\w+)"\)/g)].map(([,key,name])=>[key,types[name]]))});
+}
+test('missing DO datasets are terminal unsupported, not a failed date',async()=>{
+  const d=await collectDay(env,async(url,init)=>{
+    const {query}=JSON.parse(init.body);
+    if(query.includes('__'))return schemaResponse(query,true);
+    assert.doesNotMatch(query,/durableObjects/);
+    return analytics(url,init);
+  },start,now);
+  assert.deepEqual(d.unsupported,['objects','rowsRead','rowsWritten']);
+  assert.equal(d.error,undefined);
+  assert.equal(quotaView({days:[d]},false,now).rows.at(-1).state,'unsupported');
+});
 const sample=rows=>Response.json({data:{viewer:{accounts:[{sample:rows}]}}});
 async function analytics(url,init) {
   assert.equal(url,'https://api.cloudflare.com/client/v4/graphql');
   assert.equal(init.headers.authorization,'Bearer fixture-cf');
   const {query,variables}=JSON.parse(init.body);
+  if(query.includes('__schema')||query.includes('__type('))return schemaResponse(query);
   assert.equal(variables.from.slice(11),'00:00:00Z');
   assert.ok(Date.parse(variables.to)-Date.parse(variables.from)<=86400000);
   if(query.includes('kvOperationsAdaptiveGroups')) {

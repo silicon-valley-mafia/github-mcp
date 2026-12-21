@@ -1722,7 +1722,7 @@ function showQuota(q){
   const fmt=n=>Number.isFinite(n)?n.toLocaleString('en-US'):'—';
   const stamp=q.at?'Measured '+new Date(q.at).toISOString():'No measurement yet';
   const state=q.saver?'Saver active':q.enabled?'Saver armed at 90% of Worker requests':'Saver off';
-  const rows=q.rows.map(r=>'<tr><td>'+esc(r.label)+'</td><td><progress max="100" value="'+Math.min(100,r.percent||0)+'"></progress> '+(r.percent==null?'unknown':r.percent.toFixed(2)+'%')+'</td><td>'+fmt(r.used)+' / '+fmt(r.limit)+'</td><td>'+fmt(r.projected)+'</td></tr>').join('');
+  const rows=q.rows.map(r=>'<tr><td>'+esc(r.label)+'</td><td><progress max="100" value="'+Math.min(100,r.percent||0)+'"></progress> '+(r.percent==null?(r.state==='unsupported'?'unsupported':'unknown'):r.percent.toFixed(2)+'%')+'</td><td>'+fmt(r.used)+' / '+fmt(r.limit)+'</td><td>'+fmt(r.projected)+'</td></tr>').join('');
   const history=q.days.map(day=>{
     const line=(label,counts)=>'<tr><td>'+esc(label)+'</td>'+q.rows.map(r=>'<td>'+fmt(counts?.[r.key])+'</td>').join('')+'</tr>';
     return line(day.date+' · account',day.used)+(day.scripts||[]).map(x=>line(x.name,x.used)).join('');
