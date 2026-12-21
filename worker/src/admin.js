@@ -347,13 +347,23 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
-  if (env.AUTH_GUARD) await recentSettings(env,doc).catch(()=>{});
+  let publishError;
+  if (env.AUTH_GUARD) {
+    try {
+      const receipt = await recentSettings(env,doc);
+      if (receipt?.ok !== true) throw Error('Missing runtime settings receipt');
+    } catch {
+      publishError = 'Settings saved to KV, but publishing runtime settings failed. Runner hints may be outdated. Retry Save shortly.';
+      console.error(publishError);
+    }
+  }
   const s = await env.STATE.get("admin", "json");
   if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
   const changed = canon(out) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
-  return { applied: out, updated_at: doc.updated_at, snapshot };
+  return { applied: out, updated_at: doc.updated_at, snapshot,
+    ...(publishError ? {error:publishError, saved:true} : {}) };
 }
 
 // The repo variable is the source of truth for every setting (worker-settings.yml and each deploy re-send it), so an
@@ -916,6 +926,7 @@ async function handleAdminLocked(request, env, path, deps) {
     if (!keys.every(k => typeof postBody?.[k] === 'string') || Object.keys(postBody).length !== keys.length)
       return j({error:'Expected saver, saver percent and alert percents.'}, 400);
     const result = await applySettings(env, postBody, 'admin page', deps.onSettings, {quotaOnly:true});
+    if (result.saved && result.error) return j({error:result.error,saved:true,snapshot:result.snapshot},503);
     return result.error ? j({error:result.error},400) : j({ok:true,snapshot:result.snapshot});
   }
 

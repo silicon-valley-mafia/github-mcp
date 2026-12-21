@@ -281,8 +281,8 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 
 | Recurring source per UTC day | Worker | KV reads | KV writes | KV deletes | KV lists | DO requests |
 |---|---:|---:|---:|---:|---:|---:|
-| `run.sh` authenticated health every 60 s: one uncached slot, formerly 14,400 reads | 1,440 | 1,440 | 0 | 0 | 0 | 0 |
-| `/runner/tokens` every minute: fresh extra tokens only | 1,440 | 1,440 | 0 | 0 | 0 | 0 |
+| `run.sh` authenticated health every 60 s: one uncached slot, formerly 14,400 reads | 1,440 | 1,440 | 0 | 0 | 0 | up to 1,440 |
+| `/runner/tokens` every minute: fresh extra tokens only | 1,440 | 1,440 | 0 | 0 | 0 | up to 1,440 |
 | `/runner/storage` 10-minute view refresh under sustained writes, including settings | 144 | 144 | 0 | 0 | 0 | 288 |
 | Local 20 s status, 10 s memory, 288 audit heartbeats, 48 log tails (storage reads above) | 0 | 0 | 0 | 0 | 0 | 0 |
 | Existing 5-minute cron, settings and revision check | 288 | 288 | 0 | 0 | 0 | 288 |
@@ -298,8 +298,10 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 | Per watched repo: 288 reads + 96 markers + 48 cron-cache reads + 4 cache refreshes in DO | 0 | 0 | 0 | 0 | 0 | 436 |
 | `registerDeferred` (writer routing off in this reference) | 0 | 0 | 0 | 0 | 0 | 0 |
 | Quota sampler, 48 opportunities inside existing cron, read and record outcome | 0 | 0 | 0 | 0 | 0 | 96 |
-| **Planning subtotal** | **3,312** | **6,873** | **5** | **0** | **1** | **4,280** |
-| **Sustained saver cadence** | **2,352** | **5,913** | **5** | **0** | **1** | **4,280** |
+| **Planning subtotal** | **3,312** | **6,873** | **5** | **0** | **1** | **up to 7,160** |
+| **Sustained saver cadence** | **2,352** | **5,913** | **5** | **0** | **1** | **up to 6,200** |
+
+With quota monitoring configured, a cold narrow health poll and a cold `/runner/tokens` call each add up to 1 cron-state DO read. The 30 s settings cache avoids that read on hits. The worst case adds 2,880 DO requests/day (1,440 + 1,440) to 4,280. At sustained saver cadence it adds 1,920 (480 + 1,440). If the runtime record is missing after deployment, the first cold hint loads `settings` from KV once per isolate and binding, outside the recurring totals. Subsequent misses reuse only the saver fields and still check cron-state for new saves. No manual save is needed.
 
 Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 scheduled. These are rates, not a forecast of 24 hours above 90%. Fixed writes fall from 393 to 5 (0.5% of 1,000), saving 388. `AUTH_GUARD` is required: `cron-state-v1` is a separate instance. Rerun and watch-list KV mirrors are written only for changed content, without timestamps; repo, cron and workflow markers are DO-only. Cold loads can read previous KV markers. Without the binding legacy local storage remains in KV.
 

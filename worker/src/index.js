@@ -1488,21 +1488,38 @@ export const _forgetRunner = (env, dead, role) => forgetRunner(env, dead, role);
 export const HEALTH_MEMO_MS = 10000;
 let healthMemo = null;
 export function _resetHealthMemo() { healthMemo = null; }
+// Persist only the two hint fields across misses, never an expired authorization overlay.
+const runnerBootstrap = new WeakMap();
 // Called only after runner authentication. Reuse a warm settings document;
 // on a cold isolate read just the saved quota switches from cron-state.
 async function runnerSaverOn(env) {
   if (!env.CF_ANALYTICS_TOKEN || !env.CF_ANALYTICS_ACCOUNT) return false;
   const kv = env.__rawState || env.STATE;
-  const warm = () => settingsMem.kv === kv && Date.now() - settingsMem.at < SETTINGS_TTL_MS
-    ? settingsMem.v?.values : null;
-  let values = warm();
-  if (!values) {
-    const stored = await runnerQuotaSettings(env).catch(() => null);
-    values = warm() || stored; // an admin save may have won the race
+  const warm = () => settingsMem.kv === kv && settingsMem.v !== undefined &&
+    Date.now() - settingsMem.at < SETTINGS_TTL_MS;
+  let values;
+  if (!warm()) {
+    values = await runnerQuotaSettings(env).catch(() => undefined);
+    // A settings document saved before deployment has no cron-state record.
+    if (values === null && !warm() && !runnerBootstrap.has(kv)) {
+      const before = settingsMem, at = Date.now();
+      try {
+        const doc = await kv.get('settings','json');
+        if (settingsMem === before) settingsMem = {kv, v:doc || null, at};
+        values = doc?.values || {};
+      } catch {
+        // Do not remember a failed read as an empty settings document.
+        values = undefined;
+      }
+    }
   }
-  if (!values) return saverOn(env);
-  const {cf_quota_saver, cf_quota_saver_percent} = values;
-  return saverOn(Object.assign(Object.create(env), {cf_quota_saver, cf_quota_saver_percent}));
+  if (warm()) values = settingsMem.v?.values || {}; // a save may have won the race
+  if (values) {
+    const {cf_quota_saver, cf_quota_saver_percent} = values;
+    runnerBootstrap.set(kv, {cf_quota_saver, cf_quota_saver_percent});
+  }
+  const hints = runnerBootstrap.get(kv);
+  return saverOn(hints ? Object.assign(Object.create(env), hints) : env);
 }
 async function handleHealth(request, env) {
   // run.sh only needs its own fresh registration and the saver hint. Do
