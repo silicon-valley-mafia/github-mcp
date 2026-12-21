@@ -78,7 +78,7 @@ function sliceOut(buf, a, out, callFor) {
   if (as === "none") out.content_note = "content not requested";
   else if (slice.length > maxInline) {
     out.content_note = `slice is ${slice.length} bytes, over max_inline_bytes ${maxInline}; ` + (callFor ? "read it in slices: run the read_calls in order" : "read it in slices with offset/length");
-    if (callFor) Object.assign(out, readCalls(callFor.tool, callFor.args, out.slice.offset, slice.length, maxInline || undefined));
+    if (callFor) Object.assign(out, readCalls(callFor.tool, { ...callFor.args, ...(a.as === 'base64' ? { as: 'base64' } : {}) }, out.slice.offset, slice.length, maxInline || undefined));
   }
   else if (as === "base64" || (as === "auto" && !isUtf8Text(slice))) out.content_base64 = slice.toString("base64");
   else if (!isUtf8Text(slice)) out.content_note = "slice is not valid UTF-8 text; use as=base64";

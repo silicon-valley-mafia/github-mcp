@@ -521,14 +521,14 @@ export async function commitChanges(gh, { owner, repo, branch, message, build, s
       throw new Error(`branch ${branch} is at ${head}, not the expected ${expectedHead}; nothing written`);
     }
     if (dryRun) {
-      const files = await build(head);
+      const files = checkedFiles(await build(head));
       for (const f of files) checkWritePath(f.path, owner, repo);
       // The same folder / file-inside-file check as the real write, so a dry run never promises what the write refuses.
       const { emptied } = await checkWriteTargets(gh, owner, repo, branch, files.filter((f) => !f.delete).map((f) => f.path), head, files.filter((f) => f.delete).map((f) => f.path));
       return previewChanges(gh, { owner, repo, branch, head, message, files, emptied });
     }
     const commit = await gh("GET", `/repos/${owner}/${repo}/git/commits/${head}`);
-    const files = await build(head);
+    const files = checkedFiles(await build(head));
     const mismatch = planned && planMismatch(planned, message, files);
     if (mismatch) throw new Error(mismatch);
     const writePaths = files.filter((f) => !f.delete).map((f) => f.path);
@@ -938,13 +938,13 @@ export function pastEndNote(rawOffset, size) {
 }
 
 export function readCalls(tool, args, offset, length, part) {
-  const step = Math.max(1, Math.min(MAX_INLINE, Number(part) || DEFAULT_INLINE));
+  const step = Math.max(1, Math.min(MAX_INLINE, Math.floor(Number(part) || DEFAULT_INLINE)));
   const end = offset + Math.max(0, Number(length) || 0);
   const calls = [];
   let o = offset;
   while (o < end && calls.length < READ_CALLS_MAX) {
     const n = Math.min(step, end - o);
-    calls.push({ tool, arguments: { ...args, offset: o, length: n } });
+    calls.push({ tool, arguments: { ...args, offset: o, length: n, max_inline_bytes: n } });
     o += n;
   }
   return { read_calls: calls, read_calls_next_offset: o < end ? o : null };
@@ -1003,10 +1003,29 @@ export function lineRange(buf, v) {
   return { from, to, total, offset, length: stop - offset };
 }
 
+function checkedFiles(files) {
+  for (const f of files) {
+    const n = f.loadBytes ? f.length : f.bytes?.length;
+    if (!f.delete && n > MAX_FILE) throw Error(`${f.path}: ${n} bytes is over GitHub's 100 MB file limit`);
+  }
+  return files;
+}
+
 export function makeTools({ gh, fetchImpl = fetch }) {
   return {
     async read_file_any_size(a) {
       checkRepo(a.owner, a.repo); checkReadPath(a.path);
+      // Resolve before both contents calls. If commits are unavailable use the
+      // actual bytes' immutable blob identity, never a floating continuation.
+      let pin = /^[a-f0-9]{40}$/i.test(a.ref || '') ? a.ref : null;
+      if (!pin) {
+        try {
+          const q = a.ref ? `&sha=${encodeURIComponent(a.ref)}` : '';
+          const sha = (await gh('GET', `/repos/${a.owner}/${a.repo}/commits?per_page=1${q}`)).data?.[0]?.sha;
+          if (/^[a-f0-9]{40}$/i.test(sha || '')) pin = sha;
+        } catch { /* contents-only fallback */ }
+      }
+      if (pin) a = { ...a, ref: pin };
       const ghSha = await githubBlobSha(gh, a.owner, a.repo, a.path, a.ref);
       let buf;
       try { buf = await readRaw(gh, a.owner, a.repo, a.path, a.ref); } catch (e) { throw await explain404(gh, a.owner, a.repo, a.ref, a.path, e); }
@@ -1028,8 +1047,10 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       };
       const as = a.as || "auto";
       const link = () => fileLink({ owner: a.owner, repo: a.repo, path: a.path, ref: a.ref, offset: out.slice.offset, length: slice.length, mime: out.mime, size: buf.length });
-      const calls = () => Object.assign(out, readCalls("read_file_any_size",
-        { owner: a.owner, repo: a.repo, path: a.path, ...(a.ref ? { ref: a.ref } : {}) }, out.slice.offset, slice.length, maxInline || DEFAULT_INLINE));
+      if (!pin && ghSha && ghSha !== out.git_blob_sha) throw Error('file changed during read; retry with a commit SHA');
+      const source = pin ? { path: a.path, ref: pin } : { blob_sha: out.git_blob_sha, name_hint: a.path };
+      const calls = () => Object.assign(out, readCalls(pin ? 'read_file_any_size' : 'read_blob',
+        { owner: a.owner, repo: a.repo, ...source, ...(as === 'base64' ? { as } : {}) }, out.slice.offset, slice.length, maxInline || DEFAULT_INLINE));
       if (as === "image") {
         const kind = imageMime(buf);
         if (!kind || !IMAGE_MIMES.has(kind)) {
@@ -1093,13 +1114,14 @@ export function makeTools({ gh, fetchImpl = fetch }) {
       const id = a.upload_id || crypto.randomBytes(16).toString("hex");
       const dir = uploadDir(id);
       const seq = Number(a.seq);
-      if (!Number.isInteger(seq) || seq < 0 || seq > 99999) throw new Error("seq must be an integer from 0");
+      if (!Number.isInteger(seq) || seq < 0 || seq > 99999) throw new Error("seq must be an integer from 0 through 99999");
       if (!a.upload_id && seq !== 0) throw new Error("start a new upload with seq 0 and no upload_id");
       const now=Date.now();
       sweepUploads(UPLOAD_DIR,{now});
       if (a.upload_id) requireUpload(dir,id,now);
       const bytes = decodeBase64Strict(a.data_base64, "data_base64");
       if (a.chunk_sha256 && a.chunk_sha256.toLowerCase() !== sha256(bytes)) {
+        if (!a.upload_id) return { stored: false, refused: true, seq, reason: 'chunk_sha256 mismatch; resend seq 0 without upload_id' };
         return { stored: false, refused: true, reason: "chunk_sha256 mismatch, piece not stored; send it again", upload_id: id, seq };
       }
       const piece = path.join(dir, String(seq).padStart(6, "0"));
@@ -1149,6 +1171,7 @@ export function makeTools({ gh, fetchImpl = fetch }) {
     async commit_files(a) {
       checkRepo(a.owner, a.repo);
       if (!Array.isArray(a.files) || !a.files.length) throw new Error("files is empty");
+      if (a.files.length > 200) throw new Error('commit_files requires 1..200 files');
       const seenPaths = new Set();
       const files = a.files.map((f) => {
         checkWritePath(f.path);
@@ -1190,8 +1213,11 @@ export function makeTools({ gh, fetchImpl = fetch }) {
         build: async (head) => {
           await checkWriteTargets(gh, a.owner, a.repo, a.branch, [a.path], head);
           let old = Buffer.alloc(0);
-          try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) { if (e.status !== 404) throw e; }
-          if (a.expected_blob_sha && gitBlobSha(old) !== a.expected_blob_sha) {
+          try { old = await readRaw(gh, a.owner, a.repo, a.path, head); } catch (e) {
+            if (e.status !== 404) throw e;
+            if (a.expected_blob_sha !== undefined) throw Error('file changed: expected_blob_sha requires an existing file; nothing written');
+          }
+          if (a.expected_blob_sha !== undefined && gitBlobSha(old) !== a.expected_blob_sha) {
             throw new Error(`file changed: blob sha is ${gitBlobSha(old)}, not ${a.expected_blob_sha}; nothing written`);
           }
           if (!isUtf8Text(old)) throw new Error(`${a.path} is not UTF-8 text; appending text would corrupt it - use write_binary; nothing written`);
