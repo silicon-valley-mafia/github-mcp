@@ -5,6 +5,7 @@ import { dashboard, sessionButton, stopButton } from "./pages/home.js";
 import { gallery } from "./pages/gallery.js";
 import * as ui from "./ui/components.js";
 import * as store from "./core/store.js";
+import { assessChange } from "../../src/assess-change.js";
 
 const shell = document.querySelector("script[type=module]");
 const sections = new Map();
@@ -13,7 +14,7 @@ function loadSection(name) {
     const pending = new Promise((resolve,reject) => {
       const script = document.createElement("script");
       script.nonce = shell.nonce;
-      script.shared = {...ui, ...store, request};
+      script.shared = {...ui, ...store, request, assessChange};
       script.src = shell.dataset[name];
       script.onload = script.onerror = () => {
         script.remove();
@@ -95,7 +96,22 @@ function start() {
     else if (key === "agents") main.append(section("agents",title));
     else if (key === "access") main.append(section("keys",title));
     else if (key === "commands") main.append(section("commands",title));
-    else main.append(element("p", summary), link("Use the classic page for this now", classic));
+    else if (key === "more") {
+      const pages = {server:"Server settings",signin:"Sign-in",backups:"Backups"};
+      const selected = location.pathname.split("/")[4];
+      if (Object.hasOwn(pages,selected)) {
+        heading.textContent = pages[selected];
+        document.title = pages[selected] + " · github-mcp";
+        main.append(link("Back to More","/admin/next/more"),section(selected,pages[selected]));
+      } else {
+        for (const [id,label] of Object.entries(pages)) {
+          const row = element("section","","card");
+          row.append(link(label,"/admin/next/more/"+id));
+          main.append(row);
+        }
+        main.append(link("Classic server settings",classic));
+      }
+    } else main.append(element("p", summary), link("Use the classic page for this now", classic));
     main.append(choices);
     if (moveFocus) {
       window.scrollTo(0, 0);

@@ -21,12 +21,15 @@ add('app.css',(await readFile(new URL('src/app.css',root),'utf8')).replaceAll('\
 // Each section is one independent, nonce-bearing script. Bind imports to the
 // shell's helpers on that exact script element, without globals or eval.
 const shared = {name:'shell-imports', setup(ctx) {
+  ctx.onLoad({filter:/[\\/]assess-change\.js$/}, () => ({
+    contents:'export const assessChange=document.currentScript.shared.assessChange;'
+  }));
   ctx.onLoad({filter:/[\\/](ui[\\/]components|core[\\/](api|store))\.js$/}, ({path}) => {
     const names = path.endsWith('api.js') ? ['request'] : Object.keys(path.endsWith('store.js') ? store : ui);
     return {contents:names.map(n => `export const ${n}=document.currentScript.shared.${n};`).join('\n')};
   });
 }};
-for (const name of ['agents','keys','commands']) {
+for (const name of ['agents','keys','commands','server','signin','backups']) {
   const contents = `import { ${name}Page } from './src/pages/${name}.js'; document.currentScript.mount=${name}Page;`;
   const chunk = await build({...options,format:'iife',plugins:[shared],stdin:{contents,resolveDir:options.absWorkingDir}});
   add(name + '.js',chunk.outputFiles[0].text);

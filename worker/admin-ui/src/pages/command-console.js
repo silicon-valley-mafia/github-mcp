@@ -1,9 +1,30 @@
 import { request } from '../core/api.js';
 import { action, agentSheet, element } from '../ui/components.js';
+import { scrubEvent } from '../../../src/admin-events.js';
 
 const endpoint = '/admin/api/fullapp';
 const parse = text => text?.trim() ? JSON.parse(text) : undefined;
 const secret = /token|secret|password|credential|private.?key|authorization|cookie|signature|jwt|client.?id|access.?key|session|bearer|api.?key|encrypted|webhook|pem/i;
+
+export function refusalReason(result) {
+  const fallback='Request refused or failed.';
+  let reason=result?.error || (result?.isError && result.text);
+  if(typeof reason==='string' && /^[\s]*[{\[]/.test(reason)) {
+    try {reason=JSON.parse(reason);} catch {return fallback;}
+  }
+  if(reason && typeof reason==='object') reason=reason.error?.message || reason.error || reason.message || reason.reason;
+  if(typeof reason!=='string'||!reason.trim())return fallback;
+  const text=scrubEvent(reason).split(/[\r\n]/)[0]
+    .replace(/https?:\/\/\S+|\b(?:CANARY\w*|gh\w_|github_pat_)\S*|[A-Za-z0-9_+/=-]{28,}/gi,'[hidden]')
+    .replace(/\b(token|secret|password|credential|key|authorization|cookie|signature|bearer|api[_-]?key)\b\s*[:=]\s*.*$/i,'[hidden]');
+  if(!text || /[{}<>]|-----BEGIN|CANARY/i.test(text))return fallback;
+  if (secret.test(text) && !/redacted|\[hidden\]/i.test(text)) {
+    if(/(?:token|credential).*(?:unavailable|not available|missing|required|expired|revoked)/i.test(text))
+      return 'Refused: the required credential is missing, expired or unavailable.';
+    return 'Refused: credential-related details hidden.';
+  }
+  return 'Refused: '+text.slice(0,240);
+}
 
 function typed(type, raw) {
   if (type === 'integer' || type === 'number') {
@@ -166,11 +187,18 @@ export function consoleBox(schema) {
       output.replaceChildren();
       status.textContent = isPreview ? 'Preparing preview…' : 'Running…';
       try {
-        const result = await request(endpoint,{...body,dry_run:isPreview});
+        const result = await request(endpoint,{...body,dry_run:isPreview},async(url,options)=>{
+          const response=await fetch(url,options);
+          if(!response.ok && [400,403,404,409,422].includes(response.status)) {
+            const data=await response.json().catch(()=>({}));
+            return Response.json({error:data.error || 'Server refused the request.'});
+          }
+          return response;
+        });
         if (revision !== current) return;
         if (!result || typeof result !== 'object' || result.error || result.isError || result.outcome_unknown || result.ok === false ||
             (result.ok !== true && !result.text && !result.content && !result.dry_run)) {
-          status.textContent = result?.outcome_unknown ? 'Outcome unknown. Check before repeating.' : 'Request refused or failed.';
+          status.textContent = result?.outcome_unknown ? 'Outcome unknown. Check before repeating.' : refusalReason(result);
           return;
         }
         if (isPreview) { preview = snapshot; run.disabled = false; }
