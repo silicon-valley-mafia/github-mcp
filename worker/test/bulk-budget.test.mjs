@@ -50,6 +50,12 @@ async function fixture(t,scenario) {
   const id=await keyId(env.MCP_KEY);
   const profile={tier:'full',enabled:true,deny_tools:['delete_branch']};
   const policy={seeded:true,version:1,connections:{[id]:profile},updated_at:new Date(now).toISOString()};
+  const firstKey=env.MCP_KEY, secondKey='bulk-budget-fixture-second';
+  if(scenario==='fair') {
+    env.MCP_KEY+=','+secondKey;
+    policy.connections[await keyId(secondKey)]={...profile};
+  }
+  let serve;
   save('profiles',policy);
   save('tools',{hash:'a',tools:[{name:'get_me'}]});
   if(scenario!=='cold'){save('runner',runner);storage.set('reg',runner);}
@@ -73,6 +79,7 @@ async function fixture(t,scenario) {
     const msg=JSON.parse(init.body);
     const header=new Headers(init.headers).get('x-audit');
     if(header)events.push(...JSON.parse(Buffer.from(header,'base64url')));
+    if (serve) return serve(init);
     forwarded.push([msg.id,u.host]);
     if(measuring && ['death','handover'].includes(scenario) && u.host===new URL(runner.url).host){
       if(forwarded.length===50){
@@ -87,10 +94,10 @@ async function fixture(t,scenario) {
     }
     return Response.json({jsonrpc:'2.0',id:msg.id,result:{content:[]}});
   });
-  async function rpc(n,name='get_me',args={}){
+  async function rpc(n,name='get_me',args={},key=firstKey){
     const list=name==='list';
     const req=new Request('https://fixture.workers.dev/mcp',{method:'POST',
-      headers:{authorization:'Bearer '+env.MCP_KEY,'content-type':'application/json'},
+      headers:{authorization:'Bearer '+key,'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id:n,method:list?'tools/list':'tools/call',params:list?{}:{name,arguments:args}})});
     const start=performance.now();
     const res=await worker.fetch(req,env,{waitUntil:p=>waits.push(p)});
@@ -99,6 +106,13 @@ async function fixture(t,scenario) {
     assert.equal(res.status,200);
     assert.equal(out.id,n);
     assert.ok(out.result && !out.error);
+    const text=out.result.content?.[0]?.text || '';
+    if (/^(QUEUE_FULL|QUEUE_TIMEOUT|RUNNER_BUSY|RUNNER_STARTING|RATE_LIMITED|TIMEOUT)\b/.test(text)) {
+      assert.equal(out.result.isError,true);
+      const seconds=JSON.parse(text.split('\n').at(-1)).retry_after_s;
+      assert.ok(Number.isInteger(seconds) && seconds>=1 && seconds<=120);
+      assert.equal(res.headers.get('retry-after'),String(seconds));
+    }
     answers.push(n);
     return out.result;
   }
@@ -111,6 +125,7 @@ async function fixture(t,scenario) {
   forwarded.length=answers.length=0;
   for(const key of Object.keys(counts))counts[key]=0;
   return {counts,rpc,env,db,storage,profile,events,forwarded,answers,
+    secondKey, route:fn=>{serve=fn;},
     advance:ms=>{now+=ms;save('profiles',policy);},
     failAudit:on=>{failed=on;},drain:()=>Promise.all(waits.splice(0))};
 }
