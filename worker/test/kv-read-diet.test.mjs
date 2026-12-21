@@ -107,3 +107,26 @@ test('KV: detailed health 10 cold gets vs 1 on each authenticated heartbeat, fre
   }
   assert.deepEqual(f.puts,[]);
 });
+
+test('KV: filtering and expiry still run on cache hits, and caller decisions never leak',async t=>{
+  const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const other='second-counting-client-fixture';
+  f.policy.connections[f.id].expires_at=new Date(now+1000).toISOString();
+  f.policy.connections[await keyId(other)]={enabled:false,tier:'full'};
+  f.db.set('profiles',JSON.stringify(f.policy));
+  const first=f.env.MCP_KEY;f.env.MCP_KEY=first+','+other;
+  const list=async key=>(await f.run('/mcp',{method:'POST',headers:{authorization:'Bearer '+key,'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list',params:{}})})).result.tools;
+  assert.ok((await list(first)).some(x=>x.name==='get_me'));
+  assert.equal((await list(other)).length,0);
+  now+=1001;assert.equal((await list(first)).length,0);
+  assert.deepEqual(f.reads,['settings','profiles','tools']);
+});
+
+test('KV: no guard answer means no new authorization memo',async t=>{
+  const f=await rig(t);f.env.AUTH_GUARD.get=()=>{throw Error('offline');};
+  const read=()=>loadProfilesForCall(wrapState(f.env));
+  assert.equal((await read()).connections[f.id].enabled,true);
+  f.policy.connections[f.id].enabled=false;f.db.set('profiles',JSON.stringify(f.policy));
+  assert.equal((await read()).connections[f.id].enabled,false);
+  assert.deepEqual(f.reads,['profiles','profiles']);
+});
