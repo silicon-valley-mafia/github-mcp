@@ -1,5 +1,7 @@
 # Quick start: clone, set up and run
 
+When admin is enabled, try `/admin/next` for [the read-only preview](ADMIN.md#new-admin-page-adminnext-in-progress). Continue using `/admin` for changes.
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 What this file is for: the shortest way from "I just cloned this" to "my AI client calls GitHub through it", sorted

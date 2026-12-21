@@ -1,5 +1,7 @@
 # Owner setup — steps only the owner can do
 
+The [new admin preview](ADMIN.md#new-admin-page-adminnext-in-progress) shares the classic login and needs no additional settings.
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 **What this file is for:** the optional extras after [SETUP.md](SETUP.md): admin page, private repos for the passcode
