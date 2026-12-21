@@ -396,7 +396,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const undoT = makeUndoTools({ gh });
   Object.assign(tools, undoT.tools);
   // github_api (TODO-6 #94a): any REST / GraphQL call, judged per call by the Worker and guarded here.
-  const api = makeGithubApi({ gh });
+  const api = makeGithubApi({ gh, maxChars: shaper?.config?.maxChars ?? 0 });
   tools.github_api = api.tools.github_api;
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
   // #131: git sessions / gh CLI on a repository an extra token serves use that token.
