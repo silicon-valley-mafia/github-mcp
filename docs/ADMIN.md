@@ -2,9 +2,11 @@
 
 ## New admin page (/admin/next, in progress)
 
-Select **Try the new page** in classic admin, or open `/admin/next` while admin is enabled. Both pages share one session. At login, follow the configured passcode and master password mode. Choose System, Light or Dark on this device. Home, Agents, GitHub access, Commands and More link to their classic sections. **Stop** opens directions to Emergency stop; it does not stop anything itself. Use classic for changes and logout.
+Select **Try the new page** in classic admin, or open `/admin/next` while admin is enabled. Both pages share one session. At login, follow the configured passcode and master password mode. Choose System, Light or Dark on this device. Home, Agents, GitHub access, Commands and More link to their classic sections. **Stop** opens directions to Emergency stop; it does not stop anything itself. Use **Log out** in either page to close the shared session. Navigation between new sections stays on the current document, and browser Back and Forward work. Use classic to change server settings.
 
 Home shows a read-only Cloudflare daily quota snapshot if the Worker has one cached. A missing measurement is not zero. **Refresh** loads `/admin/api/status` on demand, which can contact GitHub. No background polling.
+
+The unlisted `/admin/next/more/components` gallery shows example inputs, chips, a review sheet, and Undo. Gallery interactions are local demos and never change server settings.
 
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
