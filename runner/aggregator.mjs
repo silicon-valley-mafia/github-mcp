@@ -1368,7 +1368,19 @@ export function strictArgsMode(v) {
 }
 export const argStats = { mode: strictArgsMode(process.env.STRICT_ARGS), refused_own: 0, refused_official: 0, last_refused: null };
 
+import { parseRunnerSetting } from '../worker/src/runner-settings.js';
+
+export function runnerMcpMaxBytes(env = process.env) {
+  const raw = String(env.RUNNER_MCP_MAX_BYTES || '').trim();
+  const bytes = Number(raw);
+  // Explicit local/hosted safety override takes precedence over automatic sizing.
+  if (/^\d+$/.test(raw) && bytes >= 1 && bytes <= 64 * 1024 * 1024) return bytes;
+  const {value: workerMiB} = parseRunnerSetting('MCP_MAX_BODY_MB', env.MCP_MAX_BODY_MB);
+  // Includes Infinity for off. Allow space for the Worker's forwarding envelope.
+  return Math.max(8, workerMiB + 1) * 1048576;
+}
 export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
+  const maxBytes = runnerMcpMaxBytes();
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
 
@@ -1542,8 +1554,20 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, callOfficialImp
       if (url !== "/mcp" || req.method !== "POST") return send(405, { error: "POST /mcp only" });
       state.last = Date.now();
       state.requests++;
+      const tooLarge = () => {
+        // Do not destroy the socket before the 413 can be flushed.
+        res.setHeader?.('connection', 'close');
+        send(413, { error: 'MCP request too large' });
+        req.resume?.();
+      };
+      if (Number(req.headers['content-length']) > maxBytes) return tooLarge();
       const chunks = [];
-      for await (const c of req) chunks.push(c);
+      let bytes = 0;
+      for await (const c of req.iterator?.({destroyOnReturn:false}) ?? req) {
+        bytes += Buffer.byteLength(c);
+        if (bytes > maxBytes) return tooLarge();
+        chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
+      }
       let msg;
       try { msg = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { return send(400, { jsonrpc: "2.0", id: null, error: { code: -32700, message: "Parse error" } }); }
       if (!msg || typeof msg.method !== "string") return send(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });

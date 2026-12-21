@@ -210,7 +210,7 @@ async function latestRun(env, file) {
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `GitHub answered ${r.status}` }; }
     const d = await r.json();
     return runView(d && Array.isArray(d.workflow_runs) ? d.workflow_runs[0] : null);
-  } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+  } catch (e) { return { error: scrubEvent((e && e.message) || e).slice(0, 120) }; }
 }
 // Scheduled checks shown as alerts (2026-12-14): every workflow the schedule backstop covers + housekeeping.yml (it has
 // its own backstop). Read-only, one GitHub call each. Off: Worker variable SCHEDULED_ALERTS=off.
@@ -947,7 +947,10 @@ async function handleAdminLocked(request, env, path, deps) {
     return j({ ok: failed.length === 0, values: canon, variables: results,
       applied_now: appliedNow,
       note: "runner settings: the runner reads these when it starts (a running runner keeps its old values until it stops or is restarted); Worker settings (scope worker) apply at once",
-      ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200);
+      ...(failed.length ? { warning: `not saved: ${failed.join(", ")}` } : {}) }, failed.length ? 502 : 200,
+      Object.hasOwn(canon, 'MCP_MAX_BODY_MB') ? {
+        'x-mcp-cap-warning': 'The Worker limit applies immediately on successful save. Restart the runner to pick up the saved limit. Check RUNNER_MCP_MAX_BYTES: an explicit override can still reject larger calls with HTTP 413.'
+      } : {});
   }
 
   if (path === "/admin/api/repos" && request.method === "GET") {
@@ -1366,9 +1369,10 @@ async function handleAdminLocked(request, env, path, deps) {
     const b = postBody;
     const name = String(b.name || "").trim();
     if (!/^[A-Za-z0-9 _.()+-]{1,40}$/.test(name)) return j({ error: "preset name: 1-40 letters, digits, spaces or _ . ( ) + -" }, 400);
+    if (name === 'prototype' || Object.hasOwn(Object.prototype, name)) return j({ error: 'reserved preset name' }, 400);
     if (Object.prototype.hasOwnProperty.call(BUILTIN_PRESETS, name)) return j({ error: `"${name}" is a built-in preset; choose another name` }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
-    const all = data.presets && typeof data.presets === "object" ? data.presets : {};
+    const all = Object.assign(Object.create(null), data.presets && typeof data.presets === 'object' ? data.presets : {});
     if (b.action === "save") {
       const f = b.fields && typeof b.fields === "object" ? b.fields : {};
       if (f.tier !== undefined && !TIERS.includes(f.tier)) return j({ error: `tier must be one of ${TIERS.join(", ")}` }, 400);
@@ -1376,13 +1380,13 @@ async function handleAdminLocked(request, env, path, deps) {
       if (parseExtraTokens(f.extra_tokens) === undefined) return j({ error: "extra_tokens must be default, all, none, or a list of extra token names" }, 400);
       if (parseTokenChoice(f.token_choice) === undefined) return j({ error: "token_choice must be auto, user or reserve" }, 400);
       if (parseTokenAccess(f.token_access) === undefined) return j({ error: "GitHub tokens it may use: default, or a list of main, reserve and extra token names" }, 400);
-      if (!all[name] && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
+      if (!Object.hasOwn(all, name) && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
       const n = normalizeProfile(f, "read-only");
       all[name] = { fields: presetFields(n), saved_at: new Date().toISOString() };
       // B4: Recent admin events shows the line as before; the event files get the tier and a COUNT of the repo patterns, not what was typed
       logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`, `preset "${name}" saved: ${n.tier}, ${n.repos.length} repo pattern(s)`);
     } else if (b.action === "delete") {
-      if (!all[name]) return j({ error: `no preset "${name}"` }, 404);
+      if (!Object.hasOwn(all, name)) return j({ error: `no preset "${name}"` }, 404);
       delete all[name];
       logEvent(s, `preset "${name}" deleted`);
     } else return j({ error: "action must be save or delete" }, 400);
@@ -1405,7 +1409,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // Actions minutes, so only on a press - opening the page never wakes one).
   if (path === "/admin/api/wake" && request.method === "POST") {
     if (!deps.wake) return j({ error: "not available" }, 501);
-    try { await deps.wake(env); } catch (e) { return j({ error: String((e && e.message) || e).slice(0, 160) }, 502); }
+    try { await deps.wake(env); } catch (e) { return j({ error: scrubEvent((e && e.message) || e).slice(0, 160) }, 502); }
     return j({ ok: true, note: "runner starting: it is usually up in about a minute" });
   }
 
@@ -1426,7 +1430,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const rcfg = rerunConfig(env);
     const [health, live, extra, tokenStatus, conns, scheduled, rerunState] = await Promise.all([
       deps.health ? deps.health(env).catch(() => null) : null,
-      deps.runnerLive ? deps.runnerLive(env).catch((e) => ({ error: String(e && e.message || e).slice(0, 120) })) : null,
+      deps.runnerLive ? deps.runnerLive(env).catch((e) => ({ error: scrubEvent(e && e.message || e).slice(0, 120) })) : null,
       loadExtra(env).then(publicView).catch(() => null),
       loadRunnerStatus(env).catch(() => null),
       connectionsView(env, clientKeys).catch(() => ({ rows: [] })),
@@ -1693,7 +1697,7 @@ const VIEW=${JSON.stringify(view)};
 const onPage=(...v)=>VIEW==="all"||v.indexOf(VIEW)>=0;
 function fapT(v){return !v||v==="off"?"off":typeof v==="string"?v:[String(v.max_risk)].concat((v.allow||[]).map((x)=>"+"+x),(v.deny||[]).map((x)=>"-"+x),v.tokens?["tokens"]:[]).join(" ")}var __name=(f)=>f; // the deploy bundler (esbuild keepNames) adds __name(fn,"x") calls inside functions copied below with .toString(); in the browser it is a no-op
 const $=(i)=>document.getElementById(i);${preview ? rulesScript : ''}${copy ? policyScript : ''}
-const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}if(r.status===401)clearEditorSession();let d={};try{d=await r.json()}catch(e){if(ac.signal.aborted||p==='/admin/api/connection')throw e}finally{clearTimeout(tm)}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Connection drafts were cleared for privacy.";$("login").scrollIntoView()}return{s:r.status,d}};
+const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeout(()=>ac.abort(),ms);let r;try{r=await fetch(p,b===undefined?{credentials:"same-origin",signal:ac.signal}:{method:"POST",credentials:"same-origin",signal:ac.signal,headers:{"content-type":"application/json","x-admin":"1"},body:JSON.stringify(b)})}catch(e){clearTimeout(tm);if(e&&e.name==="AbortError")throw new Error("no answer from the server within "+(ms/1000)+" s ("+p+")");throw e}if(r.status===401)clearEditorSession();let d={};try{d=await r.json()}catch(e){if(ac.signal.aborted||p==='/admin/api/connection')throw e}finally{clearTimeout(tm)}if(r.status===401&&p!=="/admin/login"&&$("app").style.display==="block"){$("login").style.display="";$("lmsg").textContent="Your admin login ended (timed out, or logged out elsewhere): log in again. Connection drafts were cleared for privacy.";$("login").scrollIntoView()}return{s:r.status,d,capWarning:p==='/admin/api/runner-settings' && b ? r.headers?.get?.('x-mcp-cap-warning') : null}};
 const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (check the current state before retrying)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}const g=document.getElementById("gmsg");if(g){g.innerHTML=h;g.hidden=false}};
 window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener("unhandledrejection",(e)=>pageErr((e.reason&&e.reason.message)||e.reason));
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1978,11 +1982,11 @@ $("rpmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.var
 const hb=$("rphand");if(hb)hb.onclick=async()=>{if(!confirm("Start a new runner now? The current runner finishes its calls and stops (about 60 s)."))return;hb.disabled=true;const r=await api("/admin/api/handover",{confirm:"handover"});hb.disabled=false;$("rpmsg").innerHTML=r.s===200?'<span class="ok">hand-over started (slot '+esc(r.d.slot)+") - "+esc(r.d.note)+"</span>":'<span class="err">'+esc(r.d.error||("error "+r.s))+"</span>";load()};rpLoad(true);load()});
 let lst={defaults:[],names:[]};let rsOld={};
 async function rsLoad(){const {s,d}=await api("/admin/api/runner-settings");if(s!==200)return;rsOld={};
-$("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" class="s9"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+(x.off_ok===false?'':', off')+'</td><td class="muted">'+(x.scope==="worker"?'<b>Worker, applies at once.</b> ':x.scope==="workflow"?'<b>Scheduled workflow, read at each run.</b> ':'')+esc(x.help)+'</td></tr>'}).join("");
+$("rsrows").innerHTML=d.settings.map((x)=>{rsOld[x.name]=x.value;if(x.name==='MCP_MAX_BODY_MB')x.help=x.help.replace('no runner restart','restart the runner to synchronize its separate request limit');return '<tr><td><code>'+esc(x.name)+'</code></td><td><input data-rs="'+esc(x.name)+'" value="'+esc(x.value)+'" placeholder="default" class="s9"></td><td>'+esc(x.default)+' '+esc(x.unit)+'</td><td>'+esc(x.lo)+' .. '+esc(x.hi)+(x.off_ok===false?'':', off')+'</td><td class="muted">'+(x.scope==="worker"?'<b>Worker, applies at once.</b> ':x.scope==="workflow"?'<b>Scheduled workflow, read at each run.</b> ':'')+esc(x.help)+'</td></tr>'}).join("");
 if(d.error)$("rsmsg").innerHTML='<span class="err">'+esc(d.error)+'</span>'}
 $("rssave").onclick=async()=>{const values={};for(const i of document.querySelectorAll("#rsrows input")){const v=i.value.trim();if(v!==(rsOld[i.dataset.rs]||""))values[i.dataset.rs]=v}
 if(!Object.keys(values).length){$("rsmsg").innerHTML='<span class="muted">nothing changed</span>';return}
-const {s,d}=await api("/admin/api/runner-settings",{values});$("rsmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.variables).map(([k,v])=>k+" "+v).join(", "))+" — runner rows: next runner start; Worker rows: now</span>":'<span class="err">'+esc(d.error||d.warning)+"</span>";rsLoad();load()};
+const {s,d,capWarning}=await api("/admin/api/runner-settings",{values});$("rsmsg").innerHTML=s===200?'<span class="ok">saved: '+esc(Object.entries(d.variables).map(([k,v])=>k+" "+v).join(", "))+" — runner rows: next runner start; Worker rows: now</span>":'<span class="err">'+esc(d.error||d.warning)+"</span>";if(capWarning)$("rsmsg").innerHTML+='<br><span class="err">'+esc(capWarning)+'</span>';rsLoad();load()};
 const lput=async(value)=>{const {s,d}=await api("/admin/api/listed",{value});$("lsmsg").innerHTML=s===200?'<span class="'+(d.warning?"err":"ok")+'">'+esc(d.warning||("saved ("+(d.value||"default")+"); repo variable "+d.variable))+"</span>":'<span class="err">'+esc(d.error)+"</span>";load()};
 $("lsave").onclick=()=>{const on=[...document.querySelectorAll("#lchecks input")].filter((c)=>c.checked).map((c)=>c.dataset.t);const all=[...new Set([...on,...csv($("lextra").value)])];
 const isDef=all.length===lst.defaults.length&&lst.defaults.every((n)=>all.includes(n));lput(isDef?"":all.length?all.join(","):"none")};

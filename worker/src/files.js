@@ -184,9 +184,9 @@ export async function confirmedByFileState({ env, name, args, outer, principal, 
 // PUT <MCP address>/files/u/<token>: the bytes, exactly the declared size, one write. Returns a Response.
 export async function handleUpload(request, env, principal, token, sendToRunner, now = Date.now()) {
   const t = env && signingRoot(env) ? await unseal(signingRoot(env), "put", token, now) : null;
-  if (!t || t.p !== String(principal)) return new Response(JSON.stringify({ error: "unknown or expired upload target" }), { status: 403, headers: { "content-type": "application/json" } });
+  if (!t || t.p !== String(principal)) return new Response(JSON.stringify({ error: "unknown or expired upload target", reason: 'invalid_or_expired' }), { status: 403, headers: { "content-type": "application/json" } });
   const len = request.headers.get("content-length");
-  if (len === null || Number(len) !== t.s) return new Response(JSON.stringify({ error: `Content-Length must be exactly ${t.s}` }), { status: 400, headers: { "content-type": "application/json" } });
+  if (len === null || Number(len) !== t.s) return new Response(JSON.stringify({ error: `Content-Length must be exactly ${t.s}`, reason: 'bad_size' }), { status: 400, headers: { "content-type": "application/json" } });
   return sendToRunner(t.k, t.s, request.body);
 }
 

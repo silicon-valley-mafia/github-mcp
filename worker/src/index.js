@@ -1,3 +1,4 @@
+import { scrubEvent } from './admin-events.js';
 import {signingStatus} from './signing-key.js';
 // custom GitHub MCP - front door Worker (fixed address for any MCP client).
 // - Checks the client key (Authorization: Bearer <MCP_KEY>), constant-time.
@@ -1240,20 +1241,34 @@ async function handleFilesRoute(request, env, path, ctx) {
   if (!runner || !Array.isArray(runner.caps) || !runner.caps.includes("files")) {
     return json({ error: "the runner is starting or changing; try again in a minute" }, 503, { "retry-after": "30" });
   }
-  const pass = (r) => new Response(r.body, { status: r.status, headers: { "content-type": r.headers.get("content-type") || "application/json", "cache-control": "no-store" } });
+  const pass = uploadResponse;
   try {
     if (up) {
       return await handleUpload(request, env, principal, m[2], async (k, size, body) => pass(await runnerFetch(env, runner, `/files/${k}`, {
+        redirect: 'manual',
         method: "PUT", headers: { "x-runner-key": env.RUNNER_KEY, "x-mcp-file-size": String(size), "content-length": String(size) },
         body, duplex: "half", signal: AbortSignal.timeout(600000) })));
     }
     return await handleDownload(env, principal, m[2], (o, r, b) => runnerFetch(env, runner, `/files/blob/${o}/${r}/${b}`, {
       method: "GET", headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(600000) }));
   } catch (e) {
+    if (up) return uploadResponse(new Response(null, {status:502}));
     return json({ error: `the runner could not be reached (${(e && e.name) || "error"}); try again` }, 502);
   }
 }
 
+export function uploadResponse(r) {
+  const headers = { 'content-type':'application/json', 'x-content-type-options':'nosniff', 'cache-control':'no-store' };
+  if (r.ok) return new Response(r.body, {status:r.status, headers});
+  r.body?.cancel().catch(()=>{});
+  const error = r.status === 413 ? 'Upload too large' : r.status >= 500 ? 'Upload service unavailable' : 'Upload refused';
+  // 304 cannot carry JSON. Never relay a redirect or its Location header.
+  const status = r.status >= 400 && r.status <= 599 ? r.status : 502;
+  // Status only: never copy runner error fields or infer identity from text.
+  const reason = ({400:'bad_request',401:'unauthorized',403:'forbidden',404:'bad_id',409:'conflict',410:'expired',413:'too_large',429:'rate_limited'})[r.status]
+    || (status >= 500 ? 'unavailable' : 'refused');
+  return new Response(JSON.stringify({error,status,reason}), {status,headers});
+}
 export function registrationMaxBytes(env = {}) {
   const raw = String(env.RUNNER_REGISTER_MAX_BYTES ?? '').trim();
   const bytes = Number(raw);
@@ -1422,7 +1437,7 @@ export async function runnerLive(env) {
     const r = await runnerFetch(env, runner, "/status", { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(5000) });
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `HTTP ${r.status}` }; }
     return await r.json();
-  } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+  } catch (e) { return { error: scrubEvent((e && e.message) || e).slice(0, 120) }; }
 }
 // #160 part 3: the usage rollups, served by the registered runner (it knows the log repo). Never wakes one.
 // Owner request 2026-12-09: no 31-day cap. period = { days: N | "all" } or { from, to } (YYYY-MM-DD); the runner
@@ -1456,11 +1471,11 @@ export async function runnerFullApp(env, args, cfg) {
     const t = await r.text();
     const line = t.trim().startsWith("{") ? t : (t.split("\n").find((l) => l.startsWith("data:")) || "").slice(5);
     const m = JSON.parse(line || "{}");
-    if (m.error) return { error: String(m.error.message || "runner error").slice(0, 300), outcome_unknown: true };
+    if (m.error) return { error: scrubEvent(m.error.message || "runner error").slice(0, 300), outcome_unknown: true };
     if (!m.result || typeof m.result !== "object") return { error: "no result from the runner (HTTP " + r.status + ")", outcome_unknown: true };
     const res = m.result;
     return { isError: !!res.isError, text: (res.content || []).map((c) => c.text || "").join("\n").slice(0, 200000) };
-  } catch (e) { return { error: String((e && e.message) || e).slice(0, 200), outcome_unknown: true }; }
+  } catch (e) { return { error: scrubEvent((e && e.message) || e).slice(0, 200), outcome_unknown: true }; }
 }
 export async function runnerUsage(env, period, tests = false, extra = {}) {
   // usage batch 2: one agent only (conn) and the period before (compare)
@@ -1473,10 +1488,10 @@ export async function runnerUsage(env, period, tests = false, extra = {}) {
   try {
     const r = await runnerFetch(env, runner, `/usage?${uq.q}${tests ? "&tests=1" : ""}${more}`, { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(55000) }); // gaAA01 B6: page waits 60 s
     if (r.status === 404) { try { await r.body?.cancel(); } catch {} return { error: "this runner is older than 0.54.0 (no /usage yet); the next hand-over brings it" }; }
-    if (r.status === 400) { const b = await r.json().catch(() => ({})); return { error: String(b.error || "bad period").slice(0, 200) }; }
+    if (r.status === 400) { const b = await r.json().catch(() => ({})); return { error: scrubEvent(b.error || "bad period").slice(0, 200) }; }
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `runner HTTP ${r.status}` }; }
     return await r.json();
-  } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+  } catch (e) { return { error: scrubEvent((e && e.message) || e).slice(0, 120) }; }
 }
 async function healthBody(env, detailed) {
   if (!detailed) {

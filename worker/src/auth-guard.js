@@ -177,6 +177,19 @@ export function metadataReservation(entries, caller, now) {
   if (active.length >= 200 || active.filter(row => row.caller === caller).length >= 20) return null;
   return [...active, {caller, at:now}];
 }
+// Independent light throttle: bounded per isolate (or singleton guard instance).
+// Never consume password or metadata reservations for an authorization page.
+const authorizeWindows = new WeakMap();
+export function authorizeSlot(scope, caller, now) {
+  let windows = authorizeWindows.get(scope);
+  if (!windows) authorizeWindows.set(scope, windows = new Map());
+  const recent = (windows.get(caller) || []).filter(at => at > now - 600000);
+  if (recent.length >= 60) return false;
+  windows.delete(caller);
+  if (windows.size >= 2048) windows.delete(windows.keys().next().value);
+  windows.set(caller, [...recent, now]);
+  return true;
+}
 const localMetadata = new WeakMap();
 // Only password-approved URLs bypass the fetch budget. Ignore the previous
 // parse-only known list, including during rollout, without resetting limits.
@@ -184,6 +197,7 @@ const localMetadata = new WeakMap();
 export function metadataStep(state, {op,caller,digest}, now) {
   delete state.known;
   const known = (state.approved || []).filter(x=>x.at > now - 30*86400000);
+  if (op === 'authorize_known') return known.some(x=>x.digest===digest);
   if (op === 'metadata_approved') {
     if (!/^[a-f0-9]{64}$/.test(digest || '')) return false;
     state.approved = [{digest,at:now}, ...known.filter(x=>x.digest!==digest)].slice(0,100);
@@ -210,12 +224,27 @@ async function metadataOp(env, op, ip, digest) {
   if (op === 'metadata_fetch') await seedMetadata(env).catch(()=>{});
   return metadataStep(localMetadata.get(key),msg,Date.now());
 }
+export async function reserveAuthorize(env, ip, digest) {
+  const caller = await addressHash(ipKey(ip)) || 'unknown';
+  if (env.AUTH_GUARD) return (await call(env,{op:'authorize_get',caller,digest}))?.ok !== false;
+  const scope = env.__rawState || env.STATE || env;
+  await seedMetadata(env).catch(()=>{});
+  return metadataStep(localMetadata.get(scope) || {},{op:'authorize_known',digest},Date.now()) || authorizeSlot(scope,caller,Date.now());
+}
 export const reserveMetadata = (env,ip,digest) => metadataOp(env,'metadata_fetch',ip,digest);
 export const approveMetadata = (env,digest) => metadataOp(env,'metadata_approved',null,digest);
 export const metadataEvent = (env,ip) => metadataOp(env,'metadata_event',ip);
 
+// Existing grants store the first 600 characters. Use that same representation
+// for the throttle exemption only; normal client validation still uses the full ID.
+export async function clientIdDigest(id) {
+  const bytes = new TextEncoder().encode(String(id ?? '').slice(0,600));
+  const hash = await crypto.subtle.digest('SHA-256',bytes);
+  return Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,'0')).join('');
+}
+
 // One bounded page per cron tick, also on the first cold metadata request.
-// Fetch outside the guard lock. Keep grant data in KV; only URL hashes and
+// Fetch outside the guard lock. Keep grant data in KV; only client ID hashes and
 // the listing cursor go into guard storage. A failed page can be retried.
 export async function grantDigestPage(kv, cursor) {
   const prefix = 'oauth_grant:';
@@ -225,10 +254,10 @@ export async function grantDigestPage(kv, cursor) {
   const grants = await Promise.all(keys.map(({name})=>kv.get(name,'json')));
   for (const [index,{name}] of keys.entries()) {
     const grant = grants[index];
-    if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' ||
-        !/^https:\/\//i.test(grant.client_id) || grant.client_id.length > 512 || !grant.refresh_hash) continue;
-    const bytes = new TextEncoder().encode(grant.client_id);
-    digests.add(Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join(''));
+    if (!grant || grant.gid !== name.slice(prefix.length) || typeof grant.client_id !== 'string' || !grant.refresh_hash) continue;
+    if (!(/^https:\/\//i.test(grant.client_id) && grant.client_id.length <= 512) &&
+        !(/^gmc\./.test(grant.client_id))) continue;
+    digests.add(await clientIdDigest(grant.client_id));
   }
   return {digests, cursor:page.list_complete ? null : page.cursor};
 }
@@ -276,6 +305,11 @@ export class AuthGuard {
     try { b = await request.json(); } catch {}
     const now = Date.now();
     const kind = b.kind === "admin" ? "admin" : "oauth";
+    if (b.op === 'authorize_get') {
+      await this.ensureSeed().catch(()=>{});
+      const data = await this.store.get('metadata-fetch-window') || {};
+      return Response.json({ok:metadataStep(data,{op:'authorize_known',digest:b.digest},Date.now()) || authorizeSlot(this,b.caller,Date.now())});
+    }
     if (b.op === 'metadata_seed' || b.op === 'metadata_fetch') {
       await this.ensureSeed().catch(()=>{});
       if (b.op === 'metadata_seed') return Response.json({ok:true});

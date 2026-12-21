@@ -57,7 +57,9 @@ async function approve(env, ctx, req, password = PW, decision = "approve") {
   return call(env, ctx, "/oauth/authorize", form({ req, password, decision }));
 }
 async function signIn(env, ctx, reg = {}) {
-  const { j: client } = await register(env, ctx, reg);
+  const { status: registrationStatus, j: client } = await register(env, ctx, reg);
+  assert.equal(registrationStatus, 201, 'DCR registration must succeed before consent');
+  assert.ok(client.client_id, 'DCR registration must return a client ID');
   const page = await consent(env, ctx, client.client_id);
   const r = await approve(env, ctx, reqOf(await page.text()));
   const code = new URL(r.headers.get("location")).searchParams.get("code");
@@ -804,4 +806,61 @@ test('signing cutover rejects old OAuth sessions and separated logins survive a 
   const rotated={...after,RUNNER_KEY:'new-transport-fixture-123456789'};
   assert.equal((await mcp(rotated,ctx,fresh.tok.access_token)).status,200);
   assert.equal((await refresh(rotated,fresh)).status,200);
+});
+
+test('long DCR ID: approval, refresh and full or shortened grant seeding agree at the GET limit', async () => {
+  const {clientIdDigest,grantDigestPage}=await import('../src/auth-guard.js');
+  const {env,ctx}=setup();
+  const redirect_uris = [CB, 'https://client.example/' + 'a'.repeat(400), 'https://client.example/' + 'b'.repeat(400)];
+  assert.ok(redirect_uris.every(uri => uri.length < 512) && redirect_uris.join('').length < 2000);
+  const {client,tok,status}=await signIn(env,ctx,{redirect_uris,token_endpoint_auth_method:'none'});
+  assert.equal(status,200);
+  const id=client.client_id;
+  assert.ok(id.length>600);
+  const expected=await clientIdDigest(id.slice(0,600));
+  assert.equal(await clientIdDigest(id),expected);
+  const gid=tok.refresh_token.split('.')[1];
+  const grant=await env.STATE.get('oauth_grant:'+gid,'json');
+  for(const client_id of [id,grant.client_id]) {
+    const page=await grantDigestPage({list:async()=>({keys:[{name:'oauth_grant:'+gid}],list_complete:true}),get:async()=>({...grant,client_id})});
+    assert.deepEqual([...page.digests],[expected]);
+  }
+  for(let i=1;i<60;i++) assert.equal((await call(env,ctx,'/oauth/authorize')).status,400);
+  assert.equal((await call(env,ctx,'/oauth/authorize')).status,429);
+  assert.equal((await consent(env,ctx,id)).status,200);
+  const refresh=await call(env,ctx,'/oauth/token',form({grant_type:'refresh_token',client_id:id,refresh_token:tok.refresh_token}));
+  assert.equal(refresh.status,200);
+  assert.equal((await consent(env,ctx,id)).status,200);
+});
+
+test('Basic without colon returns invalid_client on token and revoke', async () => {
+  const {env,ctx}=setup();
+  for(const path of ['/oauth/token','/oauth/revoke']) {
+    const init=form({grant_type:'refresh_token',token:'fixture'});
+    init.headers.authorization='Basic '+btoa('no-separator');
+    const r=await call(env,ctx,path,init);
+    assert.equal(r.status,401);
+    const body=await r.json();
+    assert.equal(body.error,'invalid_client');
+    assert.equal(body.error_description,'bad Basic authorization');
+  }
+});
+
+test('authorize GET: 60 unknown per address, never throttle approved DCR or URL clients', async t => {
+  const {env,ctx}=setup();
+  const url='https://owner.example/client.json';
+  t.mock.method(globalThis,'fetch',async input=>{
+    assert.equal(String(input),url);
+    return Response.json({client_id:url,redirect_uris:[CB]});
+  });
+  const dcr=(await register(env,ctx)).j.client_id;
+  for (const id of [dcr,url]) {
+    const page=await consent(env,ctx,id);
+    assert.equal((await approve(env,ctx,reqOf(await page.text()))).status,302);
+  }
+  for(let i=2;i<60;i++) assert.equal((await call(env,ctx,'/oauth/authorize')).status,400);
+  assert.equal((await call(env,ctx,'/oauth/authorize')).status,429);
+  assert.equal((await call(env,ctx,'/oauth/authorize',{headers:{'cf-connecting-ip':'192.0.2.41'}})).status,400);
+  for(const id of [dcr,url]) assert.equal((await consent(env,ctx,id)).status,200);
+  assert.equal((await call(env,ctx,'/oauth/authorize')).status,429);
 });

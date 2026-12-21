@@ -97,9 +97,11 @@ export const REDACTED = "[redacted]";
 const PEM_RE = /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|$)/g;
 const GH_TOKEN_RE = /(?<![A-Za-z0-9_])(?:gh[pousr]_[A-Za-z0-9_]{16,}|github_pat_[A-Za-z0-9_]{16,})/g;
 const BEARER_RE = /\b(Bearer)\s+[A-Za-z0-9._~+\/=-]+/gi;
-const KEY_VALUE_RE = /([A-Za-z0-9_.-]*(?:password|passcode|secret|token))=(?:"[^"]*"|'[^']*'|\S+)/gi;
+const KEY_VALUE_RE = /\b([A-Za-z0-9_.-]*(?:password|passcode|secret|token|key))=(?:"[^"]*"|'[^']*'|\S+)/gi;
+const MCP_TOKEN_RE = /\bgm[acrqk]\.[A-Za-z0-9._-]+/gi;
+const MCP_HEADER_RE = /\b(x-(?:runner|mcp)-key)\s*:\s*(?:"[^"]*"|'[^']*'|\S+)/gi;
 // a runner's quick-tunnel address (whoever knows it can reach the runner) - any path after it goes too
-const TUNNEL_URL_RE = /(?:\bhttps?:\/\/)?\b[a-z0-9]+(?:-[a-z0-9]+)+\.trycloudflare\.com(?::\d+)?[^\s"'<>),;]*/gi; // with or without https://
+const TUNNEL_URL_RE = /(?:\bhttps?:\/\/)?\b(?:[a-z0-9-]{1,63}\.){1,8}(?:trycloudflare\.com|cfargotunnel\.com|ngrok\.(?:io|app|dev)|ngrok-free\.(?:app|dev)|loca\.lt|localtunnel\.me|devtunnels\.ms)\b[^\s"'<>),;]*/gi;
 // session cookies: the admin cookie by name, and whatever follows "cookie:" / "set-cookie:" up to the end of the line
 const COOKIE_PAIR_RE = /\b(gm_admin|__Host-[A-Za-z0-9_-]+|__Secure-[A-Za-z0-9_-]+|session(?:id|_id)?|sid)=[^;\s"',]+/gi;
 const COOKIE_HEADER_RE = /\b((?:set-)?cookie)[ \t]*:[ \t]*[^\r\n]+/gi;
@@ -172,6 +174,8 @@ export function scrubEvent(text) {
     .replace(OBJ_CRED_RE, `$1$2$3"${REDACTED}"`)
     .replace(URL_USERINFO_RE, `$1${REDACTED}@`)
     .replace(TUNNEL_URL_RE, REDACTED)
+    .replace(MCP_HEADER_RE, `$1: ${REDACTED}`)
+    .replace(MCP_TOKEN_RE, REDACTED)
     .replace(KEY_VALUE_RE, `$1=${REDACTED}`);
 }
 
