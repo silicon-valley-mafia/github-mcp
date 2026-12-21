@@ -597,10 +597,13 @@ async function wakeEvidence(env,role) {
   const value = lock?.decision;
   return value && Date.now()-Date.parse(value.at)<604800000 && (!kv || value.at>=kv.at) ? value : kv;
 }
-async function waitForRunner(env, role = 'a') {
+async function waitForRunner(env, role = 'a', rejectedGen = null) {
   const binding = env.__rawState || env.STATE;
-  return waitShared(env,role,()=>mems[role].kv===binding && mems[role].runner,
-    ()=>getRunner(env,true,role));
+  return waitShared(env,role,()=>{
+    const m = mems[role];
+    if (m.kv !== binding || (rejectedGen && m.runner?.gen === rejectedGen)) return null;
+    return m.runner;
+  },()=>getRunner(env,true,role));
 }
 
 // Returned as an ERROR (isError / JSON-RPC error), never as an empty result, so a client can't mistake it for "no data".
@@ -1085,7 +1088,7 @@ async function handleMcp(request, env, ctx) {
     const w = r ? await recoverFailure(env,r,'a',2) : await wake(env);
     if (w === null) return tt(upText(r), false);
     if (w.startsWith("error")) return tt(`Could not start the runner: ${w}`, true);
-    r = await waitForRunner(env);
+    r = await waitForRunner(env,'a',r?.gen);
     return tt(r ? upText(r) : "Runner is starting; it should be up within about 60 seconds.", false);
   }
 

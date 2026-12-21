@@ -21,10 +21,11 @@ export async function waitShared(env, role, current, read) {
     const known = current();
     if (known) return known;
     if (now < slot.next) {
-      await sleep(Math.min(until-now, slot.next-now));
+      await sleep(Math.min(until-now, slot.next-now, slot.reading ? 50 : interval));
       continue;
     }
     slot.next = now + interval;
+    const ticket = slot.reading = {};
     let timer;
     try {
       const result = await Promise.race([read(), new Promise(resolve => {
@@ -32,7 +33,10 @@ export async function waitShared(env, role, current, read) {
       })]);
       if (Date.now() >= until) return null;
       if (result && current()) return current();
-    } finally { clearTimeout(timer); }
+    } finally {
+      clearTimeout(timer);
+      if (slot.reading === ticket) slot.reading = null;
+    }
   }
   return null;
 }
