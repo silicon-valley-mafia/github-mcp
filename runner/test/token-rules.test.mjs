@@ -145,7 +145,7 @@ test("#156 Worker list replaces env rules; official-tool path applies rules (onl
   assert.deepEqual(pool.stats().repo_rules, ["me/a = reserve only"]);
   assert.deepEqual(pool.stats().internal_token, { audit: "reserve", labels: "auto", guards: "auto", polling: "reserve", logs: "reserve" });
   const seen = [];
-  const gms = async (url, init) => { seen.push(init.headers.authorization); return J(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }, { "content-type": "application/json" }); };
+  const gms = async (url, init) => { seen.push(init.headers.authorization); return J(200, { jsonrpc: "2.0", id: JSON.parse(init.body).id, result: { content: [{ type: "text", text: "ok" }] } }, { "content-type": "application/json" }); };
   const call = makeCallOfficial(gms, pool);
   const body = (repo) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_file_contents", arguments: { owner: "me", repo, path: "x" } } });
   await runWithContext(ctx(), async () => {
@@ -240,7 +240,7 @@ test("#164 polling: wait_for_checks polls default to the reserve; repo rules and
 test("#274 user-scoped calls (star / watch) ignore repository rules and extra tokens: they act as the owner", async () => {
   const { pool, gh } = await setup({ REPO_TOKEN_RULES: "me/a = reserve; friend/shared = friend" });
   const seen = [];
-  const gms = async (url, init) => { seen.push(init.headers.authorization); return J(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }, { "content-type": "application/json" }); };
+  const gms = async (url, init) => { seen.push(init.headers.authorization); return J(200, { jsonrpc: "2.0", id: JSON.parse(init.body).id, result: { content: [{ type: "text", text: "ok" }] } }, { "content-type": "application/json" }); };
   const call = makeCallOfficial(gms, pool);
   const body = (name, owner, repo) => ({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: { owner, repo } } });
   await runWithContext(ctx(), async () => {

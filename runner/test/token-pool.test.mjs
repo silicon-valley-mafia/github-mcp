@@ -201,7 +201,7 @@ test("official tool error 'rate limit': a read is repeated with the reserve, a w
     const tok = init.headers.authorization.replace("Bearer ", "");
     seen.push(tok);
     const text = tok === "P" ? "failed to get repo: GET https://api.github.com/x: 403 API rate limit exceeded for user ID 1." : "ok";
-    return J(200, { jsonrpc: "2.0", id: 1, result: { isError: tok === "P", content: [{ type: "text", text }] } });
+    return J(200, { jsonrpc: "2.0", id: JSON.parse(init.body).id, result: { isError: tok === "P", content: [{ type: "text", text }] } });
   };
   const call = makeCallOfficial(official, pool);
   const read = await call("http://gms/", () => pool.current(), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_file_contents", arguments: {} } });
@@ -239,7 +239,7 @@ test("official write refused for rate limit is NOT repeated; caller is told", as
   const seen = [];
   const official = async (url, init) => {
     seen.push(init.headers.authorization.replace("Bearer ", ""));
-    return J(200, { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: "403 API rate limit exceeded" }] } });
+    return J(200, { jsonrpc: "2.0", id: JSON.parse(init.body).id, result: { isError: true, content: [{ type: "text", text: "403 API rate limit exceeded" }] } });
   };
   const call = makeCallOfficial(official, pool);
   const w = await call("http://gms/", () => pool.current(), { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "push_files", arguments: {} } });
@@ -286,7 +286,7 @@ test("user-scoped calls stay on the primary while the reserve is active (if the 
 
   // official tools: the tool name reaches the token function
   const seen = [];
-  const official = async (url, init) => { seen.push(init.headers.authorization.replace("Bearer ", "")); return J(200, { jsonrpc: "2.0", id: 1, result: { content: [{ type: "text", text: "ok" }] } }); };
+  const official = async (url, init) => { seen.push(init.headers.authorization.replace("Bearer ", "")); return J(200, { jsonrpc: "2.0", id: JSON.parse(init.body).id, result: { content: [{ type: "text", text: "ok" }] } }); };
   const call = makeCallOfficial(official, pool);
   await call("http://gms/", (tool) => pool.current(tool), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_me", arguments: {} } });
   await call("http://gms/", (tool) => pool.current(tool), { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "list_issues", arguments: {} } });
@@ -307,7 +307,7 @@ test("a 'rate limit' text with calls left is a refusal: no switch; the limit is 
   let reply = "failed to create: POST https://api.github.com/x: 403 Rate Limit Exceeded []";
   const official = async (url, init) => {
     seen.push(init.headers.authorization.replace("Bearer ", ""));
-    return J(200, { jsonrpc: "2.0", id: 1, result: { isError: true, content: [{ type: "text", text: reply }] } });
+    return J(200, { jsonrpc: "2.0", id: JSON.parse(init.body).id, result: { isError: true, content: [{ type: "text", text: reply }] } });
   };
   const call = makeCallOfficial(official, pool);
   const w = await call("http://gms/", (t) => pool.current(t), { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "push_files", arguments: {} } });

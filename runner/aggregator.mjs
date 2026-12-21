@@ -1330,25 +1330,25 @@ export function stripProtocolMeta(msg) {
 }
 export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS, fetchImpl = fetch }) {
   let session; // undefined = not initialized; null = server is stateless
-  const post = (body, sid) => fetchImpl(url, {
+  const post = (body, sid, credential) => fetchImpl(url, {
     method: "POST",
     headers: {
       "content-type": "application/json", accept: "application/json, text/event-stream",
-      authorization: "Bearer " + (typeof token === "function" ? token() : token), "mcp-protocol-version": "2025-06-18",
+      authorization: "Bearer " + credential, "mcp-protocol-version": "2025-06-18",
       "x-mcp-toolsets": toolsets, "x-mcp-features": gmsFeatures(),
       ...(sid ? { "mcp-session-id": sid } : {}),
     },
     body: JSON.stringify(body),
     signal: AbortSignal.timeout(110000),
   });
-  async function init() {
+  async function init(credential) {
     const res = await post({ jsonrpc: "2.0", id: "init", method: "initialize",
-      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "custom-github-mcp", version: VERSION } } });
+      params: { protocolVersion: "2025-06-18", capabilities: {}, clientInfo: { name: "custom-github-mcp", version: VERSION } } }, undefined, credential);
     if (!res.ok) { await res.text().catch(() => {}); throw new Error(`hosted GitHub MCP: initialize HTTP ${res.status}`); }
     const sid = res.headers.get('mcp-session-id') || null;
     const hello = await readMcpReply(res, 'hosted GitHub MCP');
     if (!hello?.result || hello.error) throw Error('hosted GitHub MCP: initialize refused');
-    const n = await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid);
+    const n = await post({ jsonrpc: '2.0', method: 'notifications/initialized' }, sid, credential);
     await n.text().catch(() => {});
     if (!n.ok) throw Error('hosted GitHub MCP: initialized notification refused');
     session = sid;
@@ -1356,12 +1356,13 @@ export function makeRemote({ token, url = REMOTE_URL, toolsets = REMOTE_TOOLSETS
   return {
     async call(msg) {
       msg = stripProtocolMeta(msg);
-      if (session === undefined) await init();
-      return dispatched(msg, () => post(msg, session), async res => {
+      const credential = typeof token === 'function' ? token(msg.params?.name) : token;
+      if (session === undefined) await init(credential);
+      return dispatched(msg, () => post(msg, session, credential), async res => {
       if (session && !isMutation(msg) && (res.status === 404 || res.status === 400)) {
         await res.text().catch(() => {});
-        await init();
-        res = await post(msg, session);
+        await init(credential);
+        res = await post(msg, session, credential);
       }
       if (res.status === 401 || res.status === 403) {
         await res.text().catch(() => {});

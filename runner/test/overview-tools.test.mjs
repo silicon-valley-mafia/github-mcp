@@ -92,7 +92,7 @@ test('E2E self-overview: runner/test/ beyond the default sorted prefix (run 5072
     assert.equal(old.tree.entries_truncated, rank - 100);
     assert.ok(old.tree.entries.some(e => e.path === 'runner/'));
     // A: the original default request must now keep the directory too.
-    assert.ok(old.tree.entries.some(e => e.path === 'runner/test/')); 
+    assert.ok(old.tree.entries.some(e => e.path === 'runner/test/'));
     const result = await call(selfOverviewArgs(O, R, ref));
     assert.equal(result.tree.files, old.tree.files);
     assert.equal(result.tree.entries[rank - 1].path, 'runner/test/');

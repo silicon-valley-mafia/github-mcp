@@ -97,6 +97,14 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   if (isErr(first) || v0 === undefined) return first; // errors and non-JSON replies pass through unchanged
   const lp = listPath(v0);
   if (!lp) return first;
+  // Never claim a page that downstream shaping would silently split.
+  if (maxChars && ser(v0).length > maxChars - 500) {
+    const retry = mode === 'page' ? {page:pageNo,[perKey]:per} : (cursor ? {after:cursor} : {});
+    const out = {items:[], _auto_paging:{pages:0,items:0,complete:false,stopped_by:'reply_budget',next:retry,
+      error:'First page exceeds the reply budget. Narrow the query or request a smaller page from the same starting record.'}};
+    return {...first,result:{...first.result,content:[{type:'text',text:ser(out)}],
+      ...(first.result.structuredContent !== undefined ? {structuredContent:out} : {})}};
+  }
   let merged = v0; let items = getAt(v0, lp.path).slice(); let pages = 1; let lastLen = items.length;
   let info = mode === "cursor" ? pageInfo(v0) : null;
   let stop = null; let error = null;
