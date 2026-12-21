@@ -210,7 +210,7 @@ async function latestRun(env, file) {
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `GitHub answered ${r.status}` }; }
     const d = await r.json();
     return runView(d && Array.isArray(d.workflow_runs) ? d.workflow_runs[0] : null);
-  } catch (e) { return { error: String((e && e.message) || e).slice(0, 120) }; }
+  } catch (e) { return { error: scrubEvent((e && e.message) || e).slice(0, 120) }; }
 }
 // Scheduled checks shown as alerts (2026-12-14): every workflow the schedule backstop covers + housekeeping.yml (it has
 // its own backstop). Read-only, one GitHub call each. Off: Worker variable SCHEDULED_ALERTS=off.
@@ -1366,9 +1366,10 @@ async function handleAdminLocked(request, env, path, deps) {
     const b = postBody;
     const name = String(b.name || "").trim();
     if (!/^[A-Za-z0-9 _.()+-]{1,40}$/.test(name)) return j({ error: "preset name: 1-40 letters, digits, spaces or _ . ( ) + -" }, 400);
+    if (name === 'prototype' || Object.hasOwn(Object.prototype, name)) return j({ error: 'reserved preset name' }, 400);
     if (Object.prototype.hasOwnProperty.call(BUILTIN_PRESETS, name)) return j({ error: `"${name}" is a built-in preset; choose another name` }, 400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
-    const all = data.presets && typeof data.presets === "object" ? data.presets : {};
+    const all = Object.assign(Object.create(null), data.presets && typeof data.presets === 'object' ? data.presets : {});
     if (b.action === "save") {
       const f = b.fields && typeof b.fields === "object" ? b.fields : {};
       if (f.tier !== undefined && !TIERS.includes(f.tier)) return j({ error: `tier must be one of ${TIERS.join(", ")}` }, 400);
@@ -1376,13 +1377,13 @@ async function handleAdminLocked(request, env, path, deps) {
       if (parseExtraTokens(f.extra_tokens) === undefined) return j({ error: "extra_tokens must be default, all, none, or a list of extra token names" }, 400);
       if (parseTokenChoice(f.token_choice) === undefined) return j({ error: "token_choice must be auto, user or reserve" }, 400);
       if (parseTokenAccess(f.token_access) === undefined) return j({ error: "GitHub tokens it may use: default, or a list of main, reserve and extra token names" }, 400);
-      if (!all[name] && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
+      if (!Object.hasOwn(all, name) && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
       const n = normalizeProfile(f, "read-only");
       all[name] = { fields: presetFields(n), saved_at: new Date().toISOString() };
       // B4: Recent admin events shows the line as before; the event files get the tier and a COUNT of the repo patterns, not what was typed
       logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`, `preset "${name}" saved: ${n.tier}, ${n.repos.length} repo pattern(s)`);
     } else if (b.action === "delete") {
-      if (!all[name]) return j({ error: `no preset "${name}"` }, 404);
+      if (!Object.hasOwn(all, name)) return j({ error: `no preset "${name}"` }, 404);
       delete all[name];
       logEvent(s, `preset "${name}" deleted`);
     } else return j({ error: "action must be save or delete" }, 400);
@@ -1405,7 +1406,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // Actions minutes, so only on a press - opening the page never wakes one).
   if (path === "/admin/api/wake" && request.method === "POST") {
     if (!deps.wake) return j({ error: "not available" }, 501);
-    try { await deps.wake(env); } catch (e) { return j({ error: String((e && e.message) || e).slice(0, 160) }, 502); }
+    try { await deps.wake(env); } catch (e) { return j({ error: scrubEvent((e && e.message) || e).slice(0, 160) }, 502); }
     return j({ ok: true, note: "runner starting: it is usually up in about a minute" });
   }
 
@@ -1426,7 +1427,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const rcfg = rerunConfig(env);
     const [health, live, extra, tokenStatus, conns, scheduled, rerunState] = await Promise.all([
       deps.health ? deps.health(env).catch(() => null) : null,
-      deps.runnerLive ? deps.runnerLive(env).catch((e) => ({ error: String(e && e.message || e).slice(0, 120) })) : null,
+      deps.runnerLive ? deps.runnerLive(env).catch((e) => ({ error: scrubEvent(e && e.message || e).slice(0, 120) })) : null,
       loadExtra(env).then(publicView).catch(() => null),
       loadRunnerStatus(env).catch(() => null),
       connectionsView(env, clientKeys).catch(() => ({ rows: [] })),
