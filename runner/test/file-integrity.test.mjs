@@ -171,3 +171,11 @@ test('T-01: branch race recomputes stale paths against the winning commit, never
   assert.deepEqual(r.saved.removed_stale_parts,['data.part03','data.part04']);
   for(const tree of f.trees)assert.deepEqual(tree.slice(0,3).map(x=>x.path),['data.part01','data.part02','data.parts.sha256']);
 });
+
+test('T-15: URL save preserves executable mode and creates regular files',async t=>{
+  for(const existing of [false,true]){
+    const f=repo();const gh=async(m,p,...rest)=>p.includes('/git/trees/')?{data:{tree:existing?[{path:'data',mode:'100755',type:'blob'}]:[]}}:f.gh(m,p,...rest);
+    const r=await download(t,gh,Buffer.from('x'))(save);assert.equal(r.status,'done',r.error);
+    assert.equal(f.trees[0][0].mode,existing?'100755':'100644');
+  }
+});
