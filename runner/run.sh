@@ -327,9 +327,9 @@ register_once() {
   retry_id=$(node -p 'require("node:crypto").randomUUID()') || return 1
   if [ "$TRANSPORT" = vpc ]; then
     jq -n --arg run "$RUN_ID" --arg role "$ROLE" --arg slot "$VPC_SLOT" --slurpfile t tools.json \
-      '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:(if $t[0].result._meta.catalog_incomplete then null else $t[0].result.tools end)} | with_entries(select(.value != null)) | . + {}' > register.json
+      '{transport:"vpc", slot:$slot, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:(if $t[0].result._meta.catalog_incomplete then null else $t[0].result.tools end)} | with_entries(select(.value != null))' > register.json
   else
-    jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:(if $t[0].result._meta.catalog_incomplete then null else $t[0].result.tools end)} | with_entries(select(.value != null)) | . + {}' > register.json
+    jq -n --arg url "$URL" --arg run "$RUN_ID" --arg role "$ROLE" --slurpfile t tools.json '{url:$url, run_id:$run, role:$role, caps:["unwrap","tasks","files"], tools:(if $t[0].result._meta.catalog_incomplete then null else $t[0].result.tools end)} | with_entries(select(.value != null))' > register.json
   fi
   local tries=5 pause=3
   [ "$TRANSPORT" = vpc ] && { tries=8; pause=5; }

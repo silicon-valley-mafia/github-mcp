@@ -117,7 +117,6 @@ export function discoverResult(serverInfo, instructions, extraCaps, requested) {
 }
 
 export { pickMessage } from './rpc-reader.js';
-}
 
 export function modernMessage(msg, serverInfo) {
   if (!msg || typeof msg !== "object") return msg;

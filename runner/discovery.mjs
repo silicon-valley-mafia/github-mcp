@@ -28,7 +28,8 @@ export function discovery({local,hosted,custom,state,now=Date.now}) {
       if(!tools.length)throw Error('empty catalog');
       x.tools=tools;x.retry=now()+300000;x.failures=0;
     } catch {
-      x.retry=now()+Math.min(60000,1000*2**Math.min(x.failures++,6));
+      x.retry=hosted ? now()+Math.min(60000,1000*2**Math.min(x.failures,6)) : 0;
+      x.failures++;
     }
   }
   function publish() {
@@ -38,8 +39,9 @@ export function discovery({local,hosted,custom,state,now=Date.now}) {
     state.remoteNames=new Set(extra.map(t=>t.name));
     if(b)state.remoteNote=b.failures?'hosted server unavailable':`ok: ${extra.length} hosted-only tools`;
     state.incomplete=!!(a.failures||b?.failures||!a.tools||(b&&!b.tools));
-    state.officialTools=[...list,...extra];
-    return state.officialTools;
+    const available=[...list,...extra];
+    state.officialTools=available.length ? available : null;
+    return available;
   }
   function get() {
     if(flight)return flight;

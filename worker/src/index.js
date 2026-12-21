@@ -885,7 +885,8 @@ async function handleMcp(request, env, ctx) {
     if (method === "tools/call") {
       // github_tools: metadata only, answered here from the cached list (no runner, nothing read from GitHub).
       if (!cached) return tt(STARTING_TEXT, true);
-      return tt(JSON.stringify(searchTools(visible, (params && params.arguments) || {}), null, 1), false);
+      const found = searchTools(visible, params?.arguments || {});
+      return tt(JSON.stringify(found, null, 1), !!found.error);
     }
     const mode = listingMode(env, conn && conn.profile);
     // F3: a modern client that declares the files extension sees a `file` argument (x-mcp-file) on the file tools.
@@ -1295,6 +1296,12 @@ export function registrationMaxBytes(env = {}) {
   const bytes = Number(raw);
   return /^\d+$/.test(raw) && bytes >= 1 && bytes <= 16 * 1024 * 1024 ? bytes : 4 * 1024 * 1024;
 }
+// Compare complete catalogs independent of object key and tool order.
+export function canonicalCatalog(tools) {
+  const order = v => Array.isArray(v) ? v.map(order) : v && typeof v === 'object'
+    ? Object.fromEntries(Object.keys(v).sort().map(k=>[k,order(v[k])])) : v;
+  return JSON.stringify(order([...tools].sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0)));
+}
 async function handleRegister(request, env) {
   if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
   // Check actual streamed bytes even when a small Content-Length is supplied.
@@ -1367,9 +1374,9 @@ async function handleRegister(request, env) {
   let toolsSaved = false;
   // Runner A owns the tool list cache (same code on both, so B only fills it when nothing is cached yet).
   if (Array.isArray(b.tools) && b.tools.length && (role === "a" || !(await env.STATE.get("tools", "json")))) {
-    const hash = Array.from(await digest(JSON.stringify(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
+    const hash = Array.from(await digest(canonicalCatalog(b.tools))).map((x) => x.toString(16).padStart(2, "0")).join("");
     const old = await env.STATE.get("tools", "json");
-    if (!old || old.hash !== hash) {
+    if (!old || (old.hash !== hash && (!Array.isArray(old.tools) || canonicalCatalog(old.tools) !== canonicalCatalog(b.tools)))) {
       await env.STATE.put("tools", JSON.stringify({ hash, tools: b.tools, at: Date.now() }));
       toolsSaved = true;
     }
