@@ -924,7 +924,7 @@ export async function loadProfiles(env) {
   const raw = env.STATE ? await env.STATE.get("profiles", "json") : null;
   return raw && raw.connections ? raw : { version: 1, connections: {} };
 }
-import {callPolicy} from './hot-reads.js';
+import {callPolicy,policyChanged} from './hot-reads.js';
 // Agent review G17 (2026-12-13): the profiles value carries every connection's version history (up to ~2 MB) and was
 // JSON-parsed on EVERY tools/list and tools/call. The hot path (connectionProfile) now reads it as text and parses only
 // when the text differs. The guarded classic request path also memoizes the
@@ -934,7 +934,7 @@ let profilesMemo = null;
 export const _profilesMemo = () => profilesMemo;
 export function _resetProfilesMemo() { profilesMemo = null; }
 export async function loadProfilesForCall(env) {
-  if (env.__recentProfile && !env.__stateLocked && !hasWriter(env)) {
+  if (env.AUTH_GUARD && env.__rawState && !env.__stateLocked && !hasWriter(env)) {
     return callPolicy(env, () => readCallProfiles(env));
   }
   return readCallProfiles(env);
@@ -964,6 +964,7 @@ export async function policyTxn(env, kind, data) {
   if (base) return bookPut(env,kind,data,text,base,put);
   if (hasWriter(env)) await guardedPut(data,text,put,kind);
   else await put(text);
+  if (env.AUTH_GUARD && !hasWriter(env)) policyChanged(env.__rawState || env.STATE, text);
   notePolicyPut(env, data, text, kind);
 }
 

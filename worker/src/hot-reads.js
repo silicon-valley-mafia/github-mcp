@@ -19,16 +19,28 @@ export function policyChanged(raw, text) {
     if (value) policies.set(raw, {at: Date.now(), value});
   } catch { /* do not cache malformed or incomplete writes */ }
 }
+// Reuse the existing 120 s guard copy. There is no new DO operation or
+// receipt, and an unavailable guard cannot extend the lifetime of a hit.
+async function recentProfile(env) {
+  try {
+    const ns = env.AUTH_GUARD;
+    const stub = ns.get(ns.idFromName('auth'));
+    const r = await stub.fetch('https://auth-guard/', {method:'POST',
+      body:JSON.stringify({op:'doc_get',name:'profiles'})});
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
 export async function callPolicy(env, load) {
   const raw = binding(env);
   const old = policies.get(raw);
   if (fresh(old)) return old.value;
-  const entry = {};
+  // Concurrent cold loads share a generation, not a request-owned stream.
+  const entry = old?.loading ? old : {loading:true};
   policies.set(raw, entry);
   const at = Date.now();
   // Reconcile recent classic saves through the same guard copy used by
   // locked writers. Never override a newer KV revision with an older copy.
-  const [data, doc] = await Promise.all([load(), env.__recentProfile()]);
+  const [data, doc] = await Promise.all([load(), recentProfile(env)]);
   if (policies.get(raw) !== entry) {
     const current = policies.get(raw);
     return fresh(current) ? current.value : load();
@@ -36,13 +48,13 @@ export async function callPolicy(env, load) {
   if (!doc || typeof doc.has !== 'boolean') return data;
   let value = project(data);
   if (doc.has) {
-    if (doc.gone) return data;
+    if (doc.gone) throw Error('Profile document removed; retry after synchronization.');
     const saved = project(JSON.parse(doc.text));
     if (!saved) return data;
     if (!value || (saved.updated_at && (!value.updated_at || saved.updated_at >= value.updated_at))) value = saved;
   }
   if (!value) return data;
-  Object.assign(entry, {value, at});
+  if (entry.loading && at + TTL > Date.now()) policies.set(raw, {value, at});
   return value;
 }
 
@@ -61,7 +73,8 @@ export async function callCatalog(env) {
   const at = Date.now();
   // Only metadata, never a caller-filtered list. KV edge caching is not a
   // substitute for skipping get(): it still incurs a read on every invocation.
-  const value = await env.STATE.get('tools',{type:'json',cacheTtl:30});
+  const result = await env.STATE.get('tools',{type:'json',cacheTtl:30});
+  const value = typeof result === 'string' ? JSON.parse(result) : result;
   if (catalogs.get(raw) !== entry) {
     const current = catalogs.get(raw);
     return fresh(current) ? current.value : value;
