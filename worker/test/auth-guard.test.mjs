@@ -44,8 +44,8 @@ test('S4b: serialized metadata reservations enforce both limits, expiry and guar
 test('metadata: latest 100 digests expire after 30 days; event window is per address',()=>{
   const state={}, ttl=30*86400000;
   const digest=i=>String(i).padStart(64,'0');
-  for(let i=0;i<101;i++) metadataStep(state,{op:'metadata_accept',digest:digest(i)},0);
-  assert.equal(state.known.length,100);
+  for(let i=0;i<101;i++) metadataStep(state,{op:'metadata_approved',digest:digest(i)},0);
+  assert.equal(state.approved.length,100);
   const check=(i,at)=>{
     state.entries=Array.from({length:200},()=>({caller:'other',at}));
     return metadataStep(state,{op:'metadata_fetch',caller:'me',digest:digest(i)},at);
@@ -56,6 +56,25 @@ test('metadata: latest 100 digests expire after 30 days; event window is per add
   const event=(caller,at)=>metadataStep(state,{op:'metadata_event',caller},at);
   assert.equal(event('a',0),true); assert.equal(event('b',0),true);
   assert.equal(event('a',599999),false); assert.equal(event('a',600000),true);
+});
+
+test('metadata upgrade: restore approved URLs from existing grants, not old parse hits; preserve budget and KV',async()=>{
+  const storage=mem(), gid='a'.repeat(32), url='https://approved.example/client';
+  const digest=async id=>Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(id))).toString('hex');
+  const old=await digest('https://unapproved.example/client');
+  const entries=Array.from({length:200},()=>({caller:'other',at:Date.now()}));
+  await storage.put('metadata-fetch-window',{known:[{digest:old,at:Date.now()}],entries});
+  const record={gid,client_id:url,refresh_hash:'b'.repeat(64)};
+  const kv={list:async({prefix})=>({keys:[{name:prefix+gid}],list_complete:true}),get:async()=>Object.freeze(record)};
+  const guard=new AuthGuard({storage,blockConcurrencyWhile:fn=>fn()},{STATE:kv});
+  const env={AUTH_GUARD:{idFromName:n=>n,get:()=>({fetch:(u,init)=>guard.fetch(new Request(u,init))})}};
+  assert.equal(await reserveMetadata(env,'192.0.2.1',await digest(url)),true);
+  assert.equal(await reserveMetadata(env,'192.0.2.1',old),false);
+  const saved=await storage.get('metadata-fetch-window');
+  assert.equal(saved.entries.length,200);
+  assert.equal(saved.approved.length,1);
+  assert.equal(saved.known,undefined);
+  assert.ok(!JSON.stringify(saved).includes(url));
 });
 
 test('recent admin addresses: hashes only, latest 20, exact IP, expiry at 30 days',async()=>{

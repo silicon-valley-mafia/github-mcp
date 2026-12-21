@@ -42,6 +42,13 @@ jobs:
           /tmp/pw/node_modules/.bin/esbuild worker/src/index.js --bundle --format=esm --platform=neutral \
             --keep-names --target=es2022 --outfile=/tmp/worker-bundle.mjs --log-level=warning
           echo "__name calls in the bundle: $(grep -o '__name(' /tmp/worker-bundle.mjs | wc -l)"
+      - name: OAuth browser approval, PKCE and refresh (isolated source and bundle)
+        working-directory: worker
+        env:
+          PW_DIR: /tmp/pw
+        run: |
+          node test-browser/oauth-flow.mjs
+          WORKER_MODULE=/tmp/worker-bundle.mjs node test-browser/oauth-flow.mjs
       - name: Browser check on the source
         working-directory: worker
         run: PW_DIR=/tmp/pw SHOT_DIR=/tmp/shots/source node test-browser/admin-page.mjs
