@@ -1,7 +1,7 @@
 // Auto-paging with a cap (TODO-6 output shaping, research item #13): one call with `all_pages: true` makes the runner
 // fetch the following pages itself, for every official / hosted list tool that pages by `page`+`perPage` or by
 // `after` cursor. Never unbounded, never silently incomplete:
-//  - whole pages only, so the continuation is exact: `_auto_paging.next` = the arguments for the next call
+//  - whole pages when possible, whole items with page_offset on oversized first pages: `_auto_paging.next` = the arguments for the next call
 //    ({page, perPage} or {after}); null when the list is complete;
 //  - stops at max_items (default 200, max 1000; whole pages), max 20 pages, the time budget (AUTO_PAGING_MS,
 //    default 40 s - clients time out at 60-120 s) or the reply budget (OUTPUT_MAX_CHARS; the page that would cross it
@@ -37,6 +37,7 @@ export function augmentTool(tool) {
     description: `${tool.description || ""} [custom-github-mcp: all_pages=true fetches the following pages too, capped by max_items; the reply's _auto_paging.next continues exactly]`.trim(),
     inputSchema: { ...s, properties: { ...s.properties,
       all_pages: { type: "boolean", description: "Fetch the following pages too (whole pages, capped). Default false." },
+      page_offset: {type:'integer', minimum:0, description:'With all_pages: skip exactly this many already returned items in the starting page. Use _auto_paging.next.'},
       max_items: { type: "integer", description: `With all_pages: stop after about this many items (default ${MAX_ITEMS_DEFAULT}, max ${MAX_ITEMS_CAP}; whole pages)` },
     } },
   };
@@ -63,7 +64,7 @@ function listPath(v, path = [], depth = 0, best = null) {
 const getAt = (v, p) => p.reduce((o, k) => (o == null ? undefined : o[k]), v);
 function setAt(v, p, x) {
   if (!p.length) return x;
-  return { ...v, [p[0]]: setAt(v[p[0]], p.slice(1), x) };
+  return { ...v, [p[0]]: setAt(v?.[p[0]], p.slice(1), x) };
 }
 // GraphQL-style pageInfo anywhere (depth <= 3).
 function pageInfo(v, depth = 0) {
@@ -77,7 +78,8 @@ const isErr = (r) => !r || r.error || (r.result && r.result.isError);
 // Runs one paged call. call(args) -> JSON-RPC reply. Returns a reply.
 export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now }) {
   const mode = pageMode(tool, args || {});
-  const { all_pages, max_items, ...base } = args || {};
+  const { all_pages, max_items, page_offset: skip = 0, ...base } = args || {};
+  if (!Number.isSafeInteger(skip) || skip < 0 || (skip && (!mode || !all_pages))) throw Error('page_offset requires all_pages and a non-negative integer');
   if (!all_pages || !mode) return call(base);
   const want = Math.min(MAX_ITEMS_CAP, Math.max(1, Number(max_items) || MAX_ITEMS_DEFAULT));
   const perKey = mode === "page" ? (tool.inputSchema.properties.perPage ? "perPage" : "per_page") : (tool.inputSchema.properties.perPage ? "perPage" : null);
@@ -97,15 +99,37 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   if (isErr(first) || v0 === undefined) return first; // errors and non-JSON replies pass through unchanged
   const lp = listPath(v0);
   if (!lp) return first;
-  // Never claim a page that downstream shaping would silently split.
-  if (maxChars && ser(v0).length > maxChars - 500) {
-    const retry = mode === 'page' ? {page:pageNo,[perKey]:per} : (cursor ? {after:cursor} : {});
-    const out = {items:[], _auto_paging:{pages:0,items:0,complete:false,stopped_by:'reply_budget',next:retry,
-      error:'First page exceeds the reply budget. Narrow the query or request a smaller page from the same starting record.'}};
-    return {...first,result:{...first.result,content:[{type:'text',text:ser(out)}],
-      ...(first.result.structuredContent !== undefined ? {structuredContent:out} : {})}};
+  const rows = getAt(v0, lp.path);
+  if (skip > rows.length) throw Error('page_offset exceeds the returned page; check for changes and restart pagination');
+  let items = rows.slice(skip), pages = 1, lastLen = rows.length;
+  let merged = setAt(v0, lp.path, items);
+  // Keep the original upstream page boundaries. A cursor names the start of
+  // the source page, NOT its end: the latter would skip undelivered rows.
+  if (maxChars && items.length && ser(merged).length > maxChars - 500) {
+    const partial = n => {
+      const next = {all_pages:true, ...(mode === 'page' ? {page:pageNo} : cursor ? {after:cursor} : {}),
+        ...(perKey ? {[perKey]:per} : {}), page_offset:skip+n};
+      const meta = {pages:0,items:n,complete:false,stopped_by:'reply_budget',next};
+      if (!n) meta.error = 'A single item exceeds the reply budget. Narrow the query or increase OUTPUT_MAX_CHARS before retrying.';
+      const prefix = items.slice(0,n);
+      let body = Array.isArray(v0) ? {items:prefix} : setAt(v0,lp.path,prefix);
+      if (mode === 'cursor') body = setPageInfo(body,{hasNextPage:true,endCursor:null});
+      const out = {...body,_auto_paging:meta};
+      if (ser(out).length <= maxChars) return out;
+      // Large sibling metadata must not crowd out otherwise deliverable rows.
+      return {...setAt({},lp.path.length ? lp.path : ['items'],prefix),_auto_paging:meta};
+    };
+    let lo = 0, hi = items.length;
+    while (lo < hi) {
+      const mid = Math.ceil((lo+hi)/2);
+      if (ser(partial(mid)).length <= maxChars) lo=mid; else hi=mid-1;
+    }
+    if (lo < items.length) {
+      const out = partial(lo);
+      return {...first,result:{...first.result,content:[{type:'text',text:ser(out)}],
+        ...(first.result.structuredContent !== undefined ? {structuredContent:out} : {})}};
+    }
   }
-  let merged = v0; let items = getAt(v0, lp.path).slice(); let pages = 1; let lastLen = items.length;
   let info = mode === "cursor" ? pageInfo(v0) : null;
   let stop = null; let error = null;
   const hasMore = () => (mode === "page" ? lastLen >= per : !!(info && info.hasNextPage && info.endCursor));
@@ -162,10 +186,10 @@ export function makePager(cfg = pagerConfig(), getMaxChars = () => 0) {
   async function handleCall(msg, send, list) {
     const p = msg.params || {};
     const a = p.arguments || {};
-    if (!("all_pages" in a) && !("max_items" in a)) return send(msg);
+    if (!("all_pages" in a) && !("max_items" in a) && !("page_offset" in a)) return send(msg);
     let tool = tools.get(p.name);
     if (!tool && a.all_pages) { await list(); tool = tools.get(p.name); }
-    if (!tool) { const { all_pages, max_items, ...rest } = a; return send({ ...msg, params: { ...p, arguments: rest } }); }
+    if (!tool) { if (a.page_offset !== undefined) throw Error('page_offset requires a discovered pageable tool'); const { all_pages, max_items, ...rest } = a; return send({ ...msg, params: { ...p, arguments: rest } }); }
     let n = 0;
     const r = await autoPage({ tool, args: a, cfg, maxChars: getMaxChars(),
       call: (args) => { n++; return send({ ...msg, id: n === 1 ? msg.id : `${msg.id}-p${n}`, params: { ...p, arguments: args } }); } });

@@ -27,7 +27,8 @@ test('A-01: mixed PR schema reads all files and resumes at page 3; only review t
   assert.deepEqual(first._auto_paging.next,{page:3,perPage:1});
   assert.deepEqual((await run(first._auto_paging.next)).items,['three']);
   const over=parse(await autoPage({tool,args:{method:'get_files',perPage:3,all_pages:true},cfg:{timeMs:40000},maxChars:10000,call:async()=>reply(['a'.repeat(6000),'b'.repeat(6000)])}));
-  assert.equal(over._auto_paging.complete,false);assert.equal(over._auto_paging.items,0);assert.equal(over._auto_paging.next.page,1);
+  assert.equal(over._auto_paging.complete,false);assert.equal(over._auto_paging.items,1);assert.equal(over._auto_paging.next.page,1);
+  assert.equal(over._auto_paging.next.page_offset,1);assert.deepEqual(over.items,['a'.repeat(6000)]);
   const reviews={method:'get_review_comments'};
   const threads=await run(reviews,async a=>reply({threads:[a.after||'a'],pageInfo:{hasNextPage:!a.after,endCursor:a.after?null:'b'}}));
   assert.deepEqual(threads.threads,['a','b']);
