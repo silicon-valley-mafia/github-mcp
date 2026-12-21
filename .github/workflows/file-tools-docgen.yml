@@ -20,5 +20,5 @@ jobs:
           node scripts/gen-commands-doc.mjs
           git add -u -- docs/commands docs/TOOLS.md
           git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m 'Regenerate command reference for bounded retries and split downloads'
-          git pull --rebase origin file-tools-fixes-2
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' pull --rebase origin file-tools-fixes-2
           git push origin HEAD:refs/heads/file-tools-fixes-2

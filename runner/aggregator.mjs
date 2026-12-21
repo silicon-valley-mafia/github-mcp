@@ -820,7 +820,7 @@ export const CUSTOM_TOOLS = [
       "(\"120-160\", \"120-\" = to the end; reply gives lines.total; numbered: true gives \"N<tab>line\" for patch_text " +
       "lines edits). as=\"none\": facts only (checksums). as=\"link\" (or a slice too big to inline): a resource_link " +
       "github://owner/repo/path?ref=&offset=&length= for resources/read (up to 200000 bytes per link), plus read_calls " +
-      "(max 8 read_file_any_size calls that return it inline) and read_calls_next_offset for clients without " +
+      "(max 8 pinned file or blob calls that return it inline) and read_calls_next_offset for clients without " +
       "resources/read. as=\"image\": PNG/JPEG/GIF/WebP up to 1 MiB (whole file) as an MCP image item for " +
       "vision-capable clients (e.g. interactive-runner screenshots), plus the facts as text.",
     inputSchema: S({
@@ -1065,6 +1065,9 @@ export function makeTools({ gh, fetchImpl = fetch }) {
           out.image = { mime: kind, bytes: buf.length, note: "the picture follows as an MCP image content item" };
           out[IMAGE_ITEM] = { type: "image", data: buf.toString("base64"), mimeType: kind };
         }
+      } else if (!pin && slice.length && (as === 'link' || (as !== 'none' && slice.length > maxInline))) {
+        out.content_note = 'commit unavailable; use pinned blob slices in read_calls';
+        calls();
       } else if (as === "none") out.content_note = "content not requested";
       else if (as === "link") {
         const l = link();
