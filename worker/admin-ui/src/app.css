@@ -75,6 +75,11 @@ nav a:focus-visible { outline-offset:-4px }
 .inbox a { padding:8px; background:var(--tint); margin-top:4px }
 dialog[open],dialog section { display:grid; gap:12px; grid-template-columns:minmax(0,1fr) }
 dialog { max-height:90dvh; overflow:auto }
+dialog .choices { flex-wrap:wrap; margin:4px 0 }
+dialog .review-bar { bottom:0; flex-wrap:wrap }
+dialog .review-bar[hidden] { display:none }
+dialog.agent-risk { border:4px solid var(--danger) }
+dialog .chip-row li,dialog button { max-width:100%; overflow-wrap:anywhere }
 .tick { display:flex; gap:12px; align-items:center }
 .tick input { margin:0; width:44px; height:44px; accent-color:var(--accent) }
 @media(max-width:360px) { header { font-size:16px; padding:8px } header .danger { padding-inline:16px } }

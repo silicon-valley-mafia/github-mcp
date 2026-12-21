@@ -43,7 +43,8 @@ async function scan(page) {
 async function exercise(browser, width, height, colorScheme) {
   const server = await startAdmin();
   await seedQuota(server.env);
-  const page = await browser.newPage({ viewport: {width,height}, colorScheme });
+  const context = await browser.newContext({ viewport: {width,height}, colorScheme });
+  const page = await context.newPage();
   page.setDefaultTimeout(8000);
   const errors = [], seen = new Set(), clicked = new Set();
   const key = el => `${location.pathname}${document.querySelector('form') ? ':login' : ''} :: ${el.getAttribute('href') || el.name || el.textContent.trim()}`;
@@ -319,6 +320,8 @@ async function exercise(browser, width, height, colorScheme) {
           await scan(page);
           await click(button('Settings'));
           assert.equal(await page.locator('main dt').count(),19);
+          await click(button('Edit'));
+          await click(button('Discard draft'));
           const edit = page.getByText('Edit on the classic page',{exact:true});
           assert.equal(await edit.getAttribute('href'),'/admin/connections#:~:text=' + encodeURIComponent(conn));
           await click(edit);
@@ -336,6 +339,182 @@ async function exercise(browser, width, height, colorScheme) {
         await inventory();
         await click(button('Retry'));
         await search.waitFor();
+        const setup = page.getByRole('dialog',{name:'New agent'});
+        const editor = page.getByRole('dialog',{name:'Edit agent'});
+        const review = page.getByRole('dialog',{name:'Review and save'});
+        const entered = 'a0b1c2d3e4f50617';
+        const fill = async (container,name,value) => {
+          const field = container.locator(`input[name="${name}"]`);
+          await click(field);
+          await field.fill(value);
+        };
+        const inspect = async container => {
+          for (const control of await container.locator(controls).all()) {
+            if (await control.isVisible() && await control.isEnabled()) seen.add(await control.evaluate(key));
+          }
+          await scan(page);
+        };
+        const commit = async name => {
+          const loaded = page.waitForEvent('domcontentloaded');
+          await click(button(name));
+          await loaded;
+        };
+        await click(button('New agent'));
+        await click(button('Cancel setup'));
+        await click(button('New agent'));
+        await fill(setup,'id',entered);
+        await fill(setup,'label','Review fixture');
+        await inspect(setup);
+        await click(button('Next'));
+        await click(button('Previous'));
+        await click(button('Next'));
+        await inspect(setup);
+        for (const choice of ['full','read-write','read-only']) await click(setup.locator(`button:text-is("${choice}")`));
+        await click(button('Next'));
+        await fill(setup,'repos','org/one');
+        await inspect(setup);
+        await click(button('Add typed label'));
+        await click(button('Remove org/one'));
+        await fill(setup,'repos','org/one');
+        await click(button('Add typed label'));
+        await click(button('Next'));
+        await inspect(setup);
+        for (const identity of ['user','reserve','auto']) await click(setup.locator(`button:text-is("${identity}")`));
+        await fill(setup,'extra_tokens','none');
+        await fill(setup,'token_access','main');
+        await click(button('Review setup'));
+        await button('Save changes').waitFor();
+        await scan(page);
+        assert.match(await review.textContent(), /once connected/);
+        await commit('Save changes');
+        await page.locator('main dl').waitFor();
+        const created = server.stored().connections[entered];
+        assert.equal(created.label,'Review fixture');
+        assert.equal(created.tier,'read-only');
+        assert.deepEqual(created.repos,['org/one']);
+        assert.deepEqual(created.token_access,['main']);
+        assert.equal(created.extra_tokens,'none');
+        await click(button('Edit'));
+        await inspect(editor);
+        for (const field of await editor.locator('input').all()) await click(field);
+        for (const choice of await editor.locator('.choices button').all()) await click(choice);
+        for (const toggle of await editor.getByRole('switch').all()) { await click(toggle); await click(toggle); }
+        await click(button('Remove org/one'));
+        await click(button('org/one'));
+        await fill(editor,'repos','org/two');
+        await click(button('Add typed label'));
+        await click(button('Remove org/two'));
+        await click(editor.locator('button:text-is("auto")'));
+        await fill(editor,'full_app','5');
+        await click(button('Review and save'));
+        await button('Save changes').waitFor();
+        assert.ok(await review.evaluate(node=>node.classList.contains('agent-risk')));
+        await scan(page);
+        await page.keyboard.press('Shift+Tab');
+        assert.ok(await button('Save changes').evaluate(node=>node===document.activeElement));
+        await page.keyboard.press('Tab');
+        assert.ok(await button('Cancel review').evaluate(node=>node===document.activeElement));
+        await page.keyboard.press('Escape');
+        await review.waitFor({state:'hidden'});
+        assert.equal(await editor.locator('[name=full_app]').inputValue(),'5');
+        await click(button('Review and save'));
+        await button('Save changes').waitFor();
+        await click(button('Cancel review'));
+        await click(button('Discard draft'));
+        assert.deepEqual(server.stored().connections[entered],created);
+        await click(button('Edit'));
+        await fill(editor,'calls_per_minute','12');
+        // Simulate another tab changing two fields; neither choice writes.
+        const concurrent = server.stored();
+        concurrent.connections[entered].label = 'Changed elsewhere';
+        concurrent.connections[entered].listing = 'compact';
+        server.m.set('profiles', JSON.stringify(concurrent));
+        await click(button('Review and save'));
+        await click(button('Use current').first());
+        await click(button('Keep mine').first());
+        assert.equal(await editor.locator('[name=calls_per_minute]').inputValue(),'12');
+        // Capture the real classic serialization without letting it change the fixture.
+        const classicPage = await page.context().newPage();
+        classicPage.setDefaultTimeout(8000);
+        classicPage.on('dialog', dialog => dialog.accept());
+        const saveURL = server.base + '/admin/api/connection';
+        const isSave = req => req.url() === saveURL && req.method() === 'POST';
+        let classicBytes;
+        try {
+          await classicPage.route(saveURL, r => r.fulfill({status:400,json:{error:'fixture only'}}));
+          await classicPage.goto(server.base + '/admin/connections');
+          await classicPage.locator(`#rows tr[data-id="${entered}"] code`).first().click();
+          await classicPage.locator('#cpb [data-k=calls_per_minute]').fill('12');
+          await classicPage.locator('#cpb [data-k=listing]').selectOption({value:''});
+          const captured = classicPage.waitForRequest(isSave);
+          await classicPage.locator('#cpb [data-a=save]').click();
+          classicBytes = (await captured).postDataBuffer();
+        } finally {
+          await classicPage.close();
+        }
+        const submitted = page.waitForRequest(isSave);
+        await click(button('Review and save'));
+        assert.deepEqual((await submitted).postDataBuffer(),classicBytes);
+        assert.equal(await review.count(),0);
+        await button('Undo').waitFor();
+        assert.deepEqual(server.stored().connections[entered],{...created,label:'Changed elsewhere',calls_per_minute:12});
+        await click(button('Undo'));
+        await commit('Save changes');
+        await page.locator('main dl').waitFor();
+        assert.deepEqual(server.stored().connections[entered],concurrent.connections[entered]);
+
+        // Synthetic OAuth profile only: no provider calls, refresh tokens or live sign-ins.
+        const oauthId = '8b8b8b8b8b8b8b8b';
+        const fixture = server.stored();
+        fixture.connections[oauthId] = {...created,label:'OAuth: Fixture',oauth_idle_days:30,
+          full_app:{max_risk:3,allow:[],deny:[]},expires_at:'2099-12-01T04:05:06.789Z'};
+        server.m.set('profiles',JSON.stringify(fixture));
+        const localExpiry = '2098-06-15T12:34';
+        const isoExpiry = await page.evaluate(value=>new Date(value).toISOString(),localExpiry);
+        const other = await context.newPage();
+        other.setDefaultTimeout(8000);
+        other.on('dialog',dialog=>dialog.accept());
+        try {
+          await other.route(saveURL,r=>r.fulfill({status:400,json:{error:'fixture only'}}));
+          await other.goto(server.base+'/admin/connections');
+          await other.locator(`#rows tr[data-id="${oauthId}"] code`).first().click();
+          await other.locator('#cpb [data-k=expires_at]').fill(localExpiry);
+          await other.locator('#cpb [data-k=full_app]').fill('2');
+          await other.locator('#cpb [data-k=oauth_idle_days]').fill('14');
+          const captured = other.waitForRequest(isSave);
+          await other.locator('#cpb [data-a=save]').click();
+          classicBytes = (await captured).postDataBuffer();
+        } finally { await other.close(); }
+        await page.goto(current+'/'+oauthId);
+        await click(button('Edit'));
+        await fill(editor,'expires_at',isoExpiry);
+        await fill(editor,'full_app','2');
+        await fill(editor,'oauth_idle_days','14');
+        const oauthSave = page.waitForRequest(isSave);
+        await click(button('Review and save'));
+        assert.deepEqual((await oauthSave).postDataBuffer(),classicBytes);
+        await button('Undo').waitFor();
+        assert.equal(await review.count(),0);
+        assert.deepEqual(server.stored().connections[oauthId],{...fixture.connections[oauthId],
+          full_app:{max_risk:2,allow:[],deny:[]},expires_at:isoExpiry,oauth_idle_days:14});
+        await click(page.getByText('Back to agents',{exact:true}));
+        await search.waitFor();
+        const checks = page.locator('main input[type=checkbox]');
+        const selected = await checks.evaluateAll(nodes=>nodes.map(node=>node.name.slice(7)));
+        assert.ok(selected.length>=2);
+        for (const checkbox of await checks.all()) await click(checkbox);
+        const beforeBulk = server.stored().connections;
+        await click(button('Review switch off'));
+        await button('Switch off selected').waitFor();
+        await scan(page);
+        assert.equal(await review.locator('h3').count(),selected.length);
+        for (const key of selected) assert.ok((await review.textContent()).includes(key));
+        await commit('Switch off selected');
+        await search.waitFor();
+        for (const key of selected) {
+          assert.deepEqual(server.stored().connections[key],{...beforeBulk[key],enabled:false});
+          assert.equal(server.stored().history[key][0].profile.enabled,true);
+        }
       }
       if (classic && id !== 'home' && id !== 'agents') {
         await click('main a');
@@ -378,7 +557,7 @@ async function exercise(browser, width, height, colorScheme) {
     throw error;
   } finally {
     await writeFile(join(out,'report.json'),JSON.stringify(report,null,2));
-    await page.close();
+    await context.close();
     server.close();
   }
 }

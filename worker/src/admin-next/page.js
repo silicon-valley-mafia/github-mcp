@@ -14,7 +14,8 @@ export function nextAsset(path) {
   } });
 }
 
-export function nextPage(signedIn, mode, nonce) {
+export function nextPage(signedIn, mode, nonce, build = '') {
+  const safeBuild = String(build).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll("'", '&#39;');
   const [js, css] = assets;
   const required = mode === 'both' ? 'required' : '';
   const login = `<main class="login"><h1>Sign in to github-mcp</h1>
@@ -29,7 +30,7 @@ export function nextPage(signedIn, mode, nonce) {
     <script nonce="${nonce}">try{const mode=localStorage.getItem("admin-theme");if(mode==="dark"||mode==="light")document.documentElement.dataset.theme=mode}catch{}</script>
     <link nonce="${nonce}" rel="stylesheet" href="${url(css)}">
     <script nonce="${nonce}" type="module" src="${url(js)}"></script></head>
-    <body>${signedIn ? '<svg aria-hidden="true" width="0" height="0" hidden></svg><main></main>' : login}
+    <body data-build="${signedIn ? safeBuild : ''}">${signedIn ? '<svg aria-hidden="true" width="0" height="0" hidden></svg><main></main>' : login}
     <noscript>Enable JavaScript to use this page.</noscript></body></html>`;
   return new Response(html, { headers: {
     'Content-Type': 'text/html; charset=utf-8',

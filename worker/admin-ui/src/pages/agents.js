@@ -1,3 +1,4 @@
+import { agentActions, agentEdit } from "./agent-edit.js";
 import { request } from "../core/api.js";
 import { action, element, link, segments } from "../ui/components.js";
 
@@ -64,6 +65,7 @@ function agentList(box, rows) {
     });
     count.textContent = total ? "Agents: " + total : "No matching agents";
   }
+  agentActions(box, rows, cards);
   search.oninput = apply;
   box.append(label, segments("Filter agents", ["All", "On", "Off", "Stopped", "Timed"], value => {
     filter = value;
@@ -100,7 +102,10 @@ function agentDetail(box, row) {
     const panel = element("section", "", "card");
     content.replaceChildren(panel);
     panel.append(element("h3", tab));
-    if (tab === "Settings") agentSettings(panel, row.profile);
+    if (tab === "Settings") {
+      panel.append(action("Edit", () => agentEdit(box, row, agentDetail)));
+      agentSettings(panel, row.profile);
+    }
     if (tab === "History") {
       if (!row.history.length) panel.append(element("p", "No earlier versions"));
       for (const entry of row.history) {
