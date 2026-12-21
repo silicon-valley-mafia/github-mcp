@@ -181,8 +181,63 @@ test('bulk: silent leader retained immediately, replaced after 2 seconds without
     assert.equal(calls,2);
   } finally { held.release(); }
   await Promise.all(jobs);
-  assert.equal((await leader).hash,'fresh');
+  assert.equal((await leader).hash,'late');
   assert.equal((await callCatalog(env)).hash,'fresh');
+});
+
+test('bulk: 3 s KV with arrivals every 1 s for 10 s answers all callers in one read time',async t=>{
+  let now=0;
+  t.mock.method(Date,'now',()=>now);
+  const pending=[], answers=[], calls=[];
+  // No hash: keep missing the memo so traffic overlaps for the full ten seconds.
+  const env=owned({AUTH_GUARD:{},STATE:{get(key){
+    assert.equal(key,'tools');
+    const gate=barrier();
+    pending.push({start:now,gate});
+    return gate.wait;
+  }}});
+  for(let tick=0;tick<=12;tick++){
+    now=tick*1000;
+    for(const {start,gate} of pending)
+      if(now===start+3000)gate.release({tools:[],start});
+    if(tick<10){
+      const arrived=now;
+      calls.push(callCatalog(env).then(result=>{
+        answers[tick]={wait:now-arrived,start:result.start};
+      }));
+    }
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  await Promise.all(calls);
+  assert.deepEqual(pending.map(x=>x.start),[0,2000,4000,6000,8000]);
+  assert.deepEqual(answers,Array.from({length:10},(_,i)=>({
+    wait:i%2?2000:3000,start:Math.floor(i/2)*2000
+  })));
+});
+
+test('bulk: late profile results cannot bypass a newer revision floor',async t=>{
+  const f=await fixture(t,'floor'), held=barrier(), captured=barrier();
+  const env=wrapState(owned(f.env)), id=await keyId(f.env.MCP_KEY);
+  const get=f.env.STATE.get;
+  f.advance(5000);
+  f.env.STATE.get=async(k,o)=>{
+    const snapshot=await get(k,o);
+    if(k==='profiles' && f.counts.get===1){captured.release();await held.wait;}
+    return snapshot;
+  };
+  const read=()=>loadProfilesForCall(env,id);
+  const first=read();
+  await captured.wait;
+  f.advance(2000);
+  const doc=JSON.parse(f.db.get('profiles'));
+  doc.updated_at=new Date(Date.now()).toISOString();
+  doc.connections[id].enabled=false;
+  f.db.set('profiles',JSON.stringify(doc));
+  try { assert.equal((await read()).connections[id].enabled,false); }
+  finally { held.release(); }
+  await assert.rejects(first,ProfilePending);
+  assert.equal((await read()).connections[id].enabled,false);
+  assert.equal(f.counts.get,2);
 });
 
 test('bulk: normal profile KV starts before guard resolves and reads once',async t=>{

@@ -15,7 +15,7 @@ export async function bounded(work, ms) {
 export function readFlights() {
   let slots = new WeakMap();
   function slot(raw) {
-    if (!slots.has(raw)) slots.set(raw, {generation:0});
+    if (!slots.has(raw)) slots.set(raw, {generation:0, sequence:0, published:0});
     return slots.get(raw);
   }
   return {
@@ -25,22 +25,27 @@ export function readFlights() {
       s.generation++;
       delete s.active;
     },
-    async read(env, ms, load, publish, changed, version) {
+    async read(env, ms, load, publish, changed, version, ownResult = value => value) {
       const raw = env.__rawState || env.STATE;
       const s = slot(raw);
       const ctx = env[readOwner]?.ctx;
       const share = typeof ctx?.waitUntil === 'function';
       let entry = share && s.active;
       const now = Date.now();
-      if (entry && (entry.version !== version || now < entry.at || now >= entry.expires || now >= entry.joinUntil)) {
-        s.generation++;
+      if (s.version !== version) {
+        s.version = version;
+        if (s.sequence) s.generation++;
+        delete s.active;
         entry = null;
       }
+      // Age closes admission, not the generation. Existing callers still
+      // finish on their original read, even under sustained slow storage.
+      if (entry && (now < entry.at || now >= entry.expires || now >= entry.joinUntil)) entry = null;
       const generation = s.generation;
       const valid = () => slots.get(raw) === s && s.generation === generation;
       const joining = !!entry;
       if (!entry) {
-        entry = {version, at:now, expires:now+ms, joinUntil:now+Math.min(ms,JOIN_MS)};
+        entry = {sequence:++s.sequence, at:now, expires:now+ms, joinUntil:now+Math.min(ms,JOIN_MS)};
         if (share) s.active = entry;
         entry.promise = (async () => {
           try {
@@ -51,7 +56,12 @@ export function readFlights() {
             }), ms);
             if (!valid()) return;
             if (share && Date.now() >= entry.expires) throw new Error('Hot read timed out');
-            return publish(result, entry.at);
+            // Validate/convert even a late answer, but never roll back a
+            // newer publication. A failed replacement does not win.
+            if (entry.sequence < s.published) return ownResult(result, entry.at);
+            const value = publish(result, entry.at);
+            s.published = entry.sequence;
+            return value;
           } finally {
             if (s.active === entry) delete s.active;
           }

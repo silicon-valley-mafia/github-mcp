@@ -63,13 +63,14 @@ export async function callPolicy(env, id, load) {
       if ('error' in result) throw result.error;
       return {snapshot:result.snapshot, doc};
     }, ({snapshot,doc},at) => resolvePolicy(raw,old,snapshot,doc,at),
-    () => callPolicy(env,id,load), revisions.get(raw));
+    () => callPolicy(env,id,load), revisions.get(raw),
+    ({snapshot,doc},at) => resolvePolicy(raw,old,snapshot,doc,at,false));
   } catch (error) {
     if (error instanceof ProfilePending) throw error;
     throw new ProfilePending();
   }
 }
-function resolvePolicy(raw, old, snapshot, doc, at) {
+function resolvePolicy(raw, old, snapshot, doc, at, cache = true) {
   let value = project(snapshot.data), saved;
   if (!doc) {
     const now = Date.now();
@@ -78,7 +79,7 @@ function resolvePolicy(raw, old, snapshot, doc, at) {
       console.warn('AuthGuard unavailable on profile refresh; checking fresh KV without caching.');
     }
     // A miss for a new ID can happen while other IDs are still warm.
-    if (policies.get(raw) === old) policies.delete(raw);
+    if (cache && policies.get(raw) === old) policies.delete(raw);
   } else {
     if (typeof doc.has !== 'boolean' || doc.gone || Date.now()-at >= POLICY_MS) throw new ProfilePending();
     observe(raw, doc.required);
@@ -93,7 +94,7 @@ function resolvePolicy(raw, old, snapshot, doc, at) {
   const floor = revisions.get(raw);
   if (floor && (!value?.updated_at || value.updated_at < floor)) throw new ProfilePending('Profile synchronization pending');
   observe(raw, value?.updated_at);
-  if (doc && value) {
+  if (cache && doc && value) {
     policies.set(raw, saved ? {value,at,guardText:doc.text,guardValue:saved} : {value,at});
   }
   return value || snapshot.data;
@@ -112,9 +113,11 @@ export async function callCatalog(env) {
   // Only metadata, never a caller-filtered list. KV edge caching is not a
   // substitute for skipping get(): it still incurs a read on every invocation.
   return toolReads.read(env, CATALOG_MS,
-    () => env.STATE.get('tools',env.AUTH_GUARD ? {type:'json',cacheTtl:30} : 'json'),
-    (result,at) => {
-      const value = typeof result === 'string' ? JSON.parse(result) : result;
+    async () => {
+      const result = await env.STATE.get('tools',env.AUTH_GUARD ? {type:'json',cacheTtl:30} : 'json');
+      return typeof result === 'string' ? JSON.parse(result) : result;
+    },
+    (value,at) => {
       if (env.AUTH_GUARD && value?.hash && Array.isArray(value.tools)) catalogs.set(raw, {value, at});
       return value;
     }, () => callCatalog(env), !!env.AUTH_GUARD);

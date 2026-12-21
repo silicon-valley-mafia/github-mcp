@@ -300,14 +300,19 @@ async function getRunner(env, fresh = false, role = "a") {
   const binding = env.__rawState || env.STATE;
   if (!fresh && m.kv === binding && m.runner !== undefined && Date.now() - m.at < MEM_TTL_MS) return m.runner;
   // Forced probes and handover checks never join an ordinary memo refill.
+  // Ordinary overlapping refills share a lineage. Registration, forget and
+  // forced probes replace it, so they still win against late ordinary reads.
+  const lineage = m.lineage ??= {};
+  const ownRunner = r => mems[role].kv === binding && mems[role].lineage !== lineage
+    ? mems[role].runner : r || null;
   const publish = (r,at=Date.now()) => {
-    if (mems[role] !== m) return fresh || mems[role].kv !== binding ? r : mems[role].runner;
+    if (mems[role] !== m && (fresh || mems[role].lineage !== lineage)) return fresh ? r : ownRunner(r);
     if (r && !sameRunner(m.runner, r)) observeWake(role, r.at);
-    mems[role] = { kv: binding, runner: r || null, at };
+    mems[role] = { kv: binding, runner: r || null, at, lineage:fresh ? {} : lineage };
     return mems[role].runner;
   };
   if (fresh) return publish(await readRunner(env,role));
-  return runnerReads[role].read(env,MEM_TTL_MS,()=>readRunner(env,role),publish,()=>getRunner(env,false,role),m);
+  return runnerReads[role].read(env,MEM_TTL_MS,()=>readRunner(env,role),publish,()=>getRunner(env,false,role),lineage,ownRunner);
 }
 async function readRunner(env,role) {
   let r = await env.STATE.get(KEYS[role].runner, "json");
@@ -1861,18 +1866,21 @@ async function runtimeSettings(env) {
   const before = settingsMem, kv = env.STATE;
   if (before.kv === kv && before.v !== undefined && Date.now()-before.at < SETTINGS_TTL_MS) return before.v;
   const fallback = () => knownSettings.has(kv) ? knownSettings.get(kv) : before.kv === kv ? before.v : null;
-  return settingsReads.read(env,SETTINGS_TTL_MS,()=>Promise.allSettled([
-    Promise.resolve().then(()=>kv.get('settings','json')),
-    bounded(recentSettings(env),1500),
-  ]), ([stored,recent],at) => {
+  const resolve = ([stored,recent],at,cache=true) => {
     const doc = stored.status === 'fulfilled' ? stored.value : fallback();
     const guard = recent.value;
     const v = guard && (!doc?.updated_at || guard.updated_at >= doc.updated_at) ? guard : doc;
-    if (stored.status === 'fulfilled' || guard) knownSettings.set(kv,v || null);
-    if (stored.status === 'fulfilled' && recent.status === 'fulfilled' && settingsMem === before)
+    if (cache && (stored.status === 'fulfilled' || guard)) knownSettings.set(kv,v || null);
+    if (cache && stored.status === 'fulfilled' && recent.status === 'fulfilled' &&
+        (settingsMem === before || settingsMem.kv === kv))
       settingsMem = {kv, v:v || null, at};
     return v || null;
-  }, () => runtimeSettings(env), !!env.AUTH_GUARD).catch(fallback);
+  };
+  return settingsReads.read(env,SETTINGS_TTL_MS,()=>Promise.allSettled([
+    Promise.resolve().then(()=>kv.get('settings','json')),
+    bounded(recentSettings(env),1500),
+  ]), resolve, () => runtimeSettings(env), !!env.AUTH_GUARD,
+  (result,at) => resolve(result,at,false)).catch(fallback);
 }
 async function withSettings(env) {
   if (!env.STATE || env[independentPoll]) return env;
