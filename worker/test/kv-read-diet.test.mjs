@@ -1,0 +1,109 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import worker,{_resetMemory,_resetSettings} from '../src/index.js';
+import {keyId,loadProfilesForCall,saveProfiles} from '../src/profiles.js';
+import {wrapState} from '../src/auth-guard.js';
+import {cronOperation} from '../src/cron-state.js';
+import {resetHotReads,callCatalog,catalogChanged} from '../src/hot-reads.js';
+
+async function rig(t){
+  _resetMemory();
+  const reads=[],puts=[],objects=[],db=new Map(),storage=new Map();
+  const env={MCP_KEY:'counting-client-fixture-only',RUNNER_KEY:'counting-runner-fixture-only',TOOL_LISTING:'full',AUDIT:'off',GH_REPO:'test/source',
+    STATE:{async get(k,o){reads.push(k);const v=db.get(k)??null;return (o?.type||o)==='json'?JSON.parse(v):v;},
+      async put(k,v){puts.push(k);db.set(k,v);},async delete(k){puts.push(k);db.delete(k);}},
+    AUTH_GUARD:{idFromName:k=>k,get:()=>({fetch:async(_,init)=>{
+      const b=JSON.parse(init.body);objects.push(b.op);
+      if(b.op.startsWith('cron_'))return cronOperation({storage:{get:k=>storage.get(k),put:(k,v)=>storage.set(k,v)}},b);
+      if(b.op==='doc_put')storage.set(b.name,b.text);
+      if(b.op==='doc_get')return Response.json({has:storage.has(b.name),text:storage.get(b.name)});
+      return Response.json({ok:true});
+    }})}};
+  const id=await keyId(env.MCP_KEY);
+  const policy={seeded:true,version:1,connections:{[id]:{enabled:true,tier:'full'}},updated_at:'2025-01-01T00:00:00.000Z'};
+  db.set('profiles',JSON.stringify(policy));db.set('tools',JSON.stringify({hash:'first',tools:[{name:'get_me'}]}));
+  db.set('runner',JSON.stringify({url:'https://quiet-marble-otter.trycloudflare.com',run_id:'7',at:Date.now()}));
+  let forwards=0;
+  t.mock.method(globalThis,'fetch',async(_,init)=>{forwards++;return Response.json({jsonrpc:'2.0',id:JSON.parse(init.body).id,result:{content:[]}});});
+  const run=async(path,options)=>{
+    const waits=[];const r=await worker.fetch(new Request('https://test.workers.dev'+path,options),env,{waitUntil:p=>waits.push(p)});
+    await Promise.all(waits);assert.equal(r.status,200);return r.json();
+  };
+  const mcp=method=>run('/mcp',{method:'POST',headers:{authorization:'Bearer '+env.MCP_KEY,'content-type':'application/json'},body:JSON.stringify({id:1,jsonrpc:'2.0',method,params:method==='tools/call'?{name:'get_me',arguments:{}}:{}})});
+  return {env,db,id,policy,storage,objects,reads,puts,run,mcp,forwards:()=>forwards};
+}
+
+for(const [method,cold,warm,total] of [
+  ['tools/call',['settings','profiles','runner'],['profiles'],12],
+  ['tools/list',['settings','profiles','tools'],['profiles','tools'],21],
+  ['initialize',['settings','runner'],[],2],
+]) test('KV: ten sequential '+method+' calls, cold then nine warm',async t=>{
+  const f=await rig(t);const now=Date.now();t.mock.method(Date,'now',()=>now);
+  // Control: clear only the new projections. Keep the pre-existing settings
+  // and runner memo warm, as on c6c35402. Run the identical request twice.
+  for(const baseline of [true,false]){
+    _resetMemory();f.reads.length=0;f.objects.length=0;
+    for(let i=0;i<10;i++){
+      if(baseline)resetHotReads();
+      const n=f.reads.length;
+      const r=await f.mcp(method);assert.ok(r.result && !r.result.isError);
+      assert.deepEqual(f.reads.slice(n),i===0?cold:baseline?warm:[]);
+    }
+    assert.equal(f.reads.length,baseline?total:cold.length);
+    if(!baseline)assert.equal(f.objects.filter(x=>x==='doc_get').length,method==='initialize'?0:1);
+  }
+  assert.deepEqual(f.puts,[]);assert.equal(f.forwards(),method==='tools/call'?20:0);
+});
+
+test('KV: profile save wins immediately and during an outstanding older read',async t=>{
+  const f=await rig(t);const wrapped=wrapState(f.env);
+  const original=f.env.STATE.get;let release;
+  const gate=new Promise(r=>{release=r;});
+  f.env.STATE.get=async(k,o)=>{const v=await original(k,o);await gate;return v;};
+  const pending=loadProfilesForCall(wrapped);
+  f.policy.connections[f.id].enabled=false;
+  await saveProfiles(wrapped,f.policy);
+  release();assert.equal((await pending).connections[f.id].enabled,false);
+  const r=await f.mcp('tools/call');assert.equal(r.result.isError,true);assert.equal(f.forwards(),0);
+  assert.deepEqual(f.puts,['profiles']);assert.equal(f.reads.filter(k=>k==='profiles').length,1);
+});
+
+test('KV: expiry reconciles a newer guard copy despite stale edge KV; no stale-on-error',async t=>{
+  const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const read=()=>loadProfilesForCall(wrapState(f.env));
+  assert.ok((await read()).connections[f.id].enabled);
+  f.policy.connections[f.id].enabled=false;f.policy.updated_at=new Date(now+1).toISOString();
+  f.storage.set('profiles',JSON.stringify(f.policy));now+=29999;await read();assert.equal(f.reads.length,1);
+  now++;assert.equal((await read()).connections[f.id].enabled,false);assert.equal(f.reads.length,2);
+  now+=30000;f.env.STATE.get=async()=>{throw Error('offline');};await assert.rejects(read(),/offline/);
+});
+
+test('KV: settings DO covers propagation; catalog generation replaces a warm entry and expires',async t=>{
+  const f=await rig(t);let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const get=()=>callCatalog(wrapState(f.env));
+  assert.equal((await get()).hash,'first');catalogChanged(f.env,{tools:[],hash:'second'});
+  assert.equal((await get()).hash,'second');assert.deepEqual(f.reads,['tools']);
+  f.db.set('tools',JSON.stringify({hash:'third',tools:[]}));now+=30000;assert.equal((await get()).hash,'third');
+  f.storage.set('cron:runtime_settings',{updated_at:new Date(now).toISOString(),values:{PROFILES:'off'}});
+  _resetSettings();const r=await f.run('/health',{headers:{'x-runner-key':f.env.RUNNER_KEY}});
+  assert.equal(r.configured.profiles,false);assert.deepEqual(f.puts,[]);
+});
+
+test('KV: detailed health 10 cold gets vs 1 on each authenticated heartbeat, fresh on handover',async t=>{
+  const f=await rig(t),headers={'x-runner-key':f.env.RUNNER_KEY};
+  const detail=await f.run('/health',{headers});assert.equal(detail.runner_run_id,'7');assert.equal(f.reads.length,10);
+  for(const slot of ['runner','runner_b']){
+    headers['x-runner-poll']=slot;
+    for(const run_id of ['7','8']){
+      _resetSettings();f.reads.length=0;f.db.set(slot,JSON.stringify({run_id}));
+      const data=await f.run('/health',{headers});assert.equal(data[slot+'_run_id'],run_id);assert.deepEqual(f.reads,[slot]);
+    }
+  }
+  const anon=await f.run('/health',{headers:{'x-runner-poll':'runner'}});assert.equal(anon.runner_run_id,undefined);
+  for(const [path,key] of [['tokens','extra_tokens'],['connect','connect_app']]){
+    for(let i=0;i<2;i++){
+      _resetSettings();f.reads.length=0;await f.run('/runner/'+path,{headers});assert.deepEqual(f.reads,[key]);
+    }
+  }
+  assert.deepEqual(f.puts,[]);
+});
