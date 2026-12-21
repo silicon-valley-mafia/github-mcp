@@ -4,10 +4,10 @@ import { action, element, segments, chips, reviewBar, undoToast } from "../ui/co
 // Keep the classic rf() field order, including strings for numeric text inputs.
 export function agentWire(row,values,build,historyAt){
   const csv=value=>String(value??"").split(",").map(item=>item.trim()).filter(Boolean);
-  const text=(key,fallback)=>String(values[key]??"").trim()||fallback;
+  const text=(key,fallback)=>Array.isArray(values[key])?values[key].join(", "):String(values[key]??"").trim()||fallback;
   const app=values.full_app;
   const profile={
-    full_app:app&&typeof app==="object"?[String(app.max_risk),...app.allow.map(item=>"+"+item),...app.deny.map(item=>"-"+item),...app.tokens?["tokens"]:[]].join(" "):text("full_app","off"),
+    full_app:app&&typeof app==="object"?[String(app.max_risk)].concat(app.allow.map(item=>"+"+item),app.deny.map(item=>"-"+item),app.tokens?["tokens"]:[]).join(" "):text("full_app","off"),
     label:values.label,tier:values.tier,enabled:values.enabled,
     calls_per_minute:String(values.calls_per_minute??"")||null,
     repos:csv(values.repos),write_branches:csv(values.write_branches),deny_paths:csv(values.deny_paths),
@@ -105,6 +105,7 @@ async function agentReview(bodies,done,bulk=false,fresh=false,stale){
       if(bulk&&(keys.join()!=="enabled"||after.enabled!==false))throw new Error("Bulk can only switch agents off.");
       if(!keys.length)throw new Error("No changes to save.");
       sheet.append(element("h3",(after.label||"Agent")+" · "+body.id));
+      if(fresh)sheet.append(element("p",after.label+" has "+after.tier+" access to "+(after.repos.join(", ")||"all reachable repositories")+" using "+after.token_access+" tokens once connected."));
       for(const key of keys)sheet.append(element("p",key+": "+JSON.stringify(current[key])+" → "+JSON.stringify(after[key])));
       for(const item of assessment.items){
         if(item.level==="danger")danger=true;
@@ -158,7 +159,7 @@ async function agentReview(bodies,done,bulk=false,fresh=false,stale){
   sheet.append(save);
 }
 
-function agentSaved(host,row,body,profile){
+function agentSaved(host,row,body,profile,redraw){
   const status=agentMessage(host);
   status.textContent="Saved. Refreshing…";
   agentRead(row.id).then(latest=>{
@@ -167,7 +168,7 @@ function agentSaved(host,row,body,profile){
       return;
     }
     host.replaceChildren();
-    agentDetail(host,latest);
+    redraw(host,latest);
     const previous=latest.history[0];
     if(!previous||agentDelta(body.base,previous.profile).length){
       host.prepend(element("p","Saved. Previous version unavailable."));
@@ -189,6 +190,10 @@ function agentInput(box,key,title,values,changed){
   input.value=values[key]??"";
   input.oninput=()=>{
     values[key]=input.value;
+    if(key==="expires_at"){
+      if(!input.value)values[key]=null;
+      else if(Number.isFinite(Date.parse(input.value)))values[key]=new Date(input.value).toISOString();
+    }
     changed();
   };
   label.append(input);
