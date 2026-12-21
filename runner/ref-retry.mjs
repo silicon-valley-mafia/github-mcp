@@ -16,7 +16,7 @@
 export const REF_RETRY_TOOLS = new Set(["push_files", "create_or_update_file", "delete_file"]);
 
 // Messages GitHub / github-mcp-server give when the branch moved under a ref update or a contents-API commit.
-export const REF_RACE = /not a fast[- ]forward|failed to update reference|reference update failed|reference cannot be updated|is at [0-9a-f]{7,40} but expected [0-9a-f]{7,40}/i;
+export const REF_RACE = /not a fast[- ]forward|non-fast-forward|is at [0-9a-f]{7,40} but expected [0-9a-f]{7,40}/i;
 
 export const refRetryStats = { retried: 0, recovered: 0, gave_up: 0, last: null };
 
@@ -33,8 +33,16 @@ function textOf(out) {
 }
 
 // true = an MCP tools/call reply that failed because the branch moved (safe to repeat).
+const ambiguous = /\b5\d\d\b|\b408\b|bad gateway|timed? ?out|terminated|reset by peer|unexpected EOF|ECONN|socket hang up|transport error|outcome_unknown/i;
+function checked(msg, out) {
+  const text = textOf(out);
+  if (!out?.result?.isError || out.result._meta?.outcome_unknown) return out;
+  if (!ambiguous.test(text) && (REF_RACE.test(text) || !/failed to update reference|reference update failed|reference cannot be updated/i.test(text))) return out;
+  return { ...out, result: { ...out.result, _meta: {...out.result._meta, outcome_unknown:true},
+    content: [{type:'text',text:'OUTCOME_UNKNOWN: check branch history before retrying. ' + text}] } };
+}
 export function isRefRace(out) {
-  return !!(out && out.result && out.result.isError === true && REF_RACE.test(textOf(out)));
+  return !!(out && out.result && out.result.isError === true && !out.result._meta?.outcome_unknown && !ambiguous.test(textOf(out)) && REF_RACE.test(textOf(out)));
 }
 
 const DELAYS = [500, 1500, 3000];
@@ -45,11 +53,13 @@ export async function callWithRefRetry(call, msg, { tries = refRetryTries(), sle
   const name = msg && msg.method === "tools/call" && msg.params ? msg.params.name : null;
   let out = await call(msg);
   if (!REF_RETRY_TOOLS.has(name)) return out;
+  out = checked(msg, out);
   for (let i = 1; i < tries && isRefRace(out); i++) {
     stats.retried++;
     await sleep(DELAYS[Math.min(i - 1, DELAYS.length - 1)]);
-    out = await call(msg);
+    out = checked(msg, await call(msg));
     if (!isRefRace(out)) {
+      if (!out?.result || out.error || out.result.isError || out.result._meta?.outcome_unknown || !Array.isArray(out.result.content)) return out;
       stats.recovered++;
       stats.last = { tool: name, tries: i + 1, outcome: "recovered", at: new Date().toISOString() };
       return out;

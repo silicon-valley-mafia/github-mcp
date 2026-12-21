@@ -17,9 +17,12 @@ export function pagerConfig(env = process.env) {
 }
 
 // "page" | "cursor" | null for a tool definition.
-export function pageMode(tool) {
+export function pageMode(tool, args = {}) {
   const p = tool && tool.inputSchema && tool.inputSchema.properties;
   if (!p) return null;
+  if (tool.name === 'pull_request_read' && args.method && p.page && args.method !== 'get_review_comments') {
+    return ['get_files','get_commits','get_reviews','get_comments','get_check_runs'].includes(args.method) ? 'page' : null;
+  }
   if (p.after) return "cursor";
   if (p.page && (p.perPage || p.per_page)) return "page";
   return null;
@@ -73,12 +76,15 @@ const isErr = (r) => !r || r.error || (r.result && r.result.isError);
 
 // Runs one paged call. call(args) -> JSON-RPC reply. Returns a reply.
 export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now }) {
-  const mode = pageMode(tool);
+  const mode = pageMode(tool, args || {});
   const { all_pages, max_items, ...base } = args || {};
   if (!all_pages || !mode) return call(base);
   const want = Math.min(MAX_ITEMS_CAP, Math.max(1, Number(max_items) || MAX_ITEMS_DEFAULT));
   const perKey = mode === "page" ? (tool.inputSchema.properties.perPage ? "perPage" : "per_page") : (tool.inputSchema.properties.perPage ? "perPage" : null);
-  const per = Math.min(100, want, Number(base[perKey]) || 100);
+  const per = Math.min(100, Number(base[perKey]) || want);
+  if (tool.name === 'pull_request_read') {
+    if (mode === 'page') delete base.after; else delete base.page;
+  }
   const deadline = now() + cfg.timeMs;
   const limitChars = maxChars ? maxChars - 2000 : Infinity;
 
@@ -96,12 +102,18 @@ export async function autoPage({ tool, args, call, cfg, maxChars, now = Date.now
   let stop = null; let error = null;
   const hasMore = () => (mode === "page" ? lastLen >= per : !!(info && info.hasNextPage && info.endCursor));
   for (;;) {
+    if (mode === 'cursor' && (typeof info?.hasNextPage !== 'boolean' ||
+        (info.hasNextPage && (!info.endCursor || info.endCursor === cursor)))) {
+      stop = 'error'; error = 'Missing or non-advancing pageInfo; verify this page before continuing.'; break;
+    }
     if (!hasMore()) { stop = "complete"; break; }
     if (items.length >= want) { stop = "max_items"; break; }
     if (pages >= MAX_PAGES) { stop = "max_pages"; break; }
     if (now() >= deadline) { stop = "time"; break; }
     if (mode === "page") pageNo++; else cursor = info.endCursor;
-    const r = await call(pageArgs());
+    let r;
+    try { r = await call(pageArgs()); }
+    catch { stop = 'error'; error = 'Could not read the next page'; break; }
     const v = parse(r);
     const arr = v === undefined ? undefined : getAt(v, lp.path);
     if (isErr(r) || !Array.isArray(arr)) {

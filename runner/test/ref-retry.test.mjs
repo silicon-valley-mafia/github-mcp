@@ -82,11 +82,11 @@ test("non-tools/call messages pass straight through", async () => {
 });
 
 test("isRefRace: known race texts yes; success / other errors / malformed no", () => {
-  for (const t of [RACE, "Reference update failed", "Reference cannot be updated",
+  for (const t of [RACE, // Generic reference errors are not evidence of a rejected update.
     "refs/heads/b is at 0123456789abcdef0123456789abcdef01234567 but expected 89abcdef0123456789abcdef0123456789abcdef",
     "Update is NOT A FAST-FORWARD"]) assert.ok(isRefRace(err(t)), t);
   assert.ok(!isRefRace(ok(RACE)), "isError must be true");
-  for (const t of ["404 Not Found", "422 Validation Failed", "rate limit exceeded", "409 Conflict: sha does not match"]) {
+  for (const t of ["Reference update failed", "Reference cannot be updated", "404 Not Found", "422 Validation Failed", "rate limit exceeded", "409 Conflict: sha does not match"]) {
     assert.ok(!isRefRace(err(t)), t);
   }
   for (const v of [null, undefined, {}, { result: {} }, { result: { isError: true } }, { error: { message: RACE } }]) {
