@@ -805,3 +805,35 @@ test('signing cutover rejects old OAuth sessions and separated logins survive a 
   assert.equal((await mcp(rotated,ctx,fresh.tok.access_token)).status,200);
   assert.equal((await refresh(rotated,fresh)).status,200);
 });
+
+test('Basic without colon returns invalid_client on token and revoke', async () => {
+  const {env,ctx}=setup();
+  for(const path of ['/oauth/token','/oauth/revoke']) {
+    const init=form({grant_type:'refresh_token',token:'fixture'});
+    init.headers.authorization='Basic '+btoa('no-separator');
+    const r=await call(env,ctx,path,init);
+    assert.equal(r.status,401);
+    const body=await r.json();
+    assert.equal(body.error,'invalid_client');
+    assert.equal(body.error_description,'bad Basic authorization');
+  }
+});
+
+test('authorize GET: 60 unknown per address, never throttle approved DCR or URL clients', async t => {
+  const {env,ctx}=setup();
+  const url='https://owner.example/client.json';
+  t.mock.method(globalThis,'fetch',async input=>{
+    assert.equal(String(input),url);
+    return Response.json({client_id:url,redirect_uris:[CB]});
+  });
+  const dcr=(await register(env,ctx)).j.client_id;
+  for (const id of [dcr,url]) {
+    const page=await consent(env,ctx,id);
+    assert.equal((await approve(env,ctx,reqOf(await page.text()))).status,302);
+  }
+  for(let i=2;i<60;i++) assert.equal((await call(env,ctx,'/oauth/authorize')).status,400);
+  assert.equal((await call(env,ctx,'/oauth/authorize')).status,429);
+  assert.equal((await call(env,ctx,'/oauth/authorize',{headers:{'cf-connecting-ip':'192.0.2.41'}})).status,400);
+  for(const id of [dcr,url]) assert.equal((await consent(env,ctx,id)).status,200);
+  assert.equal((await call(env,ctx,'/oauth/authorize')).status,429);
+});
