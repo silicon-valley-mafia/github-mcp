@@ -24,7 +24,7 @@ Delete uploads made with upload_chunk from the runner (nothing on GitHub changes
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; repeating the call with the same key and arguments returns the first result and writes nothing twice
+- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
 
 ## When to use
 

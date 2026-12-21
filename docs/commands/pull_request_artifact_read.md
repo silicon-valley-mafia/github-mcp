@@ -30,7 +30,7 @@ List GitHub pull request artifact versions including their bodies. Names are san
 ## Extra arguments added by this server
 
 - `all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)
-- `idempotency_key` - any unique string for this exact write; repeating the call with the same key and arguments returns the first result and writes nothing twice
+- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
 - `keep_fields` - keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. `["number","title","user.login"]`; max 50
 - `max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)
 - `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)

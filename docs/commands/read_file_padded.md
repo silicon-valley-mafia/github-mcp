@@ -12,7 +12,7 @@
 
 ## What it does
 
-Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least min_output_bytes (default 65536), for clients that save big tool results to disk. Decode content_base64 only (ignore padding; gunzip it first when compression is gzip); check size and sha256 of the slice, then file_sha256 of the joined file. A bigger file comes back in parts: call again with offset = next_offset until it is null. Give path (+ ref) or blob_sha.
+Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least min_output_bytes (default 65536), for clients that save big tool results to disk. Decode content_base64 only (ignore padding; gunzip it first when compression is gzip); check size and sha256 of the slice, then file_sha256 of the joined file. A bigger file comes back in parts: use next_call with blob_sha and next_offset until next_offset is null. Give path (+ ref) or blob_sha.
 
 ## Arguments
 
