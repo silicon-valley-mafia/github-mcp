@@ -265,7 +265,6 @@ jobs:
           MCP_KEY: ${{ secrets.MCP_KEY }}
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
           MCP_SIGNING_KEY: ${{ secrets.MCP_SIGNING_KEY }}
-          CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN }}
           MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
           ADMIN_MASTER_PASSWORD: ${{ secrets.ADMIN_MASTER_PASSWORD }}
           PC_CONNECTIONS: ${{ secrets.PC_CONNECTIONS }}
@@ -283,17 +282,23 @@ jobs:
           printf '%s' "$RUNNER_KEY" | npx --yes wrangler@4.169.1 secret put RUNNER_KEY
           # Optional, Worker only. Do not remove a separately provisioned Worker binding.
           if [ -n "$MCP_SIGNING_KEY" ]; then printf '%s' "$MCP_SIGNING_KEY" | npx --yes wrangler@4.169.1 secret put MCP_SIGNING_KEY; fi
-          # Analytics only. Never copy the deploy credential into the Worker.
-          if [ -n "$CF_ANALYTICS_TOKEN" ]; then
-            printf '%s' "$CLOUDFLARE_ACCOUNT_ID" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_ACCOUNT
-            printf '%s' "$CF_ANALYTICS_TOKEN" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_TOKEN
-          else
-            echo '::warning::Cloudflare daily quota needs CF_ANALYTICS_TOKEN with Account Analytics:Read unless provisioned directly.'
-          fi
           printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4.169.1 secret put MCP_GH_PAT
           # Optional: master password for the admin page (TODO #76 Part B). Removed from the Worker when the secret is removed.
           if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4.169.1 secret put ADMIN_MASTER_PASSWORD
           else node ../scripts/worker-inbox-secrets.mjs remove-admin; fi
+      - name: Verify and install Cloudflare analytics
+        working-directory: worker
+        env:
+          CF_ANALYTICS_TOKEN: ${{ secrets.CF_ANALYTICS_TOKEN || secrets.CLOUDFLARE_API_TOKEN }}
+          CF_ANALYTICS_ACCOUNT: ${{ secrets.CF_ANALYTICS_ACCOUNT || vars.CF_ANALYTICS_ACCOUNT || secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          # Only absence selects the fallback. Never retry a rejected dedicated token with broader access.
+          if node ../scripts/cf-analytics-preflight.mjs; then
+            printf '%s' "$CF_ANALYTICS_ACCOUNT" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_ACCOUNT
+            printf '%s' "$CF_ANALYTICS_TOKEN" | npx --yes wrangler@4.169.1 secret put CF_ANALYTICS_TOKEN
+          else
+            echo '::warning::Cloudflare analytics check failed. Verify Account Analytics:Read on the selected account and API availability. Skipping both analytics secrets; existing bindings are unchanged.'
+          fi
       - name: "Health check"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
