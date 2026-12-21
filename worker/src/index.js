@@ -1,3 +1,4 @@
+import {recentSettings} from './cron-state.js';
 import {callCatalog, catalogChanged, resetHotReads} from './hot-reads.js';
 import { readRpc } from './rpc-reader.js';
 import { quotaTick, saverOn } from './cf-quota.js';
@@ -1624,7 +1625,7 @@ export const SETTING_KEYS = ["DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_O
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 export function _resetSettings() { settingsMem = { v: undefined, at: 0 }; }
-export function _primeSettings(v) { settingsMem = { v: v || null, at: Date.now() }; }
+export function _primeSettings(v, kv = settingsMem.kv) { settingsMem = { kv, v: v || null, at: Date.now() }; }
 // 3d: one bounded reconcile pass of the timed-access shadow (only while TIMED_SHADOW_MIRROR is "on")
 const TIMED_OAUTH_SETTLE_MS = 10 * 60 * 1000; // as the sign-in sweep (oauth.js): never judge a sign-in in its first minutes
 async function timedReconcile(env, now = Date.now()) {
@@ -1664,13 +1665,19 @@ export { timedReconcile as _timedReconcile }; // tests
 
 async function withSettings(env) {
   if (!env.STATE) return env;
-  if (settingsMem.v === undefined || Date.now() - settingsMem.at >= SETTINGS_TTL_MS) {
-    const before = settingsMem, started = Date.now(); // a concurrent save wins
-    let v = null;
-    try { v = await env.STATE.get("settings", "json"); } catch { v = settingsMem.v || null; }
-    if (settingsMem === before) settingsMem = { v: v || null, at: started };
+  let local = settingsMem;
+  if (local.kv !== env.STATE || local.v === undefined || Date.now() - local.at >= SETTINGS_TTL_MS) {
+    const before = local, started = Date.now();
+    const [stored, recent] = await Promise.all([
+      env.STATE.get('settings','json').catch(()=>before.kv===env.STATE ? before.v : null),
+      recentSettings(env).catch(()=>null),
+    ]);
+    const v = recent && (!stored?.updated_at || recent.updated_at >= stored.updated_at) ? recent : stored;
+    local = { kv:env.STATE, v:v || null, at:started };
+    if (settingsMem === before) settingsMem = local;
+    else if (settingsMem.kv === env.STATE) local = settingsMem; // save won the race
   }
-  const s = settingsMem.v;
+  const s = local.v;
   if (!s || !s.values) return env;
   const out = Object.create(env); // bindings and secrets stay on the prototype
   for (const k of SETTING_KEYS) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
@@ -1798,7 +1805,7 @@ export default {
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
         const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
-        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: _primeSettings, health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
         flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;

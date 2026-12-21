@@ -19,11 +19,20 @@ export async function cronOperation(state,b) {
     });
     return Response.json({ok:true});
   }
-  if(typeof b.key!=='string'||b.key.length>512||! /^(?:quota_status$|deferred$|rerun_dropped$|schedule_watch:)/.test(b.key)) return Response.json({}, {status:400});
+  if(typeof b.key!=='string'||b.key.length>512||! /^(?:runtime_settings$|quota_status$|deferred$|rerun_dropped$|schedule_watch:)/.test(b.key)) return Response.json({}, {status:400});
   const key='cron:'+b.key;
   if(b.op==='cron_read') return Response.json({value:await store.get(key)??null});
   await store.put(key,b.value);
   return Response.json({ok:true});
+}
+// Non-secret runtime switches only, never bindings. Same propagation window
+// as the existing guard document. No KV fallback writes or new schedule.
+export async function recentSettings(env,doc) {
+  if (!env.AUTH_GUARD) return null;
+  if (doc) return rpc(env,'cron_write','runtime_settings',{updated_at:doc.updated_at,values:doc.values});
+  const {value}=await rpc(env,'cron_read','runtime_settings');
+  const age=Date.now()-Date.parse(value?.updated_at);
+  return age>=0 && age<120000 && value?.values ? value : null;
 }
 // This key has no legacy KV data and must never be mirrored to KV.
 export async function quotaRecord(env,value) {

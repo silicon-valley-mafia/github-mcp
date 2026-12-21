@@ -1,4 +1,4 @@
-import {readCron} from './cron-state.js';
+import {readCron,recentSettings} from './cron-state.js';
 import { quotaStatus } from './cf-quota.js';
 import {signingStatus} from './signing-key.js';
 // Admin page for per-connection permissions (TODO #76 Part B). Owner rulings 2026-12-01:
@@ -342,6 +342,7 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
+  if (env.AUTH_GUARD) await recentSettings(env,doc).catch(()=>{});
   const s = await env.STATE.get("admin", "json");
   if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
