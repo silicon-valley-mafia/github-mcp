@@ -7,6 +7,7 @@ test('classic Keys wire order, whitespace and known names', () => {
   const raw = 'org/* = b only\n# keep this comment\n';
   for (const expected of [
     {action:'add',name:'a',token:'synthetic',prefer:'default'},
+    {action:'replace',name:'a',token:'synthetic'},
     {action:'remove',name:'a'}, {action:'prefer',name:'a',prefer:'this'},
     {action:'class',name:'a',use:'read',scope:' org '},
     {action:'default',prefer:'mine'}, {action:'groups',groups:'g = a b'},

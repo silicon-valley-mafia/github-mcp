@@ -149,7 +149,15 @@ async function exercise(browser, width, height, colorScheme) {
         });
       }
       if (id === 'access') {
-        await page.route('**/admin/api/tokens', r => r.fulfill({json:keysFixture()}));
+        await page.route('**/admin/api/tokens', r => {
+          const req = r.request();
+          if (req.method() === 'POST' && req.postDataJSON().action === 'replace') {
+            const body = req.postDataJSON();
+            if (Object.keys(body).join(',') !== 'action,name,token' || body.name !== 'sample' || body.token !== 'CANARY_NEW_KEY') errors.push('replacement body');
+            return r.fulfill({json:{ok:true,replaced:{name:'sample',account:'fixture',expires:'2030-01-01'}}});
+          }
+          return r.fulfill({json:keysFixture()});
+        });
       }
       await page.goto(current);
       assert.equal(await page.locator('h1').textContent(), label);
@@ -540,6 +548,20 @@ async function exercise(browser, width, height, colorScheme) {
         await checkKeys();
         await click(button('Save change'));
         await page.locator('dialog').waitFor({state:'hidden'});
+        await checkKeys();
+        await click(button('Replace token'));
+        await click(button('Cancel replacement'));
+        await click(button('Replace token'));
+        assert.match(await page.locator('dialog[open]').innerText(), /Eligible profiles:/);
+        const replacement = page.locator('dialog[open] input[type=password]');
+        await click(replacement);
+        await replacement.fill('CANARY_NEW_KEY');
+        await click(button('Review and save'));
+        await page.getByText('Replace token: sample',{exact:true}).waitFor();
+        assert.equal(await page.locator('dialog input').count(),0);
+        await checkKeys();
+        await click(button('Save change'));
+        await page.getByText(/Expires: 2030-01-01/).waitFor();
         await checkKeys();
         for (const label of ['Save preference','Save scope and class','Remove token']) {
           await click(button(label));
