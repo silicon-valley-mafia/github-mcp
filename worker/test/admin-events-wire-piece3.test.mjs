@@ -147,7 +147,8 @@ const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf
 // doc_put/doc_get validator. No sign-in, token-page or event queue changes.
 // #588 round 2: retire before every profile mutation, including Book.
 // #588 round 3: bounded best-effort retirement, memory-only proof and outage notice.
-const AUTH_GUARD_SHA256 = '058386770729daf19cdba162d41baac7d726801ee47f95a42457950c8acc15e2';
+// #588 round 4: retirement-missed also evicts the stale profiles document.
+const AUTH_GUARD_SHA256 = '3ada3ca66a4aa5fe91aae16b33c264f79c600895e232ea80ecfa7fc9c9b1787d';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 

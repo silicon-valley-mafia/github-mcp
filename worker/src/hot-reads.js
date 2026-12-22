@@ -28,14 +28,24 @@ export function policyChanged(raw, data, proof) {
 }
 // Reuse the existing 120 s guard copy. One doc_get on a policy miss;
 // no new receipt. An unavailable guard cannot extend the lifetime of a hit.
+const firstTimeout=new WeakSet();
 async function recentProfile(env, proof) {
   // Bound even a stub or response body that ignores cancellation.
   const signal = AbortSignal.timeout(1500);
   const recovering=recoveringGuards.has(env.AUTH_GUARD);
   const doc=await Promise.race([fetchProfile(env, signal, proof,recovering), new Promise(resolve =>
     signal.addEventListener('abort', () => resolve(null), {once:true}))]);
-  if(!doc)recoveringGuards.add(env.AUTH_GUARD);
-  else if(recovering && typeof doc.has==='boolean')recoveringGuards.delete(env.AUTH_GUARD);
+  const guard=env.AUTH_GUARD;
+  // One slow lookup still uses fresh KV, but must not retire every
+  // isolate's proof. Explicit failures and missed writes remain immediate.
+  if(!doc && signal.aborted){
+    if(firstTimeout.has(guard))recoveringGuards.add(guard);
+    firstTimeout.add(guard);
+  } else {
+    firstTimeout.delete(guard);
+    if(!doc)recoveringGuards.add(guard);
+    else if(recovering && typeof doc.has==='boolean')recoveringGuards.delete(guard);
+  }
   return doc;
 }
 async function fetchProfile(env, signal, proof,recover) {

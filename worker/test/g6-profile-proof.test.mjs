@@ -119,6 +119,87 @@ test('first recovery contact revokes a surviving proof and rotates the writer; r
   assert.equal((await f.rpc({...check,ifProfile:renewed.proof})).status,200);
 });
 
+for(const reachable of [false,true])test(`partitioned writer, independent reader: publication reaches guard=${reachable}`,async t=>{
+  const f=await setup(t);
+  const until=Date.now()-5000+120000;
+  const ops=[],matches=[];
+  // Distinct binding identities share the KV contents and the live DO,
+  // but not the policy slot or the writer's recovery notification.
+  const writer=wrapState({STATE:{...f.env.__rawState},AUTH_GUARD:{
+    idFromName:k=>k,get:()=>({fetch:(_,init)=>{
+      const b=JSON.parse(init.body);
+      ops.push(b.op);
+      if(reachable && b.op==='doc_put'){
+        assert.equal(b.writer,'retirement-missed');
+        return f.rpc(b);
+      }
+      throw Error('writer partition');
+    }})
+  }});
+  f.policy.connections[f.id].enabled=false;
+  const saved=await saveProfiles(writer,f.policy);
+  assert.equal(saved.warning,guardWarning);
+  assert.deepEqual(ops.slice(0,2),['profile_retire','doc_put']);
+  assert.equal(JSON.parse(f.kv).connections[f.id].enabled,false);
+  f.intercept=async(b,next)=>{
+    assert.equal(b.recover,false);
+    const r=await next();
+    if(r.status===204)matches.push(Number(r.headers.get('x-profile-until')));
+    else assert.deepEqual(await r.clone().json(),{has:false});
+    return r;
+  };
+  if(reachable){
+    // Locked readers must not receive the old text either.
+    assert.deepEqual(await (await f.rpc({op:'doc_get',name:'profiles'})).json(),{has:false});
+    f.restart();
+  } else {
+    // Renew every five seconds through 110 s, then at 119,999 ms.
+    for(let i=0;i<22;i++){
+      assert.equal((await f.read()).connections[f.id].enabled,true);
+      f.advance(5000);
+    }
+    f.advance(4999);
+    assert.equal((await f.read()).connections[f.id].enabled,true);
+    assert.equal(f.reads,1);
+    f.advance(1);
+    assert.equal(Date.now(),until);
+  }
+  assert.equal((await f.read()).connections[f.id].enabled,false);
+  assert.equal(f.reads,2);
+  assert.deepEqual(matches,Array(reachable?0:23).fill(until));
+});
+
+test('one timeout preserves the shared proof; only consecutive timeouts trigger recovery',async t=>{
+  const f=await setup(t);
+  let deadline;
+  t.mock.method(AbortSignal,'timeout',ms=>{
+    assert.equal(ms,1500);
+    deadline=new AbortController();
+    return deadline.signal;
+  });
+  const timeout=async()=>{
+    f.intercept=()=>new Promise(()=>{});
+    const pending=f.read();
+    await new Promise(resolve=>setImmediate(resolve));
+    deadline.abort();
+    await pending;
+  };
+  for(const count of [1,1,2]){
+    for(let i=0;i<count;i++)await timeout();
+    let recover,proof;
+    f.intercept=async(b,next)=>{
+      recover=b.recover;
+      const r=await next();
+      proof=r.headers.get('x-profile-proof');
+      return r;
+    };
+    await f.read();
+    assert.equal(recover,count===2);
+    assert.equal(!!proof,count===1);
+    f.advance(5000);
+  }
+});
+
 test('a late match never extends the guard publication beyond 120 seconds',async t=>{
   const f=await setup(t);
   f.advance(DOC_FRESH_MS-5001);

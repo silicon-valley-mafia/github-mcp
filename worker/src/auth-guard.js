@@ -397,6 +397,10 @@ export class AuthGuard {
       if (b.name==='profiles' && b.writer && b.writer!==this.profileWriter) {
         this.profileProof=null;
         this.profileWriter=null;
+        // The KV mutation landed without a retirement lease. Neither hot
+        // nor locked reads may use the previous text. Ordinary late writer
+        // IDs must not delete a newer writer's document.
+        if(b.writer==='retirement-missed')await this.state.storage.delete('doc:profiles');
         return Response.json({ok:false});
       }
       const proof=b.name==='profiles'?crypto.randomUUID():null;
