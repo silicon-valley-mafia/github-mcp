@@ -52,8 +52,12 @@ function fixture(name){
         if(!(to>from && to-from<=86400000 && from%86400000===0))throw Error('window');
         account[alias]=alias.startsWith('kv')?[{dimensions:{actionType:'read'},sum:{requests:3}}]:
           alias.startsWith('sql')?[{sum:{rowsRead:4,rowsWritten:5}}]:
-          [{dimensions:{scriptName:'worker'},sum:{requests:measurements}}];
+          [{dimensions:query.split(alias+':')[1].split('sum {')[0].includes('scriptName')?{scriptName:'worker'}:{},
+            sum:{requests:measurements}}];
       }
+      if(f.failure==='script' && account.workers0)return Response.json({data,
+        errors:[{path:['viewer','accounts',0,'workers0'],message:'temporary failure'}]});
+      if(f.failure==='dimension' && account.workers0)return Response.json({errors:[{message:'unknown field scriptName'}]});
       if(f.failure==='history' && account.kv1)return Response.json({data,
         errors:[{path:['viewer','accounts',0,'kv1'],message:'private upstream error'}]});
       return Response.json({data});
@@ -227,6 +231,32 @@ test('unsupported daily schema renewal retries next slot, not the next day',asyn
   assert.equal(f.count.analytics,13);
 });
 
+test('one failed workers0 alias or unsupported dimension retries by script at the next sample',async t=>{
+  t.mock.method(console,'warn',()=>{});
+  for(const failure of ['script','dimension']){
+    const f=fixture('retry-'+failure);
+    const row=()=>f.files.get('2026-12-22.json').days[0];
+    await f.tick(at(1,5));
+    assert.equal(row().scripts.find(s=>s.name==='worker').used.workers,1);
+    f.failure=failure;
+    await f.tick(at(1,35));
+    assert.equal(f.last().outcome,failure==='script'?'partial':'failed');
+    // Simulate a persisted fallback written by the previous deployment.
+    // The dimension case also forces full discovery in the next slot.
+    f.last().plan.accountOnly=['workers'];
+    f.failure=null;
+    const cold=await import('../src/cf-quota.js?script-retry-'+failure);
+    await cold.quotaTick(f.env,{quotaAt:at(2,5),fetch:f.fetch,left:()=>46});
+    assert.equal(f.last().outcome,'published');
+    assert.equal(row().scripts.find(s=>s.name==='worker')?.used.workers,3);
+    assert.equal(row().used.workers,3);
+    assert.ok(!row().accountOnly.includes('workers'));
+    assert.equal(f.last().plan.accountOnly,undefined);
+    assert.equal(f.count.analytics,failure==='script'?8:13);
+    assert.deepEqual(f.count.kv,[]);
+  }
+});
+
 test('a failed historical alias cannot erase current measurements or leak upstream details',async()=>{
   const f=fixture('history');
   f.failure='history';
@@ -299,6 +329,9 @@ test('real scheduled handler: no admin visit, no unconfigured sampling, failures
   await run(at(1,5),{CF_ANALYTICS_ACCOUNT:''});
   assert.equal(f.last().outcome,'skipped');
   assert.match(f.last().attemptError,/Configure CF_ANALYTICS_TOKEN.*CF_ANALYTICS_ACCOUNT/);
+  const status=await quotaStatus({...f.env,CF_ANALYTICS_ACCOUNT:''},at(1,5),f.fetch);
+  assert.equal(status.attemptError,f.last().attemptError);
+  assert.equal(status.outcome,'skipped');
   assert.equal(f.count.records,1);
   await run(at(1,55));
   assert.equal(f.count.analytics,0);

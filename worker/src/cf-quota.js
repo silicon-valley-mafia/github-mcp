@@ -284,6 +284,9 @@ const budgetError='Cron request budget is unknown or too low to publish.';
 // Cold start uses full discovery once. Daily renewal shares the measurement query.
 async function quotaBatch(env,send,start,now,prior,plan,canDiscover) {
   let discoveryError,unsupported=false;
+  // Only a discovered schema can disable a dimension across samples.
+  // Discard any transient fallback persisted by an older sampler.
+  delete plan.accountOnly;
   // Reserve one batch request and the normal storage/event allowance.
   if(!plan.schema && canDiscover){
     delete plan.steps;
@@ -330,7 +333,7 @@ async function quotaBatch(env,send,start,now,prior,plan,canDiscover) {
       const wanted=kind==='sql'?shape.sums:keys;
       day.unsupported.push(...keys.filter(k=>!wanted.includes(k)));
       const alias=kind+i;
-      const byScript=kind!=='kv' && shape?.script!==false && !plan.accountOnly?.includes(kind);
+      const byScript=kind!=='kv' && shape?.script!==false;
       const q=dataset(kind,windows[i],day.at,byScript,shape,alias);
       declarations.push(`$${alias}From:${q.scalar}!`,`$${alias}To:${q.scalar}!`);
       variables[alias+'From']=q.from;
@@ -349,7 +352,6 @@ async function quotaBatch(env,send,start,now,prior,plan,canDiscover) {
     for(const {day,kind,alias,byScript,wanted} of parts){
       if(!summarize(kind,account[alias],day,wanted)){
         day.error=unavailable;
-        if(byScript)plan.accountOnly=[...new Set([...(plan.accountOnly||[]),kind])];
       }else if(!byScript)day.accountOnly.push(kind);
     }
     if(step){
@@ -357,7 +359,6 @@ async function quotaBatch(env,send,start,now,prior,plan,canDiscover) {
         step.accept(data);
         if(!plan.steps){
           plan.refreshAfter=now+DAY;
-          delete plan.accountOnly;
         }
       }catch{
         delete plan.steps;
@@ -370,11 +371,9 @@ async function quotaBatch(env,send,start,now,prior,plan,canDiscover) {
     // every tick. Isolate the next sample.
     if(windows.length>1)plan.historyAfter=now+2*INTERVAL;
     if(e.message==='unsupported'){
-      // Do not retry a rejected query inside this slot. Fall back to the
-      // account-level shape and re-learn optional fields on a later tick.
+      // Re-discover next slot without pinning workers to account-only.
       delete plan.schema;
       delete plan.steps;
-      if(!step)plan.accountOnly=['workers'];
       plan.refreshAfter=now+INTERVAL;
     }
     days[0].error=e.message===permission?permission:unavailable;
