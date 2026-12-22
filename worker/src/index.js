@@ -1,6 +1,7 @@
 import { retryHeaders, retrySeconds, retryText, wakeRetry } from './retry.js';
 import { rateDelay } from './profiles.js';
 import { POLICY_MS } from './hot-reads.js';
+import { marchBatch } from './march-batch.js';
 
 // Includes calls waiting for wake, branch admission or a runner slot.
 let inFlight = 0, serviceMs = 1000;
@@ -821,6 +822,10 @@ async function handleMcp(request, env, ctx) {
   if (clientKey === null) {
     return json({ error: "unauthorized: send Authorization: Bearer <key>" }, 401, { "www-authenticate": "Bearer" });
   }
+  return authenticatedMcp(request,env,ctx,clientKey);
+}
+
+async function authenticatedMcp(request,env,ctx,clientKey,member) {
   const capture = inboxOn(env);
   // Build only the normal scalar audit projection. No client headers, request bodies or PC results.
   const record = capture ? async (code,decision,params,principal) => {
@@ -841,12 +846,18 @@ async function handleMcp(request, env, ctx) {
   };
   const observe = params => record ? code => record(code,
     code === 'OUTCOME_UNKNOWN' ? 'unknown' : code === 'PC_BAD_REQUEST' ? 'refuse' : 'offline',params) : undefined;
-  const got = await readBodyCapped(request, maxBodyBytes(env));
+  const got = member ? {text:JSON.stringify(member)} : await readBodyCapped(request, maxBodyBytes(env));
   if (got.tooLarge !== undefined) return invalid(tooLargeReply(env, got));
   const bodyText = got.text;
   let msg;
-  try { msg = JSON.parse(bodyText); } catch { return invalid(rpcError(null, -32700, "Parse error", 400)); }
-  if (Array.isArray(msg)) return invalid(rpcError(null, -32600, "Batch requests are not supported", 400));
+  try { msg = member ?? JSON.parse(bodyText); } catch { return invalid(rpcError(null, -32700, "Parse error", 400)); }
+  if (Array.isArray(msg)) {
+    if (request.headers.get('mcp-protocol-version')==='2025-03-26' && env.PC_PROVIDER!=='on' && bodyText.length<=16384) {
+      const batch=await marchBatch(msg,part=>authenticatedMcp(request,env,ctx,clientKey,part));
+      if (batch) return json(batch);
+    }
+    return invalid(rpcError(null, -32600, "Batch requests are not supported", 400));
+  }
   const { id } = msg || {};
   let method = (msg || {}).method; // resources/read becomes a tools/call below
   let params = (msg || {}).params;

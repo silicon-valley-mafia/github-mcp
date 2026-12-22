@@ -12,6 +12,7 @@
 // installation on the first ALLOWED_OWNERS account]. Installation tokens last 1 hour; a fresh one is minted when less
 // than 10 minutes are left (background refresh, so current() never waits).
 import crypto from "node:crypto";
+import {conditionalRest} from './conditional.mjs';
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
 import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea, noteRequest } from "./call-context.mjs";
@@ -141,8 +142,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   // Keep the effective kind on the response out-of-band. A quota retry can
   // use a different credential from the initial choice. Never expose tokens.
   const responseKinds = new WeakMap();
+  const rest=conditionalRest(fetchImpl);
   async function fetchWithKind(url, init, kind) {
-    const response = await fetchImpl(url, init);
+    const response = await rest.request(url, init);
     responseKinds.set(response, kind);
     return response;
   }
@@ -399,6 +401,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   }
 
   const pool = {
+    invalidateReads: rest.invalidate,
     // One-time checks: who owns each PAT (same account = no extra capacity), first app token.
     async init() {
       const who = async (tok) => {
@@ -478,6 +481,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
     credentialKind: response => responseKinds.get(response),
     async fetch(url, init = {}) {
+      // Route hints and credential selection below operate on plain records.
+      if (init.headers instanceof Headers || Array.isArray(init.headers))
+        init={...init,headers:Object.fromEntries(new Headers(init.headers))};
       // Live 2026-12-11 (#187 test): POST /graphql names no repository, so a GraphQL ref update for another account's
       // repo went out with the main token ("Could not resolve to a node"). Callers that know the repository send the
       // internal header x-mcp-route-repo: owner/repo (gh opts.repo); routing uses it, GitHub never sees it.
