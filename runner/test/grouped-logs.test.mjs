@@ -257,16 +257,51 @@ test('D1 single failure write, replay after lost ack and delete only on success'
 test('D1 guard index: no normal KV access, one KV write, confirmed deletion',async()=>{
   const {rescue}=await import('../../worker/src/log-rescue.js');
   const {cronOperation}=await import('../../worker/src/cron-state.js');
-  const index=new Map(),storage={put:(k,v)=>index.set(k,v),delete:k=>index.delete(k),list:()=>index};
-  const AUTH_GUARD={idFromName:n=>n,get:()=>({fetch:(_,init)=>cronOperation({storage},JSON.parse(init.body))})};
+  const index=new Map(),storage={get:k=>index.get(k),put:(k,v)=>index.set(k,v),delete:k=>index.delete(k),list:()=>index};
+  const AUTH_GUARD={idFromName:n=>n,get:()=>({fetch:(_,init)=>cronOperation({storage,blockConcurrencyWhile:f=>f()},JSON.parse(init.body))})};
   let reads=0,puts=0,value;
-  const STATE={put(k,v){puts++;value=v},get(){reads++;return JSON.parse(value)},delete(){value=null}};
-  const call=async b=>(await rescue({STATE,AUTH_GUARD},{role:'a',...b})).json();
+  const STATE={put(k,v,opts){assert.equal(opts.expirationTtl,604800);assert.equal(index.size,0);puts++;value=v},
+    get(k){reads++;return k.endsWith('stale')?null:JSON.parse(value)},delete(){value=null}};
+  const call=async b=>(await rescue({STATE,AUTH_GUARD},{role:'a',claim:'a'.repeat(36),...b})).json();
   await call({op:'read'});assert.equal(reads,0);
   await call({op:'save',rows:[{id:'sample'}]});assert.equal(puts,1);
-  const {key,rows}=await call({op:'read'});
+  const saved=[...index];index.clear();
+  for(let i=0;i<8;i++)index.set('log-rescue:deployment:'+i+'stale',{at:1});
+  index.set(...saved[0]);
+  const {key,rows}=await call({op:'read',role:'b'});
+  assert.equal(index.size,1);
+  assert.deepEqual(await call({op:'read',claim:'b'.repeat(36)}),{});
+  await call({op:'ack',key,claim:'b'.repeat(36)});
+  assert.ok(value);
   assert.equal(rows[0].id,'sample');
   await call({op:'ack',key});assert.equal(index.size,0);assert.equal(value,null);
+});
+
+test('B3 invalid row between good rows is reported and acknowledged across slots',async t=>{
+  const {logRescue}=await import('../log-rescue.mjs');
+  const {rescue}=await import('../../worker/src/log-rescue.js');
+  const kv=new Map(),events=[];
+  const STATE={put:(k,v)=>kv.set(k,v),get:k=>JSON.parse(kv.get(k)),delete:k=>kv.delete(k),
+    list:()=>({keys:[...kv.keys()].map(name=>({name}))})};
+  const transport=(_,init)=>rescue({STATE},JSON.parse(init.body),text=>events.push(text));
+  const a=fixture(t).open(),b=fixture(t).open();
+  a.audit.add([event]);a.audit.add([event]);
+  const data=a.snapshot();data.rows.splice(1,0,null);
+  await rescue({STATE},{op:'save',role:'a',...data});
+  await logRescue({WORKER_URL:'https://fixture',RUNNER_ROLE:'b'},transport).recover(b);
+  assert.equal(b.metrics().written,2);
+  assert.match(events[0],/skipped 1/);
+  assert.equal(kv.size,0);
+});
+
+test('S1 oversized newest tail cannot evict older urgent audit; dropped IDs identify events',async t=>{
+  const f=fixture(t),w=f.open();f.offline(true);
+  w.audit.add([{...event,decision:'deny'}]);
+  w.stage({files:[{path:'runner-logs/2026-12/live/run-1.txt',bytes:Buffer.alloc(800000)}]});
+  await w.flush();
+  const s=w.snapshot();
+  assert.equal(s.count,1);assert.equal(s.rows.length,1);assert.ok(s.rows[0].urgent);
+  assert.match(s.oldest[0],/^\d{16}-/);
 });
 
 test('D2 rate response below 10 percent stretches cadence until reset',t=>{
@@ -277,7 +312,8 @@ test('D2 rate response below 10 percent stretches cadence until reset',t=>{
   assert.equal(logs.length,1);
   w.configure({LOG_FLUSH_SECONDS:200});assert.equal(w.interval,600000);
   w.configure({LOG_FLUSH_SECONDS:3600});assert.equal(w.interval,3600000);
-  w.configure({LOG_FLUSH_SECONDS:1});f.setTime(60000);assert.equal(w.interval,1000);
+  w.configure({LOG_FLUSH_SECONDS:1});assert.equal(w.interval,60000);
+  f.setTime(60000);assert.equal(w.interval,1000);
 });
 
 test('Stop, handover, SIGTERM and memory restart share final drain including late keeper writes',async t=>{

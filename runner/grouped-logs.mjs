@@ -29,7 +29,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
   let settings=logEnv(env),timer,legacy=!!env.AUDIT_FLUSH_MS && !env.LOG_FLUSH_SECONDS;
   let reset=0,restore;
   const normal=()=>legacy?cfg.flushMs:settings.LOG_FLUSH_SECONDS*1000;
-  const cadence=()=>reset>now()?Math.max(normal(),Math.min(600000,4*normal())):normal();
+  const cadence=()=>reset>now()?Math.max(normal(),Math.min(600000,Math.max(60000,4*normal()))):normal();
   function observe(headers){
     const remaining=headers?.get('x-ratelimit-remaining'),limit=Number(headers?.get('x-ratelimit-limit'));
     const until=Number(headers?.get('x-ratelimit-reset'))*1000;
@@ -293,34 +293,52 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
   const audit={enabled,add,size:()=>count,flush:()=>flush('audit'),stats:()=>({enabled,sink:enabled?'repo':'off',buffered:count,...metrics()})};
   const upload=Object.assign(args=>confirm(stage(args)),{resolvesBranch:true});
   function snapshot(){
-    const rows=[],dropped=[];
-    let left=980000;
-    for(const id of [...pending.keys()].sort().reverse()){
-      const row=load(id),n=Buffer.byteLength(JSON.stringify(row))+1;
-      if(dropped.length || n>left){dropped.push(id);continue}
+    const rows=[],oldest=[];
+    let left=980000,count=0;
+    const queue=[...pending.values()].sort((a,b)=>Number(!!b.urgent)-Number(!!a.urgent)||b.id.localeCompare(a.id));
+    for(const item of queue){
+      const row=load(item.id),n=Buffer.byteLength(JSON.stringify(row))+1;
+      if(n>left){
+        count++;
+        const ids=row.events?row.events.map((_,i)=>row.id+':'+i):[row.id];
+        oldest.unshift(...ids);
+        if(oldest.length>1000)oldest.length=1000;
+        continue;
+      }
       rows.push(row);left-=n;
     }
-    return {rows:rows.reverse(),count:dropped.length,oldest:dropped.reverse().slice(0,12)};
+    return {rows:rows.sort((a,b)=>a.id.localeCompare(b.id)),count,oldest:oldest.sort()};
   }
-  async function replay(rows){
-    for(const row of rows){
-      if(pending.has(row.id))continue;
-      if(!/^\d{16}-[a-f0-9-]{36}$/.test(row.id) || !['logs','audit'].includes(row.role))throw Error('Invalid journal');
+  async function replay(rows,report=()=>{}){
+    const accepted=[],bad=[];
+    function validate(row){
+      if(!row || !/^\d{16}-[a-f0-9-]{36}$/.test(row.id) || !['logs','audit'].includes(row.role))throw Error('Invalid journal');
       if(row.role==='audit'){
-        if(!enabled || !Array.isArray(row.events) || !row.events.every(e=>cleanEvent(e) && /^\d{4}-\d\d-\d\dT/.test(e.at)))throw Error('Invalid audit');
+        if(!enabled || !Array.isArray(row.events) || !row.events.length || !row.events.every(e=>cleanEvent(e) && /^\d{4}-\d\d-\d\dT/.test(e.at)))throw Error('Invalid audit');
         row.events=row.events.map(cleanEvent);
       }else{
-        if(!env.LOG_KEEP_REPO || env.LOG_KEEP_REPO==='off' || !/^runner-logs\/\d{4}-\d\d\/(?:live\/run-\d+|run-\d+-job-\d+)\.txt$/.test(row.path) ||
-          (row.index && row.index.dir!==path.dirname(row.path).replaceAll('\\','/')))throw Error('Invalid log');
+        const x=row.index;
+        if(!env.LOG_KEEP_REPO || env.LOG_KEEP_REPO==='off' || row.events || typeof row.data!=='string' ||
+          !/^runner-logs\/\d{4}-\d\d\/(?:live\/run-\d+|run-\d+-job-\d+)\.txt$/.test(row.path) ||
+          Buffer.from(row.data,'base64').toString('base64')!==row.data ||
+          (x && (x.dir!==path.posix.dirname(row.path)||x.name!==path.posix.basename(row.path)||
+            typeof x.row!=='string'||!Array.isArray(x.others))))throw Error('Invalid log');
       }
+      if(row.target && (typeof row.target.repo!=='string'||typeof row.target.branch!=='string'||/[\s~^:?*[\]\\]|\.\./.test(row.target.branch)))throw Error('Invalid target');
+      row.size=Buffer.byteLength(JSON.stringify(row));
+    }
+    for(const row of rows){
+      try{validate(row)}catch{bad.push(row?.id);continue}
+      if(pending.has(row.id)){accepted.push(row.id);continue}
       if(row.target){
         const allowed=live?await live.resolve(row.role):{repo:row.role==='audit'?spec:env.LOG_KEEP_REPO};
         if(![allowed.repo,...(allowed.old||[])].includes(row.target.repo))delete row.target;
       }
-      persist(row);remember(row);
+      persist(row);remember(row);accepted.push(row.id);
     }
+    if(bad.length)await report(bad);
     await flush();
-    return rows.every(row=>!pending.has(row.id));
+    return accepted.every(id=>!pending.has(id));
   }
   return {audit,stage,confirm,upload,flush,metrics,start,configure,observe,snapshot,replay,
     settings:()=>({...settings,LOG_FLUSH_SECONDS:cadence()/1000,configured_seconds:normal()/1000,rate_reset:reset>now()?reset:null}),
