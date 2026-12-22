@@ -18,6 +18,9 @@ const expected = fixture.steps.map(step => {
   if (step.name !== 'rate: second call (refused)') return step;
   const msg = JSON.parse(Buffer.from(step.body_base64, 'base64'));
   msg.result.content[0].text += '\n{"retry_after_s":59}';
+  // The scenario fixes Math.random at zero: the exact lower endpoint.
+  const {resultType,_meta,...rest}=msg.result;
+  msg.result={...rest,_meta:{retry_after_ms:47200,..._meta},resultType};
   const body = Buffer.from(JSON.stringify(msg));
   return { ...step, headers: [...step.headers, ['retry-after', '59']],
     body_base64: body.toString('base64'), body_sha256: createHash('sha256').update(body).digest('hex') };

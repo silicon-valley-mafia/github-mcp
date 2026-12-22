@@ -14,6 +14,7 @@
 // errors, same audit events (conn "http:<16-hex key id>").
 import crypto from "node:crypto";
 import { makeLineHandler } from "./local-core.mjs";
+import {retryHeaders} from '../worker/src/retry.js';
 
 export function httpConfig(env = process.env) {
   const portRaw = String(env.MCP_HTTP_PORT || "").trim();
@@ -83,7 +84,8 @@ export function makeHttpFront({ cfg, serve, runnerKey, audit = false, version = 
     try { await handleLine(Buffer.concat(parts).toString("utf8")); }
     catch (e) { log(`message failed: ${String(e.message || e).slice(0, 200)}`); return send(res, 500, { jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error" } }); }
     if (out === undefined) return send(res, 202, null); // notification / client reply
-    return send(res, 200, out);
+    const seconds=out.result?.isError && out.result._meta?.retry_after_s;
+    return send(res, 200, out, retryHeaders(Number.isSafeInteger(seconds)&&seconds>0?seconds:undefined));
   };
   handle.stats = () => ({ enabled: true, host: cfg.host, port: cfg.port, keys: cfg.keys.length, max_body_mb: cfg.maxBody === Infinity ? "off" : cfg.maxBody / 1048576, origins_set: cfg.origins.length > 0, ...stats });
   return handle;

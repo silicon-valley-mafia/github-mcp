@@ -1,4 +1,4 @@
-import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
+import { retryHeaders, retrySeconds, retryText, retryMeta } from '../worker/src/retry.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 // custom GitHub MCP - idempotency keys for write tools (write-safety work after TODO #77).
 // Problem: the Worker gives up after ~110 s, but the write may still finish; an agent that repeats the call then makes
@@ -200,7 +200,7 @@ export function withIdempotency(next, store) {
     const scope = String(req.headers && req.headers["x-mcp-conn"] || "").slice(0, 100);
     const id = msg.id;
     const toolErr = (text, seconds) => send(res, 200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" },
-      JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, content: [{ type: "text", text: retryText(text, seconds) }] } }));
+      JSON.stringify({ jsonrpc: "2.0", id, result: { isError: true, ...retryMeta(seconds), content: [{ type: "text", text: retryText(text, seconds) }] } }));
     if (!KEY_RE.test(key)) return toolErr(`IDEMPOTENCY_KEY_INVALID: ${ARG} must be 1-200 printable characters without spaces. Nothing was read or changed.`);
 
     const { [ARG]: _drop, ...rest } = args;

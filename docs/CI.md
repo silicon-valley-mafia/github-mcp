@@ -111,6 +111,8 @@ To force coverage, select **Actions → Run workflow → full: true** (default) 
 
 ## Worker admission and key checks (G6 slice 7)
 
+Retryable MCP tool refusals carry `result._meta.retry_after_ms` (an integer from 80% to 120% of the seconds estimate in milliseconds). JSON-RPC errors use `error.data._meta.retry_after_ms`. The existing `Retry-After` header and `retry_after_s` values are unchanged. The Worker preserves a valid runner hint instead of drawing twice. An unknown write outcome is not a retry instruction: verify the destination first.
+
 `node --test worker/test/g6-slice7.test.mjs` holds 150 tool calls and sends 50 more. At or above 150 in flight in this isolate, new tool calls get `QUEUE_FULL (retryable)` before settings, authentication or dispatch. This is a snapshot, not a hard cap: requests already past ingress continue. No action was taken. Retry the same call after `result._meta.retry_after_ms` (base ±20%); the integer `Retry-After` header and `retry_after_s` text remain available. The Worker examines at most a 64 KiB prefix for large requests; when it cannot identify the call it returns HTTP 503 with retry hints in the RPC error data. Control routes are unaffected.
 
 Admissions release on completion or observable request abort. Each gauge sample drops abandoned entries after 300 s by default: configured forward (110 s) + wake (40 s) + 150 s covering branch wait and recovery. Expiry does not cancel work. No request-signal compatibility flag is required.
