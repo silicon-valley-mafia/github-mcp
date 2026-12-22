@@ -101,7 +101,9 @@ To force coverage, select **Actions → Run workflow → full: true** (default) 
 
 `node --test worker/test/g6-slice7.test.mjs` holds 150 tool calls and sends 50 more. At or above 150 in flight in this isolate, new tool calls get `QUEUE_FULL (retryable)` before settings, authentication or dispatch. This is a snapshot, not a hard cap: requests already past ingress continue. No action was taken. Retry the same call after `result._meta.retry_after_ms` (base ±20%); the integer `Retry-After` header and `retry_after_s` text remain available. The Worker examines at most a 64 KiB prefix for large requests; when it cannot identify the call it returns HTTP 503 with retry hints in the RPC error data. Control routes are unaffected.
 
-The test counts SHA-256 operations for bearer matching separately from deriving the connection ID. With K configured keys, expect K+1 on a cold lookup or revision change, then 1 per check. All configured digests are compared. A `full_app` call uses one configuration snapshot for policy and forwarding; the next call reads again.
+Admissions release on completion or observable request abort. Each gauge sample drops abandoned entries after 300 s by default: configured forward (110 s) + wake (40 s) + 150 s covering branch wait and recovery. Expiry does not cancel work. No request-signal compatibility flag is required.
+
+The test counts SHA-256 operations for bearer matching separately from deriving the connection ID. With K configured keys, expect K+1 on a cold lookup or revision change, then 1 per check. All configured digests are compared. A `full_app` call uses one snapshot unless it waits for wake. After wake it reloads the configuration and refuses Off before dispatch.
 
 ## Merge safety
 

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import worker,{clientKeyMatch,_resetMemory,_primeSettings} from '../src/index.js';
+import worker,{clientKeyMatch,_resetMemory,_primeSettings,healthDetail} from '../src/index.js';
 import {keyId} from '../src/profiles.js';
 
 const keys=Array.from({length:4},(_,i)=>'slice-seven-fixture-'+i);
@@ -58,8 +58,8 @@ async function fixture(t){
     await f.hold?.(m.id);
     return Response.json({jsonrpc:'2.0',id:m.id,result:{content:[]}});
   });
-  f.call=async(id,name='get_me')=>{
-    const req=new Request('https://fixture.invalid/mcp',{method:'POST',headers:bearer(keys[0]),
+  f.call=async(id,name='get_me',signal)=>{
+    const req=new Request('https://fixture.invalid/mcp',{method:'POST',headers:bearer(keys[0]),signal,
       body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:{find:'issue'}}})});
     const r=await worker.fetch(req,env,{waitUntil(){}});
     const msg=await r.json();
@@ -118,6 +118,12 @@ test('G6 shed: 150 held, next 50 have zero backend work, drain and retry once',{
     }),f.env,{waitUntil(){}});
     const large=await post({...msg,padding:'z'.repeat(70000)},'2025-06-18');
     assert.equal((await large.json()).id,'large');
+    const unknown=await post({padding:'z'.repeat(70000),...msg},'2025-06-18');
+    assert.equal(unknown.status,503);
+    const error=await unknown.json();
+    assert.equal(error.id,null);
+    assert.match(error.error.message,/^QUEUE_FULL \(retryable\)/);
+    assert.ok(error.error.data.retry_after_ms>0);
     const batch=await post([msg,{...msg,id:2}],'2025-03-26');
     const members=await batch.json();
     assert.deepEqual(members.map(m=>m.id),['large',2]);
@@ -128,5 +134,74 @@ test('G6 shed: 150 held, next 50 have zero backend work, drain and retry once',{
   } finally {release();await Promise.all(active)}
   await Promise.all(Array.from({length:50},(_,i)=>f.call(150+i)));
   assert.equal(f.counts.forward,200);
+  assert.equal(f.counts.writes,0);
+});
+
+function barrier(){
+  let release;
+  const wait=new Promise(r=>release=r);
+  return {wait,release};
+}
+
+test('G6 abandoned: 150 unresolved forwards stop shedding at 300 s without finally',{timeout:15000},async t=>{
+  const f=await fixture(t), ready=barrier();
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  f.hold=id=>{
+    if(f.counts.forward===150)ready.release();
+    if(id<150)return new Promise(()=>{});
+  };
+  for(let i=0;i<150;i++)void f.call(i);
+  await ready.wait;
+  now+=299999;
+  assert.equal((await f.call(150)).result.isError,true);
+  now++;
+  await f.call(151);
+  assert.equal(f.counts.forward,151);
+  assert.equal((await healthDetail(f.env)).in_flight,0);
+});
+
+for(const how of ['abort','expiry','normal'])test(`G6 ${how} and finally release only their own admission`,async t=>{
+  const f=await fixture(t), controller=new AbortController();
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const gates=[barrier(),barrier()],starts=[barrier(),barrier()];
+  f.hold=id=>{starts[id].release();return gates[id].wait};
+  const count=async()=> (await healthDetail(f.env)).in_flight;
+  const first=f.call(0,'get_me',controller.signal);
+  await starts[0].wait;
+  assert.equal(await count(),1);
+  if(how==='abort')controller.abort();
+  if(how==='expiry')now+=300000;
+  assert.equal(await count(),how==='normal'?1:0);
+  const second=f.call(1);
+  await starts[1].wait;
+  gates[0].release();await first;
+  assert.equal(await count(),1);
+  gates[1].release();await second;
+  assert.equal(await count(),0);
+});
+
+for(const off of [true,false])test(`G6 full_app after wake: ${off?'Off refuses':'On forwards'}`,async t=>{
+  const f=await fixture(t), runner=f.db.runner, get=f.env.STATE.get;
+  Object.assign(f.env,{GH_REPO:'fixture/service',WAKE_WAIT_MS:'3000',WAKE_POLL_MS:'1'});
+  delete f.db.runner;
+  f.db.waking={at:Date.now()};
+  let polls=0;
+  f.env.STATE.get=async(k,o)=>{
+    if(k==='runner'&&++polls===2){
+      f.db.full_app_cfg={on:!off,app:'full'};
+      f.db.runner=runner;
+    }
+    return get(k,o);
+  };
+  const {result}=await f.call(1,'full_app');
+  const reads=k=>f.counts.reads.filter(x=>x===k).length;
+  console.log({off,config:reads('full_app_cfg'),extra:reads('extra_tokens'),forward:f.counts.forward});
+  assert.equal(polls,2);
+  assert.equal(reads('full_app_cfg'),2);
+  assert.equal(reads('extra_tokens'),off?1:2);
+  assert.equal(f.counts.forward,off?0:1);
+  if(off)assert.match(result.content[0].text,/full_app_off/);
   assert.equal(f.counts.writes,0);
 });

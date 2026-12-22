@@ -4,13 +4,37 @@ import { POLICY_MS } from './hot-reads.js';
 import { marchBatch } from './march-batch.js';
 
 // Includes calls waiting for wake, branch admission or a runner slot.
-let inFlight = 0, serviceMs = 1000;
+let serviceMs = 1000;
+// Only timing data lives across invocations. Cancellation can skip finally.
+const admissions = new Set();
+function inFlight() {
+  if (!admissions.size) return 0;
+  const now = Date.now();
+  for (const a of admissions) if (now - a.start >= a.ttl) admissions.delete(a);
+  return admissions.size;
+}
+function admit(env, signal) {
+  const duration = (v, fallback) => Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : fallback;
+  // Default 300 s: forward 110 + wake 40 + 150 (branch wait up to 105 + recovery).
+  const ttl = duration(env.FORWARD_TIMEOUT_MS ?? 110000,110000) +
+    duration(env.WAKE_WAIT_MS ?? 40000,40000) + 150000;
+  const entry = {start:Date.now(),ttl};
+  const release = () => admissions.delete(entry);
+  if (!signal?.aborted) {
+    signal?.addEventListener?.('abort',release,{once:true});
+    admissions.add(entry);
+  }
+  return () => {
+    release();
+    signal?.removeEventListener?.('abort',release);
+  };
+}
 // Cloudflare Quick Tunnels reject requests above 200 concurrent forwards (#79).
 const QUICK_TUNNEL_CONCURRENCY = 200;
 // Admission snapshot, not a reservation: leave headroom for traffic already
 // past ingress. Never cancel admitted calls or throttle runner control routes.
 const SHED_AT = 150;
-const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight / QUICK_TUNNEL_CONCURRENCY)));
+const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight() / QUICK_TUNNEL_CONCURRENCY)));
 let wakeSamples = {};
 function observeWake(role, registeredAt) {
   const mark = wakeMem[role];
@@ -852,7 +876,7 @@ async function shed(request) {
       ? unavailable(m.id) : json(refuse(m)));
     if (replies) return json(replies,200,retryHeaders(seconds));
   }
-  if (got.head) return unavailable(msg.id);
+  if (got.head) return unavailable(msg?.id ?? null);
   // Non-tool MCP messages still undergo normal authentication and checks.
   return new Request(request.url,{method:'POST',headers:request.headers,body:got.text,signal:request.signal});
 }
@@ -953,7 +977,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
   // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
   const counted = method === 'tools/call';
-  if (counted) inFlight++;
+  const finishAdmission = counted ? admit(env,request.signal) : null;
   try {
   const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
   // F4 skills (src/skills.js): answered here for both eras, same for every connection, no runner and no GitHub call.
@@ -1250,6 +1274,11 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     if (w.startsWith("error")) return method === "tools/call" ? tt(`Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
     runner = await waitForRunner(env, role);
     if (!runner) return refusal(STARTING_TEXT, wakeDelay(role));
+    // A wake can outlast an admin change. Recheck before any lock or receipt.
+    if (method === 'tools/call' && params?.name === 'full_app') {
+      appConfig = await loadFullAppCfg(env);
+      if (!appConfig.on) return tt('PERMISSION_DENIED (full_app_off): full_app is switched OFF for the whole server (admin page -> App commands -> on/off). Nothing was read or changed.',true);
+    }
   }
   // F3 files extension (src/files.js): a `file` argument becomes the tool's own content_base64 (inline) or upload_id
   // (out of band: upload_required first, then the retry with requestState, consumed once).
@@ -1306,7 +1335,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     if (trace) ev.trace = trace;
     const queue = bufferFor(env).queue;
     // Only the runner-bound audit summary carries load. The PC inbox has a closed projection.
-    ev.in_flight = inFlight;
+    ev.in_flight = inFlight();
     const header = auditHeader([...queue.slice(0,39),ev]);
     sent = header.sent;
     // auditHeader reduces to a suffix. Remove only that exact range, never
@@ -1528,7 +1557,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
   return json(matched, res.status, retry);
   } finally {
-    if (counted) inFlight--;
+    finishAdmission?.();
   }
 }
 
@@ -1989,7 +2018,7 @@ async function healthBody(env, detailed) {
     // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
     branch_lock_open: blo || null,
     // #194: the last wake decision per role (started on which slot / waited for which run / force-cancelled runs).
-    in_flight: inFlight,
+    in_flight: inFlight(),
     last_wake: await wakeEvidence(env,'a'),
     last_wake_b: await wakeEvidence(env,'b'),
   };
@@ -2098,7 +2127,7 @@ export async function scheduledOAuthSweep(env) {
 }
 export default {
   async fetch(request, rawEnv, ctx) {
-    if (inFlight >= SHED_AT && request.method === 'POST' && /^\/mcp\/*$/.test(new URL(request.url).pathname)) {
+    if (request.method === 'POST' && /^\/mcp\/*$/.test(new URL(request.url).pathname) && inFlight() >= SHED_AT) {
       try {
         const admission = await shed(request);
         if (admission instanceof Response) return admission;
