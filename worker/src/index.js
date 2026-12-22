@@ -2072,7 +2072,7 @@ export default {
     ctx.waitUntil(rerunDroppedTick(env, undefined, net.fetch).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
     // Run after existing work and before events so all external calls share the same budget.
     const scheduledAt=event.scheduledTime ?? Date.now();
-    if (env.CF_ANALYTICS_TOKEN && env.CF_ANALYTICS_ACCOUNT && quotaSlot(scheduledAt)) {
+    if (env.CF_ANALYTICS_TOKEN && quotaSlot(scheduledAt)) {
       net.quotaAt=scheduledAt;
       ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).then(error=>{if(error)quotaEvent(env,error);},()=>quotaEvent(env,'Snapshot storage failed. Check LOG_KEEP_REPO and Contents permissions.')).catch(()=>{}));
     }

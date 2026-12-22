@@ -82,7 +82,7 @@ async function graph(env,send,query,variables={},partial=false) {
 }
 async function discover(env,send) {
   try {return await inspectDO(query=>graph(env,send,query));}
-  catch(e) {return {objects:null,sql:null,problem:e.message===permission?permission:e.message==='unsupported'?null:unavailable};}
+  catch(e) {return {objects:null,sql:null,transient:true,problem:e.message===permission?permission:e.message==='unsupported'?null:unavailable};}
 }
 export async function collectDay(env,send,start,end,schema) {
   schema ??= await discover(env,send);
@@ -210,7 +210,8 @@ export async function homeQuota(env, now=Date.now()) {
   return quotaView({days:[day],error:record.attemptError},settings.enabled,now,settings);
 }
 export async function quotaStatus(env,now=Date.now(),send=fetch) {
-  const [view,record]=await Promise.all([snapshotStatus(env,now,send),configured(env)?latest(env):null]);
+  const [view,record]=await Promise.all([snapshotStatus(env,now,send),env.CF_ANALYTICS_TOKEN?latest(env):null]);
+  if(!configured(env) && record?.attemptScope!==scope(env))return view;
   const {sample,sampleScope,plan,attemptScope,...diagnostics}=record||{};
   return {...view,...diagnostics};
 }
@@ -245,7 +246,7 @@ export function quotaDue(now,at) {
 const active=new Map();
 export function quotaTick(env,net,now=net.quotaAt??Date.now()) {
   if(net.quotaAt===undefined)return tick(env,net,now);
-  if(!configured(env)||!quotaSlot(now))return Promise.resolve(null);
+  if(!env.CF_ANALYTICS_TOKEN||!quotaSlot(now))return Promise.resolve(null);
   const key=scope(env);
   if(active.has(key))return active.get(key);
   const job=tick(env,net,now).finally(()=>active.delete(key));
@@ -278,10 +279,24 @@ async function tick(env,net,now) {
   catch {await record('failed',storage);throw Error(storage);}
 }
 const budgetError='Cron request budget is unknown or too low to publish.';
-// One HTTP request per scheduled opportunity. Alias today's counters and at
+// One measurement request per scheduled opportunity. Alias today's counters and at
 // most one missing historical day (at most eight datasets) in the same query.
-// Learn the DO schema incrementally; keep the last good shape while renewing.
-async function quotaBatch(env,send,start,now,prior,plan) {
+// Cold start uses full discovery once. Daily renewal shares the measurement query.
+async function quotaBatch(env,send,start,now,prior,plan,canDiscover) {
+  let discoveryError,unsupported=false;
+  // Reserve one batch request and the normal storage/event allowance.
+  if(!plan.schema && canDiscover){
+    delete plan.steps;
+    const schema=await discover(env,send);
+    if(schema.transient){
+      discoveryError=schema.problem;
+      unsupported=!schema.problem;
+      plan.refreshAfter=now+INTERVAL;
+    }else{
+      plan.schema=schema;
+      plan.refreshAfter=now+DAY;
+    }
+  }
   const windows=[start];
   const history=Array.from({length:7},(_,i)=>start-(i+1)*DAY);
   const previous=t=>prior.find(d=>d.date===date(t));
@@ -303,7 +318,11 @@ async function quotaBatch(env,send,start,now,prior,plan) {
   const fields=[],declarations=['$account:string!'],variables={account:env.CF_ANALYTICS_ACCOUNT};
   const parts=[];
   for(const [i,day] of days.entries()){
-    if(!plan.schema)day.pendingSchema=true;
+    if(!plan.schema){
+      day.pendingSchema=true;
+      if(unsupported)day.unsupported.push('objects','rowsRead','rowsWritten');
+      if(discoveryError)day.error=discoveryError;
+    }
     for(const kind of Object.keys(sets)){
       const shape=plan.schema?.[kind],keys=sets[kind][2];
       if((kind==='objects'||kind==='sql')&&!plan.schema)continue;
@@ -342,7 +361,7 @@ async function quotaBatch(env,send,start,now,prior,plan) {
         }
       }catch{
         delete plan.steps;
-        plan.refreshAfter=now+DAY;
+        plan.refreshAfter=now+INTERVAL;
         days[0].error=unavailable;
       }
     }
@@ -353,16 +372,32 @@ async function quotaBatch(env,send,start,now,prior,plan) {
     if(e.message==='unsupported'){
       // Do not retry a rejected query inside this slot. Fall back to the
       // account-level shape and re-learn optional fields on a later tick.
-      if(step)plan.schema={objects:null,sql:null};
-      else delete plan.schema;
+      delete plan.schema;
       delete plan.steps;
-      plan.accountOnly=['workers'];
-      plan.refreshAfter=now+(step?DAY:INTERVAL);
+      if(!step)plan.accountOnly=['workers'];
+      plan.refreshAfter=now+INTERVAL;
     }
     days[0].error=e.message===permission?permission:unavailable;
     return [days[0]];
   }
   return days;
+}
+function carryPending(day,old){
+  if(!day.pendingSchema || !old || old.date!==day.date)return;
+  const keys=['objects','rowsRead','rowsWritten'];
+  for(const key of keys){
+    if(!Number.isFinite(old.used?.[key]))continue;
+    day.used[key]=old.used[key];
+    day.unsupported=day.unsupported.filter(k=>k!==key);
+  }
+  for(const kind of ['objects','sql'])if(old.accountOnly?.includes(kind))day.accountOnly.push(kind);
+  for(const row of old.scripts||[]){
+    const values=Object.fromEntries(keys.filter(k=>Number.isFinite(row.used?.[k])).map(k=>[k,row.used[k]]));
+    if(!Object.keys(values).length)continue;
+    const script=day.scripts.find(s=>s.name===row.name);
+    if(script)Object.assign(script.used,values);
+    else day.scripts.push({name:row.name,used:values});
+  }
 }
 async function sample(env,net,now,record,plan) {
   // Finish within the cron's shared subrequest allowance, leaving a PUT and room for events.
@@ -376,7 +411,7 @@ async function sample(env,net,now,record,plan) {
     const yesterday=await target.yesterday().catch(()=>null);
     if(Array.isArray(yesterday?.days))prior=yesterday.days;
   }
-  const batch=plan && await quotaBatch(env,send,start,now,prior,plan);
+  const batch=plan && await quotaBatch(env,send,start,now,prior,plan,net.left()>=11);
   const schema=plan?null:await discover(env,send);
   const current=plan?batch[0]:await collectDay(env,send,start,now,schema);
   if(current.error && prior[0]?.date===current.date && Object.keys(current.used).length===0) {
@@ -385,6 +420,7 @@ async function sample(env,net,now,record,plan) {
     if(target.data?.error!==current.error && net.left()>4) await target.save(failed);
     return record('failed',current.error,prior[0]);
   }
+  carryPending(current,prior.find(d=>d.date===current.date));
   const days=[current];
   const missing=Array.from({length:7},(_,i)=>date(start-(i+1)*DAY)).some(d=>!prior.some(p=>p.date===d));
   for(let i=1;i<=7;i++) {
