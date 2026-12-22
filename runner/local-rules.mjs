@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {parseRules,diffRules,RulesError,MAX_BYTES} from './rules-file.mjs';
-import {checkCall,filterTools,rateOk,normalizeProfile,codeGuardOf,parseCodeGuard,readOnlyHeader,
+import {checkCall,filterTools,rateOk,rateDelay,normalizeProfile,codeGuardOf,parseCodeGuard,readOnlyHeader,
   tokenAccessHeader,extraTokensHeader,tokenPinHeader,denyPathsHeader,copyGuardHeader} from '../worker/src/profiles.js';
 
 const digest=b=>createHash('sha256').update(b).digest('hex');
@@ -49,7 +49,7 @@ export function decide(doc,conn,msg,env={},now=Date.now()) {
   try {v=checkCall(p,name,args,now,{codeGuard:parseCodeGuard(cg.spec),codeLocked:cg.lock,fullApp:null});}
   catch {return {code:'bad_arguments'};}
   if(!v.ok)return {code:v.code};
-  if(!rateOk(id,p.calls_per_minute,now))return {code:'rate_limited'};
+  if(!rateOk(id,p.calls_per_minute,now))return {code:'rate_limited',retryMs:rateDelay(id,p.calls_per_minute,now)};
   const headers={'x-mcp-conn':id,'x-mcp-code-guard':cg.spec||'off','x-mcp-tokens':extraTokensHeader(p),
     'x-mcp-token-pin':tokenPinHeader(p),'x-mcp-token-access':tokenAccessHeader(p)};
   if(p.tier==='full' && name==='server_info')headers['x-mcp-info-owner']='1';

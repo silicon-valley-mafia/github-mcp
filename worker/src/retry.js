@@ -14,3 +14,12 @@ export function retryHeaders(seconds) {
 export function retryText(text, seconds) {
   return seconds ? text + '\n' + JSON.stringify({ retry_after_s: seconds }) : text;
 }
+
+// Additive only: seconds stay authoritative. Keep a runner's draw across
+// forwarding and never give non-retryable errors a retry instruction.
+export function retryMeta(seconds, meta={}, random=Math.random) {
+  if (!Number.isFinite(seconds) || seconds<=0) return {};
+  const ms=meta?.retry_after_ms;
+  const valid=Number.isInteger(ms) && ms>=800*seconds && ms<=1200*seconds;
+  return {_meta:{...meta,retry_after_ms:valid?ms:Math.round(seconds*(800+400*random()))}};
+}
