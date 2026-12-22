@@ -16,6 +16,21 @@ test("every action is pinned by commit SHA", () => {
   }
 });
 
+const matrixTimeout = /^    timeout-minutes: \$\{\{ startsWith\(matrix\.os, 'macos-'\) && (\d+) \|\| (\d+) \}\}\r?$/m;
+
+test("macOS gets 40–45 minutes while Ubuntu and Windows retain their limits", () => {
+  const expected = { "local-mode.yml": 15, "pc-audit-contract.yml": 5, "platform-e2e.yml": 25 };
+  assert.deepEqual(files.filter(f => /\bmacos-(latest|\d+)/i.test(read(f))).sort(), Object.keys(expected));
+  for (const [file, minutes] of Object.entries(expected)) {
+    const jobs = read(file).split(/^  [\w-]+:\s*$/m).filter(job => /^    runs-on: \$\{\{ matrix\.os \}\}\r?$/m.test(job));
+    assert.equal(jobs.length, 1, file);
+    const match = jobs[0].match(matrixTimeout);
+    assert.ok(match, file);
+    assert.ok(+match[1] >= 40 && +match[1] <= 45, file);
+    assert.equal(+match[2], minutes, file);
+  }
+});
+
 test("every job that runs steps has a timeout", () => {
   for (const f of files) {
     const lines = read(f).split("\n");
@@ -25,6 +40,7 @@ test("every job that runs steps has a timeout", () => {
     jobs.forEach((i, n) => {
       const body = lines.slice(i, n + 1 < jobs.length ? jobs[n + 1] : lines.length).join("\n");
       if (/^    uses:/m.test(body)) return; // reusable workflow call
+      if (/^    runs-on: \$\{\{ matrix\.os \}\}\r?$/m.test(body) && matrixTimeout.test(body)) return;
       assert.match(body, /^    timeout-minutes: \d+/m, `${f}: job ${lines[i].trim()}`);
     });
   }

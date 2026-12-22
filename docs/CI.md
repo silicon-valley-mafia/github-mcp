@@ -46,6 +46,12 @@ Every workflow watches its own YAML. Markdown-only PRs skip these workflows exce
 
 To force coverage, select **Actions → Run workflow → full: true** (default) on each of the four matrix workflows, or use `gh workflow run local-mode.yml --ref BRANCH -f full=true` and substitute the other workflow filenames. False requests smoke. This does not require dispatching deploy. Sunday coverage is staggered, not a substitute for relevant PR tests.
 
+## macOS queue timeout
+
+In run `50937844673`, `local (macos-latest, 20)` was cancelled with `runner_id: 0` at the 15-minute limit. The observed 15:00–15:01 cancellations indicate that queue wait counted against the timeout before a runner started. The tests themselves normally take about 3 minutes.
+
+All `macos-` legs, including versioned and Intel runners, now have 45 minutes for queue wait and execution combined. A hung job still times out. Ubuntu and Windows keep their original limits: 15 minutes for local mode, 5 for the PC audit contract and 25 for platform E2E. The separate RHEL-family job stays at 25 minutes.
+
 ## Merge safety
 
 On 2026-12-21 main was unprotected: required checks off, no contexts or checks, no applicable branch rules and no repository or inherited rulesets. No protection was changed. Each triggered workflow has a distinct `always()` summary. Classifier failure, cancellation, unexpected skips and failed selected legs do not pass. Intentional matrix omissions create no required leg; the admin summary checks both classification outputs. The deploy test summary covers the test job, not deployment. A workflow excluded by top-level paths cannot emit a summary. Do not require a filtered workflow or individual leg globally; move filtering inside an unfiltered required workflow first if protection changes.
