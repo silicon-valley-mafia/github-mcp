@@ -2038,7 +2038,7 @@ export default {
         return json({error:'Profile synchronization pending; retry shortly.'},503,retryHeaders(retrySeconds(POLICY_MS)));
       }
       // low list: say what broke (Workers logs / wrangler tail), and answer /mcp in JSON-RPC so clients show it
-      try { console.error("unhandled", request.method, path, (e && e.stack) || String(e)); } catch {}
+      try { console.error("unhandled", scrubEvent(request.method), scrubEvent(path), scrubEvent(e?.stack || e)); } catch {}
       if (path === "/mcp") return json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error in the Worker (logged)" } }, 500);
       return json({ error: "internal error" }, 500);
     } finally {

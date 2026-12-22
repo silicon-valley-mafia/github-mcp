@@ -50,6 +50,12 @@ test("top-level catch: logs and answers /mcp with a JSON-RPC error", async () =>
     assert.equal(r.status, 500);
     assert.deepEqual(await r.json(), { error: "internal error" });
     assert.ok(logged.some((l) => /unhandled GET \/health/.test(l) && /kv down/.test(l)), "logged with path and cause");
+    boom.get=async()=>{throw Error('kv down: Bearer synthetic-only-0123456789abcdefgh');};
+    _resetHealthMemo();
+    const failed=await worker.fetch(new Request('https://w.example.workers.dev/health'),env,ctx);
+    assert.equal(failed.status,500);
+    assert.match(logged.at(-1),/kv down.*redacted/);
+    assert.doesNotMatch(logged.join(' '),/synthetic-only/);
   } finally { console.error = orig; }
   const src = fs.readFileSync(new URL("../src/index.js", import.meta.url), "utf8");
   assert.match(src, /if \(path === "\/mcp"\) return json\(\{ jsonrpc: "2\.0", id: null, error: \{ code: -32603/);

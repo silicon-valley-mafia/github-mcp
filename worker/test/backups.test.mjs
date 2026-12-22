@@ -109,6 +109,7 @@ test("restore_state applies profiles, settings (+ repo variable), tokens and con
   const id = await keyId(KEY);
   await env.STATE.put("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "friend", enc: "E", iv: "I", hint: "h", prefer: "default", account: "pal" }] }));
   await env.STATE.put("connect_app", JSON.stringify({ approved: { "1": { account: "old", at: "x" } } }));
+  await env.STATE.put('connect_app_status', JSON.stringify({installations:[{id:'42',account:'pal'}]}));
   const body = { action: "restore_state", from: "save:one", parts: "profiles,settings,tokens,connect",
     profiles: { connections: { [id]: { tier: "read-write", label: "restored" } }, presets: { mine: { tier: "read-only" } } },
     settings: { DEFAULT_TIER: "read-write", NOT_A_SETTING: "x" },
@@ -151,4 +152,87 @@ test("restore_state with only some parts leaves the others alone; bad input refu
   assert.equal((await control(env, { action: "restore_state", from: "nope", parts: "tokens" })).r.status, 400);
   assert.equal((await control(env, { action: "restore_state", from: "latest", parts: "" })).r.status, 400);
   assert.equal((await control(env, { action: "restore_state", from: "latest" }, "wrong-key-wrong-key-xx")).r.status, 401);
+});
+
+test('S5b-01: preview and restore require the reported installation/account pair and warn on additions',async()=>{
+  const env=setup(); mockFetch();
+  await env.STATE.put('connect_app_status',JSON.stringify({installations:[{id:'12',account:'team'},{id:'13',account:'other'}]}));
+  const body={action:'restore_state',from:'latest',parts:'connect',connect:{approved:[
+    {id:12,account:'TeAm'},{id:'13',account:'team'},{id:'14',account:'lost'},{id:'15',account:'bad/name'}
+  ]}};
+  const preview=await control(env,{...body,dry_run:true});
+  assert.deepEqual(preview.d.diff.connect,{added:['team'],removed:[]});
+  assert.equal(await env.STATE.get('connect_app'),null);
+  const r=await control(env,body);
+  assert.equal(r.r.status,200);
+  assert.equal(r.d.ok,true);
+  assert.deepEqual(r.d.problems,preview.d.problems);
+  assert.equal(r.d.problems.length,4);
+  for(const id of ['12','13','14'])assert.ok(r.d.problems.some(p=>p.includes(id)));
+  const {approved}=await env.STATE.get('connect_app','json');
+  assert.deepEqual(Object.keys(approved),['12']);
+  assert.equal(approved['12'].account,'team');
+  await env.STATE.delete('connect_app_status');
+  assert.equal((await control(env,body)).d.done.connect.approved,1);
+});
+
+for (const mode of ['no report','partial report','status read error','approvals read error']) {
+  test(`S5b-01: preserve live approvals on ${mode}`,async()=>{
+    const env=setup(); mockFetch();
+    const live={approved:{1:{account:'keep',at:'original'},2:{account:'also'}}};
+    await env.STATE.put('connect_app',JSON.stringify(live));
+    if(mode!=='no report') await env.STATE.put('connect_app_status',JSON.stringify({installations:[{id:3,account:'new'}]}));
+    const get=env.STATE.get;
+    env.STATE.get=async(k,t)=>{
+      if((mode==='status read error' && k==='connect_app_status') ||
+         (mode==='approvals read error' && k==='connect_app')) throw Error('KV unavailable');
+      return get(k,t);
+    };
+    const body={action:'restore_state',from:'latest',parts:'connect',connect:{approved:[
+      {id:1,account:'KeEp'},{id:3,account:'New'},{id:4,account:'unknown'}
+    ]}};
+    const preview=await control(env,{...body,dry_run:true});
+    assert.deepEqual(await get('connect_app','json'),live);
+    const r=await control(env,body);
+    assert.equal(r.r.status,200);
+    assert.deepEqual(r.d.problems,preview.d.problems);
+    const saved=await get('connect_app','json');
+    if(mode==='partial report'){
+      assert.deepEqual(Object.keys(saved.approved),['1','3']);
+      assert.deepEqual(saved.approved[1],live.approved[1]);
+      assert.equal(saved.approved[3].account,'new');
+      assert.ok(r.d.problems.some(p=>p.includes('installation 4')));
+    }else{
+      assert.deepEqual(saved,live);
+      assert.deepEqual(preview.d.diff.connect,{added:[],removed:[]});
+      assert.match(r.d.problems.join(' '),mode==='approvals read error'?/cannot read current approvals/:/restore again after the runner has reported/);
+    }
+  });
+}
+
+test('S5b-01: no report and empty backup cannot clear approvals',async()=>{
+  const env=setup(); mockFetch();
+  const live={approved:{1:{account:'keep'}}};
+  await env.STATE.put('connect_app',JSON.stringify(live));
+  await control(env,{action:'restore_state',from:'latest',parts:'connect',connect:{approved:[]}});
+  assert.deepEqual(await env.STATE.get('connect_app','json'),live);
+});
+
+test('S5b-02: restore normalizes wrapped and flat presets and reports invalid rows',async()=>{
+  const env=setup(); mockFetch();
+  const presets={' Good ':{fields:{tier:'read-write',enabled:false,label:'private',extra_tokens:'none'},unknown:1},
+    Old:{tier:'read-only'},constructor:{},'bad!':{},Wrong:{fields:{tier:'wrong'}},Broken:{fields:null},
+    Choice:{fields:{token_choice:'bad'}},Malformed:[]};
+  const r=await control(env,{action:'restore_state',from:'latest',parts:'profiles',profiles:{connections:{},presets}});
+  assert.equal(r.r.status,200);
+  assert.equal(r.d.done.profiles.presets,2);
+  assert.match(r.d.problems.join(' '),/skipped 6/);
+  const saved=(await env.STATE.get('profiles','json')).presets;
+  assert.deepEqual(Object.keys(saved),['Good','Old']);
+  assert.equal(saved.Good.fields.tier,'read-write');
+  assert.equal(saved.Good.fields.extra_tokens,'none');
+  assert.equal(saved.Old.fields.tier,'read-only');
+  assert.equal(saved.Good.fields.workflow_writes,'off');
+  for(const key of ['enabled','label','unknown'])assert.ok(!(key in saved.Good.fields));
+  assert.deepEqual(Object.keys(saved.Good),['fields','saved_at']);
 });

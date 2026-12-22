@@ -65,6 +65,8 @@ export function makeHttpFront({ cfg, serve, runnerKey, audit = false, version = 
     const key = keyMatch(m && m[1], cfg.keys);
     if (!key) { stats.unauthorized++; return send(res, 401, { error: "unauthorized: send Authorization: Bearer <one of MCP_KEY>" }, { "www-authenticate": "Bearer" }); }
 
+    // Internal headers belong to the authenticated transport and local policy only.
+    for (const name of Object.keys(req.headers)) if (/^x-mcp-/i.test(name)) delete req.headers[name];
     const len = Number(req.headers["content-length"] || 0);
     if (len > cfg.maxBody) { stats.too_large++; req.resume(); return send(res, 413, { jsonrpc: "2.0", id: null, error: { code: -32600, message: `REQUEST_TOO_LARGE: over MCP_MAX_BODY_MB (${cfg.maxBody / 1048576} MB). Send big files in pieces with upload_chunk.` } }); }
     const parts = [];
