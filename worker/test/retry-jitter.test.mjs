@@ -7,6 +7,9 @@ import {withQueue,QueueError} from '../../runner/queue.mjs';
 import {withMemoryGuard} from '../../runner/memory-guard.mjs';
 import {withTokenChoice} from '../../runner/token-choice.mjs';
 import {withIdempotency} from '../../runner/idempotency.mjs';
+import {makeHttpFront,httpConfig,keyIdOf} from '../../runner/local-http.mjs';
+import {decide} from '../../runner/local-rules.mjs';
+import {normalizeProfile} from '../src/profiles.js';
 
 const seeded=seed=>()=>((seed=(Math.imul(seed,1664525)+1013904223)>>>0)/2**32);
 test('retry jitter: reproducible seed, both endpoints and no non-retry hint',()=>{
@@ -85,7 +88,7 @@ async function fixture(t){
 }
 
 for(const [code,seconds] of Object.entries({
-  RUNNER_BUSY:8,TIMEOUT:1,RUNNER_STARTING:60,IDEMPOTENCY_IN_PROGRESS:5,
+  RUNNER_BUSY:8,RUNNER_BUSY_LIVE:1,TIMEOUT:1,RUNNER_STARTING:60,IDEMPOTENCY_IN_PROGRESS:5,
   IDEMPOTENCY_UNAVAILABLE:5,QUEUE_TIMEOUT:2,RATE_LIMITED:60
 }))test(`Worker: ${code}`,async t=>{
   const f=await fixture(t);
@@ -102,9 +105,30 @@ for(const [code,seconds] of Object.entries({
     name='create_issue';
     f.env.WRITE_RECEIPTS={idFromName:n=>n,get:()=>({fetch:async()=>code.endsWith('PROGRESS')
       ?Response.json({kind:'duplicate',owner:'a'.repeat(64),local:false}):new Response(null,{status:503})})};
-  }else f.forward=async()=>new Response(null,{status:code==='TIMEOUT'?504:429,headers:{'retry-after':'8'}});
+  }else if(code==='RUNNER_BUSY_LIVE')f.forward=async()=>new Response(null,{status:502});
+  else f.forward=async()=>new Response(null,{status:code==='TIMEOUT'?504:429,headers:{'retry-after':'8'}});
   const r=await f.call(name);
-  check(r.msg.result,r.header,code,seconds);
+  if(code==='RUNNER_BUSY_LIVE')assert.match(r.msg.result.content[0].text,/the runner is up/);
+  check(r.msg.result,r.header,code==='RUNNER_BUSY_LIVE'?'RUNNER_BUSY':code,seconds);
+});
+
+for(const composed of [false,true])test(`local RATE_LIMITED remaining window, composed=${composed}`,async t=>{
+  _resetRate();
+  t.mock.method(Math,'random',seeded(71));
+  const key='local-rate-fixture-only',id=keyIdOf(key);
+  const msg={id:1,method:'tools/call',params:{name:'server_info',arguments:{}}};
+  const doc={connections:{[id]:normalizeProfile({calls_per_minute:1})},...(composed?{all:{}}:{})};
+  const conn='http:'+id;
+  assert.ok(decide(doc,conn,msg,{},100000).headers);
+  const serve=()=>assert.fail('refused call reached runner');
+  serve.localRules={decide:(c,m)=>decide(doc,c,m,{},142500)};
+  const front=makeHttpFront({cfg:httpConfig({MCP_KEY:key,MCP_HTTP_PORT:'0'}),serve});
+  let header,result;
+  await front({url:'/mcp',method:'POST',headers:{authorization:'Bearer '+key},
+    async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify(msg))}},
+    {writeHead(s,h){header=h['retry-after']},end(body){result=JSON.parse(body).result}});
+  check(result,header,'RATE_LIMITED',18);
+  assert.equal(result._meta.retry_after_s,18);
 });
 
 test('Worker adds missing jitter to an older runner without replacing metadata',async t=>{

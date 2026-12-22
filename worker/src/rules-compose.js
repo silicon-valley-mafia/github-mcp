@@ -1,4 +1,4 @@
-import {TIERS,normalizeProfile,checkCall,filterTools,readOnlyHeader,denyPathsHeader,copyGuardHeader,
+import {TIERS,normalizeProfile,checkCall,filterTools,readOnlyHeader,denyPathsHeader,copyGuardHeader,rateDelay,
   tokenAccessHeader,extraTokensHeader,tokenPinHeader,codeGuardOf,parseCodeGuard} from './profiles.js';
 
 // Owner policy switches. No live grant is sourced from a rules document.
@@ -120,7 +120,8 @@ export function localDecision(sources,id,msg,env,now,rate,options) {
   const cg=codeGuardOf(null,env);
   const v=evaluate(view,name,args,now,{codeGuard:parseCodeGuard(cg.spec),codeLocked:cg.lock,fullApp:null});
   if(!v.ok)return v;
-  if(!rate(id,view.calls_per_minute,now))return {code:'rate_limited',source:view.rows.find(r=>r.profile.calls_per_minute===view.calls_per_minute)?.name};
+  if(!rate(id,view.calls_per_minute,now))return {code:'rate_limited',retryMs:rateDelay(id,view.calls_per_minute,now),
+    source:view.rows.find(r=>r.profile.calls_per_minute===view.calls_per_minute)?.name};
   const headers={'x-mcp-conn':id,'x-mcp-code-guard':cg.spec||'off','x-mcp-tokens':view.extra_tokens,
     'x-mcp-token-pin':view.token_choice,'x-mcp-token-access':view.token_access};
   if(view.tier==='full' && msg.params.name==='server_info')headers['x-mcp-info-owner']='1';
