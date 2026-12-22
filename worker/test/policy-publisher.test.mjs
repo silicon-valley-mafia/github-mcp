@@ -315,6 +315,59 @@ async function blockedFixture(t,live=doc(9)){
   const review=overrides=>policyControl(env,'reconcile',{...body,...overrides},()=>[]);
   return {f,env,put,pending,live,proof,review};
 }
+test('S5e-08 status and digests report transient drift without writing flags or Stop leases',bookOptions,async t=>{
+  const {book,activate,seed,kv,db,writes}=await fixture(t);await activate();
+  await book.commit(seed.digest,doc(1),'connection');
+  const changes=()=>db.prepare('SELECT total_changes() n').get().n;
+  const before=changes();
+  for(const [text,behind,fenced] of [[doc(0),true,false],[doc(9),false,true],[doc(1),false,false]]){
+    kv.value=text;
+    for(const view of [await book.status(),await book.digests([])]){
+      assert.equal(view.behind,behind);
+      assert.equal(view.fenced,fenced);
+    }
+  }
+  assert.equal(changes(),before);
+  db.exec("INSERT INTO policy_stop_guard VALUES (1,'preparing')");
+  const marked=changes();
+  assert.equal((await book.status()).fenced,true);
+  assert.equal((await book.digests([])).fenced,true);
+  assert.equal(changes(),marked);
+  assert.deepEqual(writes,[doc(1)]);
+});
+
+test('S5e-06 reconcile prunes two complete review pairs per transaction, including same-revision retries',bookOptions,async t=>{
+  const {f,review,proof,live,pending}=await blockedFixture(t);
+  const insert=f.db.prepare('INSERT INTO policy_reviews VALUES (?,?,?,?,?,?)');
+  for(let i=0;i<23;i++){
+    for(const side of ['live','pending'])for(let seq=0;seq<2;seq++)
+      insert.run(1,String(i).padStart(64,'0'),proof.digest,side,seq,Buffer.from('part'));
+  }
+  const count=()=>f.db.prepare('SELECT count(*) n FROM policy_reviews').get().n;
+  // Publication fails, but both archived versions and the pruning commit together.
+  assert.equal((await review()).ok,false);
+  assert.equal(count(),21*4+2);
+  assert.equal((await review()).ok,false);
+  assert.equal(count(),19*4+2);
+  const next=f.reopen(),list=await next.reviews(0);
+  assert.equal(list.length,20);
+  assert.deepEqual(list.filter(k=>k.revision===1).map(k=>Number(k.live_digest)),Array.from({length:19},(_,i)=>22-i));
+  assert.equal(list[0].revision,proof.revision);
+  for(const [side,text] of [['live',live],['pending',pending]])
+    assert.equal(Buffer.from(await next.reviewBytes(list[0],side)).toString(),text);
+  assert.deepEqual(f.writes,[]);
+});
+
+test('S5e-06 failed pruning rolls back archival and prevents publication',bookOptions,async t=>{
+  const {f,review,put}=await blockedFixture(t);f.kv.put=put;
+  const insert=f.db.prepare('INSERT INTO policy_reviews VALUES (?,?,?,?,?,?)');
+  for(let i=0;i<20;i++)for(const side of ['live','pending'])insert.run(1,String(i),'prior',side,0,Buffer.from('old'));
+  f.db.exec("CREATE TRIGGER fail_trim BEFORE DELETE ON policy_reviews BEGIN SELECT RAISE(ABORT,'trim failed'); END");
+  await assert.rejects(review(),/trim failed/);
+  assert.equal(f.db.prepare('SELECT count(*) n FROM policy_reviews').get().n,40);
+  assert.deepEqual(f.writes,[]);
+});
+
 test('blocked pending write needs current reviewed proof, not Retry or reseed',bookOptions,async t=>{
   const {f,env,review,put,live,pending}=await blockedFixture(t);f.kv.put=put;
   for(const action of ['retry','reseed'])assert.equal((await policyControl(env,action,{confirm:action},()=>[])).ok,false);

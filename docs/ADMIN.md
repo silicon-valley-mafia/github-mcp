@@ -1035,6 +1035,10 @@ The authenticated import response reports the number listed (`imported`), the nu
 
 ## Policy store
 
+**Retention and comparison.** Status and digest comparisons report current drift without saving flags or changing Stop leases. Each reviewed reconciliation keeps the current live/pending pair and the 19 most recently inserted other pairs. Retries with different live digests count separately. At most 2 older pairs are removed per transaction, including all their parts. Download older comparisons before they rotate out.
+
+Timed shadow maintenance runs inside existing non-replay transactions. Each pass handles at most 20 ended grants and trims at most 20 old shadow events toward the newest 1,024. Ended grants stay for at least 30 days after both ending and recording. Active grants are never pruned. The receipt window is 7 days by default (1–30 days); active grants protect their receipts. Command tombstones stay indefinitely so a spent request ID cannot execute again. Seed tombstones use the existing two-window rule (14 days by default) because stale seed snapshots are refused. Weekly admin-event files are separate and unchanged.
+
 The deployment starts with KV as writer. Under **Overview → Policy store**, `POLICY_COPY=on` enables comparison with the private store and a check every 5 minutes. `POLICY_FOLLOW=on` also enables following classic writes and the owner controls. Both variables are optional, unset by default, and require `POLICY_BOOK`. Turn on follow only after the canary is clean. Neither variable flips the writer. **Turning on follow makes saves depend on the Book even while KV is the writer.** Saves wait for the mode check, a start marker before the KV write and a finish call afterward. If the Book is unreachable, ordinary saves return 503 and profile lists may fail to load. Sign-ins can continue with registration queued. Emergency Stop falls back to a marked KV write.
 
 1. **Compare copies** checks the full document and each stored connection. It shows the count, differing IDs, writer, revision and last seed time. A configured key without a stored row inherits defaults. Only digests and status are returned, never rule values.

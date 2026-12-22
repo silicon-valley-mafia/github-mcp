@@ -86,10 +86,10 @@ export class PolicyPublisher {
     this.#tail = result.then(()=>{},()=>{});
     return result;
   }
-  #stop() {
+  #stop(readOnly=false) {
     const stamp=this.#sql.exec('SELECT stamp FROM policy_stop_guard WHERE id=1').toArray()[0]?.stamp;
     // Give an old, undated intent one bounded lease on first observation.
-    if (stamp==='preparing') { this.#prepareStop(); return stamp; }
+    if (stamp==='preparing') { if (!readOnly) this.#prepareStop(); return stamp; }
     const lease=/^preparing:(\d+)$/.exec(stamp);
     if (!lease) return stamp;
     // Ignore expired intent without deleting anything. A completed Stop has
@@ -139,7 +139,7 @@ export class PolicyPublisher {
     });
   }
   #info(state) {
-    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced || !!this.#stop(),behind:!!state.behind,
+    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced || !!this.#stop(true),behind:!!state.behind,
       outstanding_markers:this.#markers(state),marker_generation:state.markerGeneration||0};
   }
   mode() { return this.#run(()=>this.#state().mode); }
@@ -158,13 +158,15 @@ export class PolicyPublisher {
   async #inspect(ids,detail) {
     const state=this.#state();
     const info=detail ? await this.#core.digests(ids) : this.#core.status();
+    // A comparison reports current drift. Only a writer may persist a fence.
+    const digest=state.mode==='book' ? await hash(await this.#live()) : null;
+    const view=this.#info(state);
     if (state.mode==='book') {
-      const digest=await hash(await this.#live());
       const different=digest!==info.digest;
-      state.behind=different && state.pending===null && state.published.includes(digest);
-      if (different && !state.published.includes(digest)) state.fenced=true;
+      view.behind=different && state.pending===null && state.published.includes(digest);
+      view.fenced ||= different && !state.published.includes(digest);
     }
-    return {...info,...this.#info(state),oldest_marker_age_ms:this.#oldestAge(state)};
+    return {...info,...view,oldest_marker_age_ms:this.#oldestAge(state)};
   }
   status() { return this.#run(()=>this.#inspect([],false)); }
   digests(ids) { return this.#run(()=>this.#inspect(ids,true)); }
@@ -186,6 +188,17 @@ export class PolicyPublisher {
       }
       return bytes.buffer;
     });
+  }
+  // One live seq=0 row per comparison. Insertion order distinguishes retries
+  // with different live digests at the same revision. Keep both sides together.
+  #trimReviews(revision,live,prior) {
+    const old=this.#sql.exec(`SELECT revision,live_digest,pending_digest FROM policy_reviews
+      WHERE side='live' AND seq=0 AND NOT (revision=? AND live_digest=? AND pending_digest=?)
+      ORDER BY rowid DESC LIMIT 2 OFFSET 19`,revision,live,prior).toArray();
+    for (const key of old) {
+      this.#sql.exec(`DELETE FROM policy_reviews WHERE revision=? AND live_digest=? AND pending_digest=?`,
+        key.revision,key.live_digest,key.pending_digest);
+    }
   }
   // Never discard the outbox or adopt an unfamiliar live document. The owner
   // authorizes publication of exactly the compared pending revision. Preserve
@@ -209,6 +222,7 @@ export class PolicyPublisher {
               revision,expected,prior,side,offset/PART_BYTES,bytes.slice(offset,offset+PART_BYTES).buffer);
           }
         }
+        this.#trimReviews(revision,expected,prior);
       });
       // Recheck after archiving: a concurrent emergency Stop always wins.
       if(await this.#live()!==live || this.#stop())return refused;
