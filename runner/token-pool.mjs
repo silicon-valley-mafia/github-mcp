@@ -12,6 +12,7 @@
 // installation on the first ALLOWED_OWNERS account]. Installation tokens last 1 hour; a fresh one is minted when less
 // than 10 minutes are left (background refresh, so current() never waits).
 import crypto from "node:crypto";
+import {conditionalRest} from './conditional.mjs';
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
 import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea, noteRequest } from "./call-context.mjs";
@@ -141,8 +142,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   // Keep the effective kind on the response out-of-band. A quota retry can
   // use a different credential from the initial choice. Never expose tokens.
   const responseKinds = new WeakMap();
+  const rest=conditionalRest(fetchImpl);
   async function fetchWithKind(url, init, kind) {
-    const response = await fetchImpl(url, init);
+    const response = await rest.request(url, init);
     responseKinds.set(response, kind);
     return response;
   }
@@ -399,6 +401,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   }
 
   const pool = {
+    invalidateReads: rest.invalidate,
     // One-time checks: who owns each PAT (same account = no extra capacity), first app token.
     async init() {
       const who = async (tok) => {

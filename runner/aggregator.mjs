@@ -7,7 +7,8 @@
 // the watchdog in run.sh. Public repo: never log file contents, tokens or the tunnel URL.
 
 import { hasGitMetadata } from './git-path-policy.mjs';
-import { COPILOT_AGENT_WRITERS } from '../worker/src/profiles.js';
+import { COPILOT_AGENT_WRITERS, effectOf } from '../worker/src/profiles.js';
+import {rememberBody,responseText} from './conditional.mjs';
 import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal, branchLimited } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
@@ -220,11 +221,15 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
           if (length > opts.maxRawBytes) throw new Error('Raw response exceeds size limit');
           parts.push(part);
         }
-        return Buffer.concat(parts, length);
+        const data=Buffer.concat(parts, length);
+        rememberBody(res,data);
+        return data;
       }
-      return Buffer.from(await res.arrayBuffer());
+      const data=Buffer.from(await res.arrayBuffer());
+      rememberBody(res,data);
+      return data;
     }
-    const text = await res.text();
+    const text = await responseText(res);
     let data = null;
     try { data = text ? JSON.parse(text) : null; } catch { data = text; }
     if (!res.ok && !opts.allow?.includes(res.status)) throw fiveXX(ghError(res.status, data, res.headers));
@@ -1459,7 +1464,7 @@ export function runnerMcpMaxBytes(env = process.env) {
   // Includes Infinity for off. Allow space for the Worker's forwarding envelope.
   return Math.max(8, workerMiB + 1) * 1048576;
 }
-export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = null, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
+export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads, shapeResult = null, callOfficialImpl = callOfficial, remote = null, extraStatus = null, ifcLabel = null, officialWriteGuard = null, officialCommitRoute = null, explainNotFound = null, checkMerge = null, mergeCheckDelayMs = 2000 }) {
   const maxBytes = runnerMcpMaxBytes();
   const state = { last: Date.now(), requests: 0, officialTools: null, remoteNames: new Set(), remoteNote: "off" };
   const custom = new Map(CUSTOM_TOOLS.map((t) => [t.name, t]));
@@ -1660,7 +1665,17 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
       if (!msg || typeof msg.method !== "string") return send(400, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
       if (msg.id === undefined || msg.id === null) return send(202);
       try {
-        const out = await handle(msg);
+        // Also fence writes outside pool.fetch (official, hosted, git, App,
+        // CLI), even when their outcome is ambiguous.
+        let fence=false;
+        if (invalidateReads && msg.method==='tools/call') {
+          try { fence=effectOf(msg.params?.name,msg.params?.arguments)!=='read'; }
+          catch { fence=true; }
+        }
+        if (fence) invalidateReads();
+        let out;
+        try { out=await handle(msg); }
+        finally { if (fence) invalidateReads(); }
         state.last = Date.now();
         return send(200, out);
       } catch (e) {

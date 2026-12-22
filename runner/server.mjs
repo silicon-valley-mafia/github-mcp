@@ -506,8 +506,9 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const officialCommitRoute = pool ? makeUnsignedOfficialWrites({ gh, pool, commitChanges }) : null;
   const explainNotFound = makeNotFoundExplainer(gh);
   const checkMerge = makeMergeChecker(gh);
-  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge })
-    : createHandler({ runnerKey, token, gmsUrl, tools, shapeResult: shaper.object, remote: shaper.remote(rem),
+  const invalidateReads=pool?.invalidateReads;
+  const h = !shaper ? createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads, remote: rem, callOfficialImpl: official, extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge })
+    : createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads, shapeResult: shaper.object, remote: shaper.remote(rem),
       callOfficialImpl: shaper.official(official), extraStatus, ifcLabel: ifcL.labelFor, officialWriteGuard, officialCommitRoute, explainNotFound, checkMerge });
   const watchDir = process.env.GMS_WATCH_DIR;
   if (watchDir && gmsUrl === 'http://127.0.0.1:8082/' && !callOfficial) {
