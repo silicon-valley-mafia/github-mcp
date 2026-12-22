@@ -7,7 +7,7 @@ import fs from "node:fs";
 import nodePath from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { TimedShadowCore as TimedShadow, TABLES, SQL, ALL_STATEMENTS, COMPACT_BATCH, parseGrantId, SEED_TABLES, SEED_KV, DEFAULT_MARK } from "../src/timed-shadow-do.js";
-import { emptyState, rowFrom, applyTimed } from "../src/timed-access.js";
+import { emptyState, rowFrom, applyTimed, fingerprint } from "../src/timed-access.js";
 import { normalizeProfile } from "../src/profiles.js";
 
 const ID = "aaaaaaaaaaaaaaaa", ID2 = "bbbbbbbbbbbbbbbb";
@@ -25,6 +25,7 @@ function shimStorage() {
   H.set(SQL.anyRow("spent"),()=>[...tbl("spent").values()].slice(0,1));
   H.set(SQL.isSpent,id=>tbl("spent").has(id)?[{id}]:[]);
   H.set(SQL.markSpent,id=>{tbl("spent").set(id,{id});return []});
+  H.set(SQL.quarantineReceipt,id=>{tbl("receipts").get(id).protected=2;return [];});
   H.set(SQL.oldTombstones,(cutoff,n)=>[...tbl("receipts").values()]
     .filter(r=>r.protected===0 && r.tombstone===1 && r.at_ms<cutoff)
     .sort((a,b)=>a.at_ms-b.at_ms).slice(0,n));
@@ -347,6 +348,54 @@ for (const [name, make] of BACKENDS) {
     assert.equal(next.command(first).receipt.code,"request_expired");
     assert.deepEqual([...grants().keys()],[live]);
     storage.db?.close();
+  });
+
+  test(`[${name}] 6f maintenance skips corrupt release and expired receipts without weakening direct reads`,()=>{
+    const storage=make(),clock={t:T0};
+    writeState(storage,world());
+    const d=mk(storage,clock),gid=`tg_${ID}_1_999`;
+    assert.ok(d.command(label(0,ID2)).ok);
+    storage.sql.exec(SQL.enqueueRelease,"bad-grant-id");
+    storage.sql.exec(SQL.enqueueRelease,gid);
+    for(let i=0;i<COMPACT_BATCH;i++){
+      storage.sql.exec(SQL.upsertReceipt,"release"+i,T0-1,0,1,gid,"{broken");
+      storage.sql.exec(SQL.upsertReceipt,"expire"+i,T0-1,0,0,null,i===0?"{broken":"{}");
+    }
+    clock.t+=9*DAY;
+    assert.ok(d.command(label(1,ID2)).ok);
+    const expected=2*COMPACT_BATCH+1;
+    assert.equal(d.command({type:"status"}).maintenance_skipped,expected);
+    const next=mk(storage,clock);
+    assert.ok(next.command({type:"reconcile"}).ok);
+    assert.equal(next.command({type:"status"}).maintenance_skipped,expected);
+    const receipts=storage._tables().get("receipts");
+    assert.equal(JSON.parse(receipts.get("lbl-bb-0")).tombstone,true);
+    assert.equal(receipts.get("release0"),"{broken");
+    const before=dump(storage);
+    assert.equal(next.command({...label(2,ID2),request_id:"expire0"}).available,false);
+    assert.equal(dump(storage),before);
+  });
+
+  test(`[${name}] 6f full windows of damaged history do not starve valid records`,()=>{
+    const storage=make(),clock={t:T0+50*DAY};
+    writeState(storage,world());
+    const d=mk(storage,clock),put=(...args)=>storage.sql.exec(...args);
+    for(let i=0;i<COMPACT_BATCH;i++){
+      put(SQL.upsertReceipt,"tomb"+i,T0-1,1,0,null,"{}");
+      put(SQL.upsertGrant,"legacy"+i,ID,"ended",null,"{");
+      put(SQL.upsertGrant,"dated"+i,ID,"ended",T0-1,"{}");
+    }
+    const id=`tg_${ID}_1_9`,at=new Date(T0).toISOString();
+    put(SQL.upsertGrant,id,ID,"ended",T0,JSON.stringify({grant_id:id,state:"ended",ended_at:at,recorded_at:at}));
+    put(SQL.upsertReceipt,"good",T0,1,0,null,JSON.stringify({fp:"1".repeat(32),at,tombstone:true}));
+    for(let i=0;i<4;i++)assert.ok(d.command({type:"reconcile"}).ok);
+    assert.equal(d.command({type:"status"}).maintenance_skipped,3*COMPACT_BATCH);
+    const tables=storage._tables();
+    assert.ok(!tables.get("grants").has(id));
+    assert.ok(!tables.get("receipts").has("good"));
+    assert.equal(tables.get("receipts").get("tomb0"),"{}");
+    assert.equal(tables.get("grants").get("legacy0"),"{");
+    assert.equal(tables.get("grants").get("dated0"),"{}");
   });
 
   test(`[${name}] S5e-02 trim oldest shadow events only, 20 per pass, never on replay`,()=>{
@@ -1242,16 +1291,20 @@ for (const [name, make] of BACKENDS) {
     assert.equal(d.command(seedCmd("ok50", 2, fifty)).ok, true);
   });
 
-  test(`[${name}] 3c seed: damaged sync marks / stores are unavailable, never re-seeded over; a throw rolls the whole seed back`, () => {
+  test(`[${name}] 3c seed: isolate a damaged row mark, but reject shared damage`, () => {
     const storage = make(), clock = { t: T0 + 5 * MIN };
     const d = mk(storage, clock);
     d.command(seedCmd("s1", 1, [{ id: ID, classic: null }, { id: ID2, classic: null }]));
     storage.sql.exec(SQL.upsertKV("sync"), ID2, "{not json");
-    const before = dump(storage);
     const r = d.command(seedCmd("s2", 2, [{ id: ID, classic: { tier: "full" } }, { id: ID2, classic: null }]));
-    assert.equal(r.available, false); assert.equal(r.detail, "bad_json");
-    assert.equal(dump(storage), before, "rolled back: ID was not changed either");
+    assert.equal(r.ok,true);
+    assert.equal(r.results[ID2],"unsynchronized");
+    assert.equal(rowOf(storage, ID).profile.tier,"full");
     assert.equal(d.read(ID2).available, false);
+    storage.sql.exec(SQL.upsertKV("sync"), DEFAULT_MARK, "{not json");
+    const before = dump(storage);
+    assert.equal(d.command(seedCmd("s3",3,[{id:ID,classic:null}])).detail,"bad_json");
+    assert.equal(dump(storage),before);
     // sync marks alone (no gate) = damaged store
     const s2 = make();
     const d2 = mk(s2, clock);
@@ -1424,7 +1477,7 @@ for (const [name, make] of BACKENDS) {
     new TimedShadow({ storage: s2 }, {}, { now: () => clock.t });
     s2.sql.exec(SQL.upsertSeed, "s1", T0, 0, JSON.stringify(b));
     assert.equal(mk(s2, clock).command(seedCmd("s1", 1, [{ id: ID, classic: { tier: "read-only" } }])).detail, "no_gate");
-    // malformed sync marks / wrong generation: read unavailable (never elevated) and seed refused with zero writes
+    // Malformed sync marks block reads; seed fences only the affected row.
     const good = syncOf(storage, ID);
     assert.equal(startOn(d).receipt.ok, true);
     assert.equal(d.read(ID).decision.elevated, true);
@@ -1435,11 +1488,41 @@ for (const [name, make] of BACKENDS) {
       const rd = d.read(ID);
       assert.equal(rd.available, false, what); assert.equal(rd.detail, detail, what);
       assert.deepEqual(Object.keys(rd).sort(), UNAVAILABLE_KEYS);
-      before = dump(storage);
-      const sr = d.command(seedCmd("bad-" + what.length, 3, [{ id: ID, classic: { tier: "full" } }]));
-      assert.equal(sr.available, false, what + JSON.stringify(sr));
-      assert.equal(dump(storage), before, what + ": refused, zero writes");
+      const generation = rowOf(storage, ID).generation;
+      const cmd = seedCmd("bad-" + generation, 3 + generation, [{ id: ID, classic: { tier: "full" } }, {id:ID2,classic:null}]);
+      const sr = d.command(cmd);
+      assert.equal(sr.ok,true,what + JSON.stringify(sr));
+      assert.equal(sr.results[ID],"unsynchronized");
+      assert.equal(sr.counts.unsynchronized,1);
+      assert.equal(sr.results[ID2],generation===1?"seeded":"in_sync");
+      assert.equal(syncOf(storage,ID).reason,"damaged_sync");
+      assert.equal(rowOf(storage,ID).generation,generation+1);
+      assert.equal(rowOf(storage,ID).profile.tier,"read-only");
+      assert.equal(activeOn(storage,ID).length,0);
+      assert.equal(d.read(ID).detail,"unsynchronized");
+      before=dump(storage);
+      assert.equal(d.command(cmd).replay,true);
+      assert.equal(dump(storage),before);
     }
+    assert.equal(d.command(seedCmd("recover",20,[{id:ID,classic:{tier:"read-only"}}])).results[ID],"fenced");
+    assert.equal(d.read(ID).available,true);
+  });
+
+  test(`[${name}] S6e-01 no-op seed compacts old receipts within the normal batch bound`,()=>{
+    const storage=make(),clock={t:T0+30*MIN},d=mk(storage,clock);
+    const rows=[{id:ID,classic:null}];
+    for(let i=0;i<COMPACT_BATCH+2;i++)assert.equal(d.command(seedCmd("old"+i,1,rows)).ok,true);
+    clock.t+=9*DAY;
+    const minute=9*24*60;
+    assert.equal(d.command(seedCmd("advance",minute,rows)).ok,true);
+    const tomb=()=>[...storage._tables().get("seeds").values()].filter(b=>JSON.parse(b).tombstone).length;
+    assert.equal(tomb(),COMPACT_BATCH);
+    const cmd=seedCmd("duplicate",minute,rows);
+    assert.equal(d.command(cmd).noop,true);
+    assert.equal(tomb(),COMPACT_BATCH+2);
+    const before=dump(storage);
+    assert.equal(d.command(cmd).replay,true);
+    assert.equal(dump(storage),before);
   });
 
   test(`[${name}] 3c fix 1 item 5: seeds run the bounded release/compaction; seed receipts are bounded too (<= ${COMPACT_BATCH} per pass, age from the stored time; ids stay refused)`, () => {
@@ -1606,8 +1689,9 @@ for (const [name, make] of BACKENDS) {
     assert.equal(activeOn(storage, ID).length, 0, "Stop ends the shadow grant");
     assert.equal(syncOf(storage, STOP_MARK).state, "stopped");
     let before = dump(storage);
-    const again = d.command(mirrorCmd(obs({ kind: "stop", stop_at: stopAt }, ISOAT(clock.t + 5))));
+    const again = d.command(mirrorCmd(obs({ kind: "stop", stop_at: stopAt }, ISOAT(clock.t))));
     assert.equal(again.mirror, "replay"); assert.equal(dump(storage), before, "a retried delivery = replay, zero writes");
+    assert.equal(d.command(mirrorCmd(obs({kind:"stop",stop_at:stopAt},ISOAT(clock.t+5)))).mirror,"duplicate");
     clock.t += MIN;
     const rs = d.command(mirrorCmd(obs({ kind: "resume", stop_at: stopAt }, ISOAT(clock.t))));
     assert.equal(rs.mirror, "applied", JSON.stringify(rs));
@@ -1728,6 +1812,32 @@ function reconEnv(d, { hideLimit = false } = {}) {
   return { env, log, m };
 }
 
+test("6f reconcile retries unavailable and non-final deletes next tick; remembers only confirmed or terminal outcomes",async()=>{
+  for(const [reply,terminal] of [
+    [{available:false,detail:"storage_error"},false],
+    [{ok:false,mirror:"refused",receipt:{code:"busy"}},false],
+    [{ok:false,mirror:"stale_grant"},false],
+    [{ok:1},false],[null,false],
+    [{ok:false,mirror:"refused",receipt:{code:"unknown_connection"}},true],
+    [{ok:true},true],
+  ]){
+    let attempts=0;
+    const {env,m}=reconEnv({command(c){
+      if(c.type==="active_connections")return {ok:true,ids:[ID],grants:{[ID]:"1.2"}};
+      if(c.observation?.kind==="delete")return ++attempts===1?reply:{ok:true};
+      return {ok:true};
+    }});
+    const tick=now=>reconcileTick(env,{data:{connections:{}},known:new Set(),defaultTier:"read-only",batch:20,now,liveOAuth:()=>new Set()});
+    const first=await tick(T0);
+    assert.equal(first.deleted,reply?.ok===true?1:0);
+    assert.equal(m.has(RECON_DELETES_KEY),terminal);
+    const next=await tick(T0+5*MIN);
+    assert.equal(next.deleted,terminal?0:1);
+    assert.equal(attempts,terminal?1:2);
+    assert.equal(JSON.parse(m.get(RECON_DELETES_KEY))[ID].g,"1.2");
+  }
+});
+
 for (const [name, make] of BACKENDS) {
   test(`[${name}] 3d review item 2: reconcile batches 51 and 120 (and 1000 rows of work) are seeded in chunks <= the object's own bulk_rows, unique request ids, nothing refused`, async () => {
     for (const [batch, limits] of [[51, undefined], [120, undefined], [120, { bulk_rows: 7 }], [1000, { bulk_rows: 1000 }], [50, undefined]]) {
@@ -1760,6 +1870,21 @@ for (const [name, make] of BACKENDS) {
       assert.equal(again.seeded, n); assert.equal(again.seed_refused, 0);
       assert.equal(dumpState(storage), before);
     }
+  });
+
+  test(`[${name}] S6e-02 reconcile reports an isolated damaged mark separately from seeded rows`,async()=>{
+    const storage=make(),clock={t:T0+30*MIN},d=mk(storage,clock);
+    d.command(seedCmd("first",1,[{id:ID,classic:null}]));
+    storage.sql.exec(SQL.upsertKV("sync"),ID,JSON.stringify({...syncOf(storage,ID),generation:9}));
+    const {env}=reconEnv(d);
+    const summary=await reconcileTick(env,{data:{version:1,connections:{[ID]:null,[ID2]:null}},
+      known:new Set([ID,ID2]),defaultTier:"read-only",batch:2,now:clock.t,liveOAuth:()=>new Set()});
+    assert.equal(summary.partial,true);
+    assert.equal(summary.unsynchronized,1);
+    assert.equal(summary.seeded,1);
+    assert.equal(summary.seed_refused,0);
+    assert.ok(d.command({type:"reconcile_note",summary}).ok);
+    assert.equal(d.command({type:"status"}).last_reconcile.summary.unsynchronized,1);
   });
 
   test(`[${name}] 3d review item 2: a refused seed is counted (seed_refused), never reported as seeded`, async () => {
@@ -1883,6 +2008,47 @@ for (const [name, make] of BACKENDS) {
       assert.equal(dump(storage), before, what + ": zero writes");
     }
   };
+
+  test(`[${name}] S6e-04 synthetic and reducer receipts use the same observation binding`,()=>{
+    for (const keyed of [false,true]) {
+      const storage=make(),now=T0+30*MIN;
+      const d=new TimedShadow({storage},keyed?{TIMED_FINGERPRINT_KEY:"x".repeat(32)}:{},{now:()=>now});
+      assert.ok(d.command(seedCmd("seed",1,[{id:ID,classic:null}])).ok);
+      for (const id of [ID,ID2]) {
+        const cmd=mirrorCmd({kind:"delete",id,observed_at:ISOAT(now)});
+        const result=d.command(cmd);
+        assert.ok(result.ok);
+        retried(d,storage,cmd,result,"delete");
+        const rec=JSON.parse(storage._tables().get("receipts").get(cmd.request_id));
+        if (keyed) assert.match(rec.fp,/^h1:/);
+        else assert.equal(rec.fp,fingerprint(cmd.observation));
+        storage.sql.exec(SQL.upsertReceipt,cmd.request_id,now,0,0,null,JSON.stringify({...rec,fp:"0".repeat(32)}));
+        const before=dump(storage);
+        assert.equal(d.command(cmd).receipt.code,"receipt_mismatch");
+        assert.equal(dump(storage),before);
+      }
+    }
+  });
+
+  test(`[${name}] S6e-04 unkeyed mirror binds the entire observation, including the gate source version`,()=>{
+    const {storage,d,clock}=setup7();
+    const gate={kind:"gate",paused:true,stop_at:ISOAT(clock.t-3000),source_at:ISOAT(clock.t-2000),observed_at:ISOAT(clock.t)};
+    const cmd=mirrorCmd(gate),first=d.command(cmd);
+    assert.equal(first.mirror,"applied");
+    retried(d,storage,cmd,first,"gate");
+    const changed=mirrorCmd({...gate,source_at:ISOAT(clock.t-1000)});
+    assert.equal(changed.request_id,cmd.request_id);
+    const before=dump(storage);
+    assert.equal(d.command(changed).receipt.code,"receipt_mismatch");
+    assert.equal(dump(storage),before);
+    const resume={kind:"resume",stop_at:gate.stop_at,observed_at:ISOAT(clock.t+1)};
+    const a=mirrorCmd(resume),b=mirrorCmd({...resume,observed_at:ISOAT(clock.t+2)});
+    assert.notEqual(a.request_id,b.request_id);
+    const result=d.command(a);
+    assert.equal(result.mirror,"applied");
+    retried(d,storage,a,result,"resume");
+    assert.equal(d.command(b).mirror,"duplicate");
+  });
 
   test(`[${name}] 3d review item 7: identical retries of reset, Resume (and delete) replay the recorded result - never request_id_reused, nothing recomputed`, () => {
     const { storage, clock, d } = setup7();
@@ -2759,8 +2925,8 @@ for (const [name, make] of BACKENDS) {
     const d = mk(storage, clock);
     // empty object
     const e0 = d.command({ type: "status" });
-    assert.deepEqual({ ...e0, bulk_rows: 0 }, { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows: 0, gate: null, last_reconcile: null,
-      observe: { sampled: 0, compared: 0, matched: 0, mismatched: 0, uncomparable: 0, dropped: 0, baseline_drift: 0, grant_difference: 0, samples: [] } }); // 3f-1: + the observation counters
+    assert.deepEqual({ ...e0, bulk_rows: 0 }, { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows: 0, gate: null, last_reconcile: null, maintenance_skipped: 0,
+      observe: { sampled: 0, compared: 0, matched: 0, mismatched: 0, uncomparable: 0, dropped: 0, baseline_drift: 0, grant_difference: 0, damaged: 0, samples: [] } });
     const before0 = dump(storage);
     assert.equal(d.command({ type: "reconcile_note", summary: { deleted: 0, seeded: 0, skipped: 0, seed_refused: 0 } }).receipt.code, "not_seeded");
     assert.equal(dump(storage), before0, "nothing written into an empty object");
@@ -2772,7 +2938,7 @@ for (const [name, make] of BACKENDS) {
     const before = dump(storage);
     const s1 = d.command({ type: "status" });
     assert.equal(dump(storage), before, "status writes nothing");
-    assert.deepEqual(Object.keys(s1).sort(), ["bulk_rows", "connections_with_grant", "gate", "last_reconcile", "live_grants", "observe", "ok", "rows", "seeded", "shadow_only"]);
+    assert.deepEqual(Object.keys(s1).sort(), ["bulk_rows", "connections_with_grant", "gate", "last_reconcile", "live_grants", "maintenance_skipped", "observe", "ok", "rows", "seeded", "shadow_only"]);
     assert.deepEqual([s1.ok, s1.shadow_only, s1.seeded, s1.rows, s1.live_grants, s1.connections_with_grant, s1.last_reconcile], [true, true, true, 2, 1, 1, null]);
     assert.deepEqual(s1.gate, { stop_active: false, stop_epoch: 1, feature_enabled: true, state: null, stop_at: null, seen: null });
     assert.doesNotMatch(JSON.stringify(s1), /SECRET-LABEL|aaaaaaaaaaaaaaaa|tg_/, "no label, no connection id, no grant id");
@@ -2812,6 +2978,19 @@ for (const [name, make] of BACKENDS) {
 
 // ---------- step 3e-3: the "feature" command (the shadow's own switch, by the admin route) ----------
 for (const [name, make] of BACKENDS) {
+  test(`[${name}] 6f feature replay verifies the unkeyed request fingerprint`,()=>{
+    const storage=make(),clock={t:T0+30*MIN},d=mk(storage,clock);
+    assert.ok(d.command(seedCmd("seed",1,[{id:ID,classic:null}])).ok);
+    const cmd={type:"feature",request_id:"admin:req-00000001",enabled:true};
+    assert.ok(d.command(cmd).ok);
+    const rec=JSON.parse(storage._tables().get("receipts").get(cmd.request_id));
+    assert.equal(rec.fp,fingerprint(cmd));
+    assert.equal(d.command(cmd).replay,true);
+    storage.sql.exec(SQL.upsertReceipt,cmd.request_id,clock.t,0,0,null,JSON.stringify({...rec,fp:"0".repeat(32)}));
+    const before=dump(storage);
+    assert.equal(d.command(cmd).receipt.code,"request_id_reused");
+    assert.equal(dump(storage),before);
+  });
   test(`[${name}] 3e-3: feature on / off - bound to the current epoch inside the transaction, replayed by request id, off ends live grants (ended, kept), never recreates`, () => {
     const storage = make(), clock = { t: T0 + 30 * MIN };
     const d = mk(storage, clock);
@@ -2859,7 +3038,7 @@ const obsRows = (storage) => (storage.db ? storage.db.prepare("SELECT id, body F
 const obsPut = (storage, body) => storage.sql.exec(SQL.upsertKV("observe"), "stats", typeof body === "string" ? body : JSON.stringify(body));
 // everything EXCEPT the observation record (every table, every column)
 const restOf = (storage) => JSON.stringify([...storage._raw()].filter(([k]) => !k.startsWith("observe/")).sort());
-const ZERO = { sampled: 0, compared: 0, matched: 0, mismatched: 0, uncomparable: 0, dropped: 0, baseline_drift: 0, grant_difference: 0 }; // 3f-5: + the class totals
+const ZERO = { sampled: 0, compared: 0, matched: 0, mismatched: 0, uncomparable: 0, dropped: 0, baseline_drift: 0, grant_difference: 0, damaged: 0 };
 for (const [name, make] of BACKENDS) {
   const world3f = () => {
     const storage = make(), clock = { t: T0 + 30 * MIN };
@@ -2954,7 +3133,7 @@ for (const [name, make] of BACKENDS) {
     // a mirrored Stop: classic switched rows off outside the seeded copy -> nothing is compared while it lasts
     const stopAt = new Date(w.clock.t - MIN).toISOString();
     const o = { kind: "stop", stop_at: stopAt, observed_at: stopAt };
-    assert.equal(w.d.command({ type: "mirror", request_id: `mirror:stop:all:${Date.parse(stopAt)}`, observation: o }).ok, true);
+    assert.equal(w.d.command(mirrorCmd(o)).ok, true);
     const stopped = restOf(w.storage);
     unc(w.deny("connection_disabled"), "during a Stop");
     unc(w.obs(), "during a Stop");
@@ -3204,15 +3383,19 @@ for (const [name, make] of BACKENDS) {
     w.go(33);
     assert.deepEqual(w.see(w.obs({ at: w.at(31) })), UNC("state_changed"));
     assert.deepEqual(w.see(w.obs({ at: w.at(32) })), SEEN("matched"), "at the change instant or later: compared");
+    const prior=w.status();
     // a damaged change mark: nothing is compared (and nothing is written over)
     for (const junk of ["not json", "{}", JSON.stringify({ at: "soon" }), JSON.stringify({ at: w.at(1), extra: 1 }), "[]"]) {
       for (const key of [CHANGE_GATE, changeKey(ID)]) {
         const kept = w.storage._tables().get("sync").get(key);
         w.storage.sql.exec(SQL.upsertKV("sync"), key, junk);
-        assert.deepEqual(w.see(w.obs()), UNC(), key + " " + junk);
+        assert.deepEqual(w.see(w.obs()), SEEN("damaged"), key + " " + junk);
         if (kept === undefined) w.storage._drop("sync", key); else w.storage.sql.exec(SQL.upsertKV("sync"), key, kept);
       }
     }
+    assert.equal(w.status().damaged,prior.damaged+10);
+    assert.equal(w.status().uncomparable,prior.uncomparable);
+    assert.equal(w.status().compared,prior.compared);
     assert.deepEqual(w.see(w.obs()), SEEN("matched"));
     assert.deepEqual(w.status().samples, []);
   });
@@ -3316,21 +3499,23 @@ for (const [name, make] of BACKENDS) {
   });
 
   test(`[${name}] 3f-5: class totals - mismatched = baseline_drift + grant_difference; a record in the older shape (no class totals) is read with both = 0 and rewritten in the new shape; a half-new shape is damage`, () => {
-    assert.deepEqual([...COUNTERS_NOW], [...OBSERVE_COUNTERS_V1, "baseline_drift", "grant_difference"]);
+    assert.deepEqual([...COUNTERS_NOW], [...OBSERVE_COUNTERS_V1, "baseline_drift", "grant_difference", "damaged"]);
     const w = world3f5();
     w.go(30);
     const sample = { at: w.at(25), kind: "call", class: "baseline_drift", field: "off_state", classic: "deny", reason: "connection_disabled", model: "no_grant" };
     const old = { counts: { sampled: 9, compared: 6, matched: 4, mismatched: 2, uncomparable: 3, dropped: 1 }, day: new Date(w.clock.t).toISOString().slice(0, 10), day_n: 9, samples: [sample] };
     obsPut(w.storage, old);
-    assert.deepEqual(w.status(), { ...old.counts, baseline_drift: 0, grant_difference: 0, samples: [sample] }, "decoded: the missing totals are 0");
+    assert.deepEqual(w.status(), { ...old.counts, baseline_drift: 0, grant_difference: 0, damaged: 0, samples: [sample] }, "decoded: the missing totals are 0");
     assert.equal(obsRows(w.storage)[0][1], JSON.stringify(old), "reading rewrites nothing");
+    obsPut(w.storage,{...old,counts:{...old.counts,baseline_drift:0,grant_difference:0}});
+    assert.equal(w.status().damaged,0);
     assert.deepEqual(w.see(w.deny("connection_disabled")), SEEN5("mismatched"));
     w.grant({ tier: "read-write" });
     assert.deepEqual(w.see(w.deny("tier_too_low")), SEEN5("mismatched"));
     assert.deepEqual(w.see(w.obs()), SEEN5("matched"));
     const rec = JSON.parse(obsRows(w.storage)[0][1]);
     assert.deepEqual(Object.keys(rec.counts).sort(), [...COUNTERS_NOW].sort(), "written in the new shape");
-    assert.deepEqual(rec.counts, { sampled: 12, compared: 9, matched: 5, mismatched: 4, uncomparable: 3, dropped: 1, baseline_drift: 1, grant_difference: 1 });
+    assert.deepEqual(rec.counts, { sampled: 12, compared: 9, matched: 5, mismatched: 4, uncomparable: 3, dropped: 1, baseline_drift: 1, grant_difference: 1, damaged: 0 });
     assert.equal(rec.day_n, 12);
     assert.equal(rec.counts.mismatched - old.counts.mismatched, rec.counts.baseline_drift + rec.counts.grant_difference, "everything counted since the new shape adds up");
     // one new key without the other, or a bad value in a new key: damaged, never guessed

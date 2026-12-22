@@ -43,20 +43,31 @@ const CONN = /^[a-f0-9]{16}$/;
 const TOOL = /^[A-Za-z0-9_.:\/-]{1,64}$/;
 const done = new WeakSet(); // ctx objects that already handed one observation over
 
-export function tapConfig(env) {
-  try {
-    if (!mirrorOn(env)) return OFF;
-    const raw = env.TIMED_SHADOW_SAMPLE;
+// One bounded entry per isolate. Never retain the request env or binding.
+let cached;
+function parseTap(raw, c) {
     if (typeof raw !== "string" || !RATE.test(raw)) return OFF;
     const rate = Number(raw);
     if (!(rate > 0 && rate <= 1)) return OFF;
     const capped = Math.min(rate, TAP_RATE_MAX);
-    const c = env.TIMED_SHADOW_COHORT;
-    if (c === undefined || c === null || c === "") return { on: true, rate: capped, cohort: null };
+    if (c === undefined || c === null || c === "") return Object.freeze({ on: true, rate: capped, cohort: null });
     if (typeof c !== "string" || c.length > TAP_COHORT_MAX * 18) return OFF;
     const ids = c.split(",").map((x) => x.trim());
     if (ids.length > TAP_COHORT_MAX || !ids.every((x) => CONN.test(x))) return OFF;
-    return { on: true, rate: capped, cohort: new Set(ids) };
+    const set = new Set(ids);
+    // Object.freeze alone does not prevent Set.add/delete.
+    const cohort = Object.freeze({size:set.size, has:id=>set.has(id), [Symbol.iterator]:()=>set.values()});
+    return Object.freeze({ on: true, rate: capped, cohort });
+}
+export function tapConfig(env) {
+  try {
+    if (!mirrorOn(env)) return OFF; // recheck the binding even on a hit
+    const mirror = env.TIMED_SHADOW_MIRROR, raw = env.TIMED_SHADOW_SAMPLE, c = env.TIMED_SHADOW_COHORT;
+    if (mirror !== "on" || typeof raw !== "string" || raw.length > 8 ||
+        (c != null && (typeof c !== "string" || c.length > TAP_COHORT_MAX * 18))) return OFF;
+    if (!cached || cached.mirror !== mirror || cached.raw !== raw || cached.c !== c)
+      cached = {mirror, raw, c, value:parseTap(raw,c)};
+    return cached.value;
   } catch { return OFF; }
 }
 

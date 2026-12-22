@@ -83,7 +83,8 @@ export function noteLifecycle(env, obs) {
 // The request id of an observation is derived from its content, so a retried delivery is a replay, never a second
 // effect (the object also orders by observed_at / stop_at, never by arrival).
 export function mirrorRequestId(o) {
-  const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
+  if (o.kind === "stop" || o.kind === "resume") return `mirror:${o.kind}:all:${Date.parse(o.stop_at)}:${Date.parse(o.observed_at)}`;
+  const t = o.observed_at;
   const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : o.kind === "delete" && typeof o.grant === "string" ? `:g${o.grant}` : "";
   return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}${tail}`;
 }
@@ -236,8 +237,16 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
         let r;
         try { r = await stub.command({ type: "mirror", request_id: mirrorRequestId(o), observation: o }); } catch { out.partial = true; continue; } // not delivered: retried next run
         if (r && r.mirror === "stale_grant") { out.stale_grant = (out.stale_grant || 0) + 1; continue; } // the grant changed since the listing: nothing done, nothing remembered, judged afresh next run
-        next[id] = { t: now, g: gkey(id) }; // delivered (applied or refused): not sent again for THIS grant within RECON_RESEND_MS
-        if (r && r.ok) out.deleted += 1; else out.partial = true;
+        // Only a missing row or a superseded generation is terminal for the
+        // named grant. Storage outages and other refusals retry next tick.
+        if (r?.available === false) { out.partial = true; continue; }
+        if (r?.ok === true) out.deleted += 1;
+        else {
+          out.partial = true;
+          if (!gkey(id) || r?.ok !== false || r.mirror !== "refused" ||
+              !["unknown_connection", "stale_generation"].includes(r.receipt?.code)) continue;
+        }
+        next[id] = { t: now, g: gkey(id) };
       }
       const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
       if (env.STATE && canon(next) !== canon(sent)) { try { await env.STATE.put(RECON_DELETES_KEY, JSON.stringify(next)); } catch { out.partial = true; } }
@@ -265,7 +274,13 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
             rows: part.map((id) => ({ id, classic: Object.prototype.hasOwnProperty.call(conns, id) ? conns[id] : null })) });
         } catch { r = null; }
         if (r?.counts?.unsynchronized || r?.counts?.stale_snapshot) out.partial = true;
-        if (r && r.ok) out.seeded += part.length; else out.seed_refused += part.length;
+        if (r && r.ok) {
+          const n = r.counts?.unsynchronized;
+          if (Number.isSafeInteger(n) && n > 0 && n <= part.length) {
+            out.unsynchronized = (out.unsynchronized || 0) + n;
+            out.seeded += part.length - n;
+          } else out.seeded += part.length;
+        } else out.seed_refused += part.length;
       }
     }
     if (asked && !(signedIn instanceof Set)) out.partial = true;
