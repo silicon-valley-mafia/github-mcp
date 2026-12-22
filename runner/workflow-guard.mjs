@@ -26,13 +26,15 @@ export async function workflowsSig(gh, owner, repo, rev) {
   // per-segment encoding: GitHub refuses %2F inside a branch name (e.g. feat/x)
   const root = await gh("GET", `/repos/${owner}/${repo}/git/trees/${enc(rev)}`, undefined, { allow: [404, 422] });
   if (root.status === 404 || root.status === 422) throw new Gone(`commit ${rev} not found in ${owner}/${repo}`);
+  if (!Array.isArray(root.data?.tree) || root.data.truncated) throw Error('incomplete root tree');
   const out = [];
   // G8: in a guarded repository the server-code folders count too (merges / ref moves that change them are refused)
   const code = codeGuard().get(`${owner}/${repo}`.toLowerCase());
   if (code) for (const e of root.data.tree || []) if (code.has(String(e.path).toLowerCase())) out.push(`${e.path}:${e.type}:${e.sha}`);
   for (const g of (root.data.tree || []).filter((e) => e.type === "tree" && /^\.github$/i.test(e.path))) {
     const t = await gh("GET", `/repos/${owner}/${repo}/git/trees/${g.sha}`);
-    for (const w of (t.data.tree || []).filter((e) => /^workflows$/i.test(e.path))) out.push(`${g.path}/${w.path}:${w.sha}`);
+    if (!Array.isArray(t.data?.tree) || t.data.truncated) throw Error('incomplete .github tree');
+    for (const w of t.data.tree.filter(e=>/^(workflows|actions)$/i.test(e.path))) out.push(`${g.path}/${w.path}:${w.sha}`);
   }
   return out.sort().join(",");
 }
@@ -59,7 +61,6 @@ async function run(stats, what, fn) {
   if (workflowsAllowed()) return null;
   stats.checked++;
   try { return await fn(); } catch (e) {
-    if (e instanceof Gone) return null; // GitHub gives its own 404 for the call itself
     stats.refused++;
     stats.last = { what, at: new Date().toISOString(), error: true };
     return `${what}: could not check whether it changes .github/workflows/ (${String((e && e.message) || e).slice(0, 200)}); ${WORKFLOWS_OFF_TEXT}. Nothing was changed - try again`;
@@ -77,16 +78,16 @@ export function checkMergeWorkflows(gh, owner, repo, base, head, what = "this me
 }
 
 // Merging pull request `number`.
-export function checkPullMergeWorkflows(gh, owner, repo, number, stats = workflowGuardStats) {
+export function checkPullMergeWorkflows(gh, owner, repo, number, stats = workflowGuardStats, pin) {
   gh = G(gh);
   return run(stats, `merging pull request #${number}`, async () => {
     const pr = await gh("GET", `/repos/${owner}/${repo}/pulls/${encodeURIComponent(number)}`, undefined, { allow: [404] });
-    if (pr.status === 404) throw new Gone("no such pull request");
+    if (pr.status === 404 && !pin) return null;
     const base = pr.data.base && pr.data.base.ref, head = pr.data.head && pr.data.head.sha;
     if (!base || !head) throw new Error("pull request without base / head");
     const mb = await mergeBase(gh, owner, repo, base, head);
     const [a, b] = await Promise.all([workflowsSig(gh, owner, repo, mb), workflowsSig(gh, owner, repo, head)]);
-    return a === b ? null : refused(stats, `merging pull request #${number}`, "the pull request changes them");
+    return a === b ? pin?.(head) ?? null : refused(stats, `merging pull request #${number}`, "the pull request changes them");
   });
 }
 
@@ -95,7 +96,17 @@ export function checkRefWorkflows(gh, owner, repo, ref, sha, old, stats = workfl
   gh = G(gh);
   const what = `moving refs/${ref} to ${String(sha).slice(0, 12)}`;
   return run(stats, what, async () => {
-    const target = await workflowsSig(gh, owner, repo, sha);
+    let target;
+    for(let depth=0;;depth++){
+      try {target=await workflowsSig(gh,owner,repo,sha);break}
+      catch(e){
+        if(!(e instanceof Gone) || depth>=16)throw e;
+        const tag=await gh('GET',`/repos/${owner}/${repo}/git/tags/${enc(sha)}`);
+        const obj=tag.data?.object;
+        if(!obj?.sha || !['tag','commit'].includes(obj.type))throw e;
+        sha=obj.sha;
+      }
+    }
     if (old) {
       let prev = null;
       try { prev = await workflowsSig(gh, owner, repo, old); } catch (e) { if (!(e instanceof Gone)) throw e; }
@@ -104,6 +115,7 @@ export function checkRefWorkflows(gh, owner, repo, ref, sha, old, stats = workfl
     const info = await gh("GET", `/repos/${owner}/${repo}`);
     const def = info.data && info.data.default_branch;
     if (!def) throw new Error("no default branch");
+    if(def===sha)return null;
     const matched = await matchingRefBase(def,
       base => mergeBase(gh, owner, repo, base, sha),
       async base => await workflowsSig(gh, owner, repo, base) === target);
@@ -117,8 +129,19 @@ async function currentRef(gh, owner, repo, ref) {
   return r.status === 404 || !r.data || !r.data.object ? null : r.data.object.sha;
 }
 
+async function releaseGuard(gh,o,r,tag,target,stats) {
+  if(workflowsAllowed() || !tag)return null;
+  const ref='tags/'+tag;
+  try {
+    if(await currentRef(gh,o,r,ref))return null;
+    const rev=target || (await gh('GET',`/repos/${o}/${r}`)).data?.default_branch;
+    if(!rev)throw Error();
+    return await checkRefWorkflows(gh,o,r,ref,rev,null,stats);
+  }catch{return 'Could not verify release tag workflows. Nothing was changed'}
+}
+
 // github_api calls that merge or move refs. Returns a refusal text or null. `call` = parseApiCall result.
-export async function checkApiWorkflows(gh, call, body, readRef = currentRef, stats = workflowGuardStats) {
+export async function checkApiWorkflows(gh, call, body={}, readRef = currentRef, stats = workflowGuardStats) {
   if (!call || call.graphql || !call.write || call.scope !== "repo") return null;
   gh = G(gh);
   const { owner, repo } = call;
@@ -126,8 +149,27 @@ export async function checkApiWorkflows(gh, call, body, readRef = currentRef, st
   // baOC02 PR #409 round 5: GitHub accepts percent-encoded segments (/pulls/%34%32/merge) - match the decoded path too
   const drest = decodedPath(rest);
   let m;
-  if (call.method === "PUT" && (m = /^\/pulls\/(\d+)\/merge\/?$/.exec(drest))) return checkPullMergeWorkflows(gh, owner, repo, m[1], stats);
-  if (call.method === "POST" && /^\/merges\/?$/.test(drest) && body && body.base && body.head) return checkMergeWorkflows(gh, owner, repo, String(body.base), String(body.head), `merging ${body.head} into ${body.base}`, stats);
+  if(call.method==='POST' && /^\/releases\/?$/.test(drest))
+    return releaseGuard(gh,owner,repo,body?.tag_name,body?.target_commitish,stats);
+  if(call.method==='PATCH' && /^\/releases\/\d+\/?$/.test(drest) && !workflowsAllowed() && (body?.tag_name || body?.target_commitish)){
+    const tag=body.tag_name || (await gh('GET',call.path)).data?.tag_name;
+    if(!tag)return 'Could not verify release tag. Nothing was changed';
+    return releaseGuard(gh,owner,repo,tag,body.target_commitish,stats);
+  }
+  if (call.method === "PUT" && (m = /^\/pulls\/(\d+)\/merge\/?$/.exec(drest)))
+    return checkPullMergeWorkflows(gh,owner,repo,m[1],stats,sha=>{
+      if(Array.isArray(body) || (body.sha && body.sha!==sha))return 'Pull request head changed. Nothing was changed';
+      body.sha=sha;
+    });
+  if (call.method === "POST" && /^\/merges\/?$/.test(drest) && body?.base && body.head){
+    const label=`merging ${body.head} into ${body.base}`;
+    if(!workflowsAllowed() && !/^[a-f0-9]{40}$/i.test(body.head)){
+      const tip=await currentRef(gh,owner,repo,'heads/'+body.head);
+      if(!tip)return `${label}: cannot resolve head. Nothing was changed`;
+      body.head=tip;
+    }
+    return checkMergeWorkflows(gh,owner,repo,String(body.base),String(body.head),label,stats);
+  }
   if (call.method === "POST" && /^\/git\/refs\/?$/.test(drest) && body && typeof body.ref === "string" && body.sha) {
     const ref = body.ref.replace(/^refs\//, "");
     if (/^(heads|tags)\//.test(ref)) return checkRefWorkflows(gh, owner, repo, ref, String(body.sha), null, stats);
@@ -170,9 +212,35 @@ function ghOption(args, names) {
 export function checkGhWorkflows(gh, call, args, stats = workflowGuardStats) {
   if (!call || call.error || !Array.isArray(args)) return null;
   const { owner, repo } = call;
+  if(call.group==='release' && call.sub==='create'){
+    const values=new Set(['--notes','-n','--notes-file','-F','--title','-t','--target','--discussion-category','--notes-start-tag']);
+    let tag,target;
+    for(let i=2;i<args.length;i++){
+      const arg=args[i];
+      if(arg==='--'){tag??=args[i+1];break}
+      if(!arg.startsWith('-')){tag??=arg;continue}
+      const name=arg.split('=')[0];
+      if(!values.has(name))continue;
+      const value=arg.includes('=')?arg.slice(name.length+1):args[++i];
+      if(name==='--target')target=value;
+    }
+    return releaseGuard(G(gh),owner,repo,tag,target,stats);
+  }
   if (call.group === "pr" && call.sub === "merge") {
     const n = ghPositionals(args, PR_MERGE_VALUE_OPTS)[0];
-    if (n !== undefined && /^\d+$/.test(n)) return checkPullMergeWorkflows(gh, owner, repo, Number(n), stats);
+    if (n !== undefined && /^\d+$/.test(n)) return checkPullMergeWorkflows(gh,owner,repo,Number(n),stats,sha=>{
+      let expected,auto=false;
+      for(let i=2;i<args.length && args[i]!=='--';i++){
+        const key=args[i].split('=')[0];
+        if(key==='--auto')auto=!/^--auto=(false|0|f)$/i.test(args[i]);
+        if(!PR_MERGE_VALUE_OPTS.has(key))continue;
+        const v=args[i].includes('=')?args[i].slice(key.length+1):args[++i];
+        if(key==='--match-head-commit')expected=v;
+      }
+      if(auto)return 'gh pr merge --auto requires workflow writes. Nothing was changed';
+      if(expected!==undefined && expected!==sha)return 'Pull request head changed. Nothing was changed';
+      if(!expected)call.checkedHead=sha;
+    });
     return run(stats, "gh pr merge", async () => {
       stats.refused++;
       stats.last = { what: "gh pr merge", at: new Date().toISOString() };

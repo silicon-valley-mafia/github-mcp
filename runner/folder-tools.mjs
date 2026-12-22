@@ -102,6 +102,13 @@ export function globToRe(g) {
 // Bug hunt 2026-12-13: a glob such as "*a*a*a*a*a*a*a*a*a*a*a*a*b" becomes a regex that backtracks practically forever
 // on a long name of a's, and froze the whole runner (all connections). Each matcher now tests through a time-limited
 // regexRunner (safe-regex.mjs) shared by the call.
+async function selected(path,inc,exc){
+  let include=!inc.length;
+  for(const r of inc)if(await r.test(path)){include=true;break}
+  if(!include)return false;
+  for(const r of exc)if(await r.test(path))return false;
+  return true;
+}
 function globList(v, what, rx) {
   if (v === undefined || v === null) return [];
   const arr = Array.isArray(v) ? v : String(v).split(",");
@@ -284,8 +291,7 @@ export function makeFolderTools({ gh, now = () => Date.now(), cacheMaxBytes = CA
       if (e.type === "dir") continue; // git keeps no empty folders; every folder shows up through its files
       const rel = p.slice(pre.length);
       seen++;
-      if (inc.length && !inc.some((r) => r.test(rel))) continue;
-      if (exc.some((r) => r.test(rel))) continue;
+      if(!await selected(rel,inc,exc))continue;
       total += e.data.length;
       if (files.length + 1 > LIMITS.files) throw new Error(`folder has more than ${LIMITS.files} files; narrow it with path / include / exclude`);
       if (total > LIMITS.folder) throw new Error(`folder is over ${LIMITS.folder} bytes; narrow it with path / include / exclude`);
@@ -308,7 +314,8 @@ export function makeFolderTools({ gh, now = () => Date.now(), cacheMaxBytes = CA
   // route (git trees list no empty folders either, so the file lists match).
   async function collectByTree(a, commit, folder, inc, exc, info) {
     const all = await folderTree(gh, a.owner, a.repo, commit, folder);
-    const entries = all.filter((e) => (!inc.length || inc.some((r) => r.test(e.path))) && !exc.some((r) => r.test(e.path)));
+    const entries=[];
+    for(const e of all)if(await selected(e.path,inc,exc))entries.push(e);
     if (entries.length > TREE_ROUTE.files) {
       throw new Error(`folder has ${entries.length} files. The repository is about ${mb(info.bytes)}, so download_folder reads a ` +
         `folder file by file, at most ${TREE_ROUTE.files} files: narrow it with path / include / exclude`);

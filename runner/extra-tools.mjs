@@ -838,12 +838,12 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
       const files = new Set();
       let scanned = 0; let skippedBinary = 0; let skippedLarge = 0; let truncated = false;
       // false = stop (max_matches reached)
-      const scanFile = (rel, data) => {
+      const scanFile = async (rel, data) => {
         if (data.length > maxFile) { skippedLarge++; return true; }
         if (data.includes(0)) { skippedBinary++; return true; }
         scanned++;
         const lines = data.toString("utf8").split(/\r?\n/);
-        for (const h of findHits(lines)) {
+        for (const h of await findHits(lines)) {
           const i = h.i;
           if (matches.length >= maxMatches) { truncated = true; return false; }
           const m = { path: rel, line: i + 1, text: clip(lines[i], h.at, h.len) };
@@ -890,10 +890,11 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         if (!commit) throw new Error(`ref ${ref} not found in ${a.owner}/${a.repo}`);
         const tree = await folderTree(gh, a.owner, a.repo, commit, prefix, { allowFile: true });
         underPrefix = tree.length; // was never counted here, so every big-repo search said "no files under path_prefix"
-        const list = tree
+        const candidates = tree
           .filter((e) => e.mode !== "120000")
-          .map((e) => ({ ...e, rel: e.path ? `${prefix}/${e.path}` : prefix }))
-          .filter((e) => pathOk(e.rel));
+          .map((e) => ({ ...e, rel: e.path ? `${prefix}/${e.path}` : prefix }));
+        const list=[];
+        for(const e of candidates)if(await pathOk(e.rel))list.push(e);
         const want = list.filter((e) => e.size <= maxFile);
         skippedLarge += list.length - want.length;
         if (want.length > TREE_ROUTE.files) {
@@ -903,7 +904,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         for (let i = 0; i < want.length && !truncated; i += 32) {
           const batch = want.slice(i, i + 32);
           const datas = await mapLimit(batch, TREE_ROUTE.concurrency, (e) => blobBytes(gh, a.owner, a.repo, e.sha));
-          for (let k = 0; k < batch.length; k++) if (!scanFile(batch[k].rel, datas[k])) break;
+          for (let k = 0; k < batch.length; k++) if (!await scanFile(batch[k].rel, datas[k])) break;
         }
         return result({ commit, route: "folder files (big repository)", archive_bytes: null });
       }
@@ -922,8 +923,8 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
         // path_prefix is a folder or one file: before, a file path matched nothing (it only took "prefix/...")
         if (!rel || (prefix && rel !== prefix && !rel.startsWith(prefix + "/"))) continue;
         if (prefix) underPrefix++;
-        if (!pathOk(rel)) continue;
-        if (!scanFile(rel, f.data)) break;
+        if (!await pathOk(rel)) continue;
+        if (!await scanFile(rel, f.data)) break;
       }
       return result({ archive_bytes: tgz.length });
     },
@@ -1002,7 +1003,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
           await checkWriteTargets(gh, a.owner, a.repo, a.branch, targets.map((t) => t.path), head);
           results = [];
           const out = [];
-          const rx = regexBudget(); // G25: one regex time budget for all files of this call
+          const rx = regexBudget(), thread=regexRunner();
           for (const t of targets) {
             const at = multi ? `${t.path}: ` : "";
             let old;
@@ -1017,7 +1018,8 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
             if (!isUtf8Text(old)) throw new Error(`${t.path} is not UTF-8 text; use write_binary`);
             // text-edits.mjs: every edit kind, CRLF rules, place report and "closest line" hints (TODO #118)
             let r;
-            try { r = applyEdits(old.toString("utf8"), t.edits, eolOf(old), rx); } catch (e) { throw new Error(at + e.message); }
+            const edit=t.edits.some(e=>e.regex!==undefined || e.ignore_whitespace)?thread.edits:applyEdits;
+            try { r = await edit(old.toString("utf8"), t.edits, eolOf(old), rx); } catch (e) { throw new Error(at + e.message); }
             const bytes = Buffer.from(r.text, "utf8");
             if (bytes.equals(old)) throw new Error(`${at}the edits change nothing; nothing written`);
             results.push({ path: t.path, edits: r.report, before: old.length });

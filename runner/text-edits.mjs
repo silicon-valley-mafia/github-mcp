@@ -200,8 +200,12 @@ function splice(s, list) {
   for (const [f, t, txt] of list) { out += s.slice(pos, f); hits.push([out.length, out.length + txt.length]); out += txt; pos = t; }
   return { text: out + s.slice(pos), hits };
 }
-export function expand(rep, g, off, s, named) {
-  return rep.replace(/\$(\$|&|`|'|<([^>]*)>|(\d\d?))/g, (all, what, name, num) => {
+export function replaceLimit(){
+  const n=Number(process.env.REGEX_MAX_OUTPUT_BYTES);
+  return Number.isSafeInteger(n)&&n>0?n:32*1024*1024;
+}
+export function expand(rep, g, off, s, named, left=replaceLimit()) {
+  const sub=(all, what, name, num) => {
     if (what === "$") return "$";
     if (what === "&") return g[0];
     if (what === "`") return s.slice(0, off);
@@ -211,7 +215,18 @@ export function expand(rep, g, off, s, named) {
     let n = Number(num);
     if (num.length === 2 && !(n >= 1 && n < g.length)) { n = Number(num[0]); if (n >= 1 && n < g.length) return (g[n] ?? "") + num[1]; return all; }
     return n >= 1 && n < g.length ? (g[n] ?? "") : all;
-  });
+  };
+  let result='',pos=0;
+  function add(text){
+    left-=Buffer.byteLength(text);
+    if(left<0)throw Error('Regex replacement exceeds output limit');
+    result+=text;
+  }
+  for(const m of rep.matchAll(/\$(\$|&|`|'|<([^>]*)>|(\d\d?))/g)){
+    add(rep.slice(pos,m.index));add(sub(...m));pos=m.index+m[0].length;
+  }
+  add(rep.slice(pos));
+  return result;
 }
 
 // text (string), edits (validated here), eol ("\n" | "\r\n") -> { text, report }
@@ -310,7 +325,14 @@ function applyEditsInner(text, edits, eol) {
       const sel = pick(m.length, e, i, "regex", where(spans));
       if (!sel) throw new Error(`edit ${i + 1}: regex matched ${m.length} time(s), expected ${want === 0 ? "at least 1" : want}; nothing written`);
       const rep = conv(e.new, false);
-      const r = splice(s, sel.map((j) => { const [off, g, named] = m[j]; return [off, off + g[0].length, expand(rep, g, off, s, named)]; }));
+      let left=(budget?.cap??replaceLimit())-Buffer.byteLength(s);
+      for(const j of sel)left+=Buffer.byteLength(m[j][1][0]);
+      const r = splice(s, sel.map(j=>{
+        const [off,g,named]=m[j];
+        const text=expand(rep,g,off,s,named,left);
+        left-=Buffer.byteLength(text);
+        return [off,off+g[0].length,text];
+      }));
       s = r.text;
       report[i] = { edit: i + 1, kind: k, replaced: r.hits.length, ...nth, at: r.hits.slice(0, MAX_PLACES).map(([f, t]) => place(s, f, t)) };
       return;

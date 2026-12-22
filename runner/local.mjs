@@ -211,7 +211,7 @@ const idem = makeIdempotencyStore();
 
 // #85 run_command: off unless RUN_COMMAND=on + RUN_COMMAND_ALLOW (runner/run-command.mjs, docs/LOCAL.md).
 // Never forward the tail credential, even if named in RUN_COMMAND_ENV.
-const runCmd = makeRunCommand({ env: { ...env, RUN_COMMAND_ENV: String(env.RUN_COMMAND_ENV || "").split(/[\s,]+/).filter(k => k.toUpperCase() !== "LOG_KEEP_TOKEN").join(",") } });
+const runCmd = makeRunCommand({ env: { ...env, RUN_COMMAND_ENV: String(env.RUN_COMMAND_ENV || "").split(/[\s,]+/).filter(k => k.toUpperCase() !== "LOG_KEEP_TOKEN").join(",") }, secrets });
 if (String(env.RUN_COMMAND || "").trim()) log(`run_command: ${runCmd.enabled ? `on (allowed: ${[].concat(runCmd.stats().allow).join(", ")}; folder ${runCmd.stats().dir})` : runCmd.stats().reason}`);
 // server_info.http: the HTTP front's settings + counters (an "extra" that adds no tool: enabled stays false).
 let front = null;

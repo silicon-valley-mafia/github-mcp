@@ -16,7 +16,7 @@ import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { uploadDir as uploadRoot } from "./paths.mjs";
+import { uploadDir as uploadRoot, ensureUploads } from "./paths.mjs";
 import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, sweepUploads, deleteUploads, uploadStats, generation, advanceGeneration, uploadConfig } from './upload-store.mjs';
 import { replacePiece, publishRef } from './file-integrity.mjs';
@@ -426,7 +426,12 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
       const { owner, repo } = args;
       const pullNumber = args.pullNumber ?? args.pull_number;
       if (typeof owner !== "string" || typeof repo !== "string" || !owner || !repo || !Number.isInteger(Number(pullNumber))) return null;
-      return checkPullMergeWorkflows(gh, owner, repo, Number(pullNumber));
+      return checkPullMergeWorkflows(gh, owner, repo, Number(pullNumber),undefined,sha=>{
+        if(name==='merge_pull_request'){
+          if(args.expectedHeadSha && args.expectedHeadSha!==sha)return 'Pull request head changed. Nothing was changed';
+          args.expectedHeadSha=sha;
+        }
+      });
     }
     const { owner, repo, branch } = args;
     if (typeof owner !== "string" || typeof repo !== "string" || typeof branch !== "string" || !owner || !repo || !branch) return null;
@@ -761,7 +766,7 @@ async function githubBlobSha(gh, owner, repo, p, ref) {
 // ---------- uploads (chunked, for clients that can only send small arguments) ----------
 function uploadDir(id) {
   if (!/^[a-f0-9]{16,64}$/.test(id || "")) throw new Error("bad upload_id");
-  return path.join(UPLOAD_DIR, id);
+  return path.join(ensureUploads(UPLOAD_DIR), id);
 }
 // After a successful use the upload is marked spent (#79: may be deleted first when room is needed).
 const snapshots = new WeakMap();

@@ -22,8 +22,13 @@ process.stdin.on("end", () => {
     try { installStore(j.store); } catch { fail('credential setup failed'); }
     process.once('exit',()=>{ try { removeStore(j.store.file); } catch { /* parent also removes it */ } });
   }
-  const p = spawn("git", j.args, { cwd: typeof j.cwd === "string" && j.cwd ? j.cwd : "/", env, stdio: ["ignore", "inherit", "inherit"] });
-  const t = setTimeout(() => { process.stderr.write(`\n[stopped after ${ms} ms]`); p.kill("SIGKILL"); }, ms);
+  const detached=process.platform!=='win32';
+  const p = spawn("git", j.args, { cwd: typeof j.cwd === "string" && j.cwd ? j.cwd : "/", env, detached, stdio: ["ignore", "inherit", "inherit"] });
+  const t = setTimeout(() => {
+    process.stderr.write(`\n[stopped after ${ms} ms]`);
+    if(detached && p.pid)try {process.kill(-p.pid,'SIGKILL');return} catch {}
+    p.kill('SIGKILL');
+  }, ms);
   p.on("error", (e) => { clearTimeout(t); fail(e.message, 127); });
   p.on("close", (code) => { clearTimeout(t); process.exit(code === null ? 137 : code); });
 });
