@@ -110,7 +110,7 @@ export function logCommit(gh,commitChanges) {
 }
 
 // gh(method, path, body, opts) - opts.raw returns the bytes. commit({ owner, repo, branch, message, files:[{path, bytes}] }).
-export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
+export function makeLogKeeper({ gh, commit, config, live, writer, log = () => {} }) {
   const stats = { enabled: !!config.enabled, why: config.why || null, sweeps: 0, copied: 0, errors: 0, last_sweep: null, last_error: null, last_copied: null };
   let running = null;
   const branches = new Map();
@@ -131,7 +131,7 @@ export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
     const { source: s, workflow, recent, max_per_sweep, folder } = config;
     const out = { checked_runs: 0, copied: [], present: 0, skipped_running: 0, errors: [] };
     const runs = (await gh("GET", `/repos/${s.owner}/${s.repo}/actions/workflows/${encodeURIComponent(workflow)}/runs?status=completed&per_page=${recent}`)).data.workflow_runs || [];
-    const cache = new Map();
+    const cache = new Map(), staged=[];
     for (const run of runs) {
       if (out.copied.length >= max_per_sweep) break;
       out.checked_runs++;
@@ -172,12 +172,19 @@ export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
             const next = updateIndex(old, month, name, row, others.filter((n) => n !== INDEX_NAME));
             return next === old ? files : [...files, { path: `${dir}/${INDEX_NAME}`, bytes: Buffer.from(next, "utf8") }];
           };
-          await commit({ owner: d.owner, repo: d.repo, branch, message: `runner log: run ${run.id} job ${job.id} (${buf.length} B)`, files, build });
+          if(writer){
+            const id=writer.stage({...d,branch,files,index:{dir,month,name,row,others:others.filter(n=>n!==INDEX_NAME)}});
+            staged.push({id,path:p});
+          }else await commit({ owner: d.owner, repo: d.repo, branch, message: `runner log: run ${run.id} job ${job.id} (${buf.length} B)`, files, build });
           cache.get(`${role.repo}/${dir}`).add(name);
           out.copied.push({ path: p, bytes: buf.length });
         } catch (e) { await live?.failed(role.repo,e); out.errors.push(`job ${job.id}: ${String(e && e.message).slice(0, 160)}`); }
       }
     }
+    await Promise.all(staged.map(async ({id,path})=>{
+      try {await writer.confirm(id)}
+      catch {out.copied=out.copied.filter(x=>x.path!==path);out.errors.push('Log delivery failed; journal retained')}
+    }));
     return out;
   }
 
@@ -207,5 +214,5 @@ export function makeLogKeeper({ gh, commit, config, live, log = () => {} }) {
     return () => { clearTimeout(t1); clearInterval(t2); };
   }
 
-  return { sweep, start, stats: () => ({ ...stats, dest: config.dest ? `${config.dest.owner}/${config.dest.repo}` : null, every_min: config.every_min }) };
+  return { sweep, start, pending:()=>running, stats: () => ({ ...stats, dest: config.dest ? `${config.dest.owner}/${config.dest.repo}` : null, every_min: config.every_min }) };
 }

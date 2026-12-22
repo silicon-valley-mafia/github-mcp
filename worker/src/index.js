@@ -280,6 +280,11 @@ function requeue(queue, events) {
 function queueAudit(env,ctx,ev) {
   const buffer = bufferFor(env);
   const queue = buffer.queue;
+  if(/critical|security|emergency|stop|revoke|connection_off|unauthorized/i.test(ev.code||'')){
+    queue.unshift(ev);
+    ctx.waitUntil(sendQueuedAudit(env,queue));
+    return;
+  }
   queue.push(ev);
   // Local legacy deployments retain immediate delivery. Otherwise exactly one
   // invocation owns the short tail timer; a full batch need not wait for it.

@@ -272,7 +272,7 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
           const info = (await gh("GET", `/repos/${d.owner}/${d.repo}`)).data || {};
           if (info.private !== true) return info.private === false ? block("the log repository is not private", "not_private", reason) : block("could not confirm that the log repository is private", "private_unknown", reason);
           branch = info.default_branch || "main";
-        } else if (!branch) branch = ((await gh("GET", `/repos/${d.owner}/${d.repo}`)).data || {}).default_branch || "main";
+        } else if (!branch && !commit.resolvesBranch) branch = ((await gh("GET", `/repos/${d.owner}/${d.repo}`)).data || {}).default_branch || "main";
         let head = null, p = null;
         for (let i = 0; claim; i++) {
           const repo = `/repos/${d.owner}/${d.repo}`;
