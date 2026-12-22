@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import worker,{_resetMemory} from '../src/index.js';
 import {keyId} from '../src/profiles.js';
 import {auditRun,harness,totals} from '../../scripts/e2e-lane.mjs';
+import {sideDns} from '../../scripts/e2e-side-dns.mjs';
+import {Readable} from 'node:stream';
+import {EventEmitter} from 'node:events';
 import {spawnSync} from 'node:child_process';
 import {mkdtempSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
@@ -142,6 +145,101 @@ function simulate(options={}){
   },(label,name)=>log.push(name?`${label}:${name}`:label),s=>masks.push(s));
   return {log,calls,masks,call:(name,args)=>route(config.WORKER_URL+'/mcp',params(name,args))};
 }
+test('side DNS failure: DoH resolves only the masked name, then status and reads use verified HTTPS',async()=>{
+  const paths=[],queries=[],notes=[],masks=[],ledger=[];
+  const host=new URL(origin).hostname;
+  const send=async(url,init)=>{
+    if(url.endsWith('/health'))return Response.json({...registration,side:true});
+    if(url===origin+'/status')throw Object.assign(Error('fixture'),{cause:{code:'ENOTFOUND'}});
+    if(url===config.WORKER_URL+'/mcp')return Response.json({id:1,result:{content:[]}});
+    queries.push({url,init,masked:masks.includes(host)});
+    return Response.json({Status:0,Answer:[{name:host+'.',type:1,data:'104.16.0.1'}]});
+  };
+  const request=(url,options,respond)=>{
+    const req=new EventEmitter();
+    req.end=body=>options.lookup(url.hostname,{all:true},(error,addresses)=>{
+      if(error)return req.emit('error',error);
+      paths.push({url,options,addresses,body});
+      const data=body?{jsonrpc:'2.0',id:1,result:{content:[]}}:{run_id:'42'};
+      respond(Object.assign(Readable.from([Buffer.from(JSON.stringify(data))],{objectMode:false}),
+        {statusCode:200,headers:{'content-type':'application/json'}}));
+    });
+    return req;
+  };
+  const route=harness(config,send,k=>ledger.push(k),v=>masks.push(v),{
+    sideDns:sideDns(send,request),sleep:async()=>{},note:s=>notes.push(s)
+  });
+  for(const name of ['get_issue','list_issues','get_issue'])await route(config.WORKER_URL+'/mcp',params(name));
+  assert.deepEqual(ledger,['worker','discovery','probe','probe','tunnel','tunnel']);
+  assert.equal(queries.length,1);
+  const q=queries[0];
+  assert.ok(q.masked);
+  assert.equal(new URL(q.url).hostname,'1.1.1.1');
+  assert.equal(new URL(q.url).searchParams.get('name'),host);
+  assert.deepEqual([...new Headers(q.init.headers)],[['accept','application/dns-json']]);
+  assert.equal(q.init.redirect,'error');
+  assert.equal(q.init.body,undefined);
+  assert.deepEqual(paths.map(x=>x.url.pathname),['/status','/mcp','/mcp']);
+  for(const {url,options,addresses} of paths){
+    assert.equal(url.origin,origin);
+    assert.notEqual(options.rejectUnauthorized,false);
+    assert.deepEqual(addresses,[{address:'104.16.0.1',family:4}]);
+    assert.equal(options.headers['x-e2e-tunnel-key'],config.E2E_TUNNEL_KEY);
+    assert.equal(options.headers['x-mcp-test'],'1');
+    assert.ok(!options.headers.authorization&&!options.headers['x-runner-key']);
+  }
+  assert.deepEqual(notes,['side run 42 probe 1: DNS','side run 42 probe 2: DoH HTTP 200 ready']);
+});
+
+test('DoH remains bound to one discovered side origin across the 50-call checkpoint',async()=>{
+  const second='https://other-fixture.trycloudflare.com';
+  let health=0,probes=0,factories=0,reads=0;
+  const ok=()=>Response.json({jsonrpc:'2.0',id:1,result:{content:[]}});
+  const route=harness(config,async url=>{
+    if(url.endsWith('/health')){
+      health++;
+      return Response.json({available:true,origin:health<3?origin:second,run:health<3?'42':'43',side:true});
+    }
+    if(url===origin+'/status')throw Object.assign(Error('fixture'),{code:'ENOTFOUND'});
+    if(url===second+'/status')return Response.json({run_id:'43'});
+    return ok();
+  },()=>{},()=>{},{sleep:async()=>{},sideDns:host=>{
+    factories++;
+    assert.equal(host,origin);
+    return async url=>{
+      assert.equal(new URL(url).origin,origin);
+      if(url.endsWith('/status')){probes++;return Response.json({run_id:'42'})}
+      reads++;
+      return ok();
+    };
+  }});
+  for(let i=0;i<102;i++)await route(config.WORKER_URL+'/mcp',params('get_issue'));
+  assert.deepEqual({health,probes,factories,reads},{health:3,probes:2,factories:1,reads:100});
+});
+
+test('unusable DoH answers never connect or leak raw errors; Worker fallback stays available',async()=>{
+  for(const answer of [[],[{name:'other.invalid',type:1,data:'104.16.0.1'}],
+    [{name:new URL(origin).hostname,type:1,data:'127.0.0.1'}]]){
+    let connections=0;
+    const log=[],notes=[];
+    const send=async url=>{
+      if(url.endsWith('/health'))return Response.json({...registration,side:true});
+      if(url.endsWith('/status'))throw Object.assign(Error(origin),{code:'EAI_AGAIN'});
+      if(url.startsWith(config.WORKER_URL))return Response.json({id:1,result:{content:[]}});
+      return Response.json({Status:0,Answer:answer});
+    };
+    const route=harness(config,send,k=>log.push(k),()=>{},{
+      sideDns:sideDns(send,()=>{connections++;throw Error('unexpected')}),sleep:async()=>{},note:s=>notes.push(s)
+    });
+    for(let i=0;i<3;i++)await route(config.WORKER_URL+'/mcp',params('get_issue'));
+    assert.equal(connections,0);
+    assert.equal(log.filter(k=>k==='worker').length,3);
+    assert.equal(log.filter(k=>k==='fallback').length,1);
+    assert.ok(notes.some(s=>s.includes('DoH DNS')));
+    assert.ok(notes.every(s=>!s.includes(origin)));
+  }
+});
+
 function readiness(answers,side=true,probeMs=0) {
   const notes=[],log=[],waits=[],routes=[];
   let now=0;
