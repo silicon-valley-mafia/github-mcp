@@ -7,7 +7,8 @@ import {sideDns} from './e2e-side-dns.mjs';
 
 const env=process.env;
 const ledger=env.E2E_LEDGER;
-const record=(label,name)=>fs.appendFileSync(ledger,(name?label+':'+name:label)+'\n',{mode:0o600});
+const record=(label,name,reason)=>fs.appendFileSync(ledger,
+  (name?label+':'+name:label)+'\n'+(reason?'reason:'+reason+'\n':''),{mode:0o600});
 const sensitive=[env.E2E_TUNNEL_KEY,env.RUNNER_KEY,env.MCP_KEY,env.ADMIN_MASTER_PASSWORD,env.WORKER_URL,
   env.WORKER_URL?.split('/')[2],
   ...(env.MCP_KEY||'').split(/[,\s]+/)].filter(Boolean);

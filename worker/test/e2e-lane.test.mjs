@@ -340,6 +340,67 @@ test('unavailable, wrong run, untrusted host, missing auth and explicit worker k
     assert.ok(f.log.filter(x=>x==='discovery').length<=1);
   }
 });
+test('a matched tool error still checks Stop every time but reuses only a recent identical side proof',async()=>{
+  let time=0,run='42',sideOrigin=origin,stopped=false,malformed=false;
+  const log=[],reasons=[];
+  const route=harness(config,async(url,init)=>{
+    if(url.endsWith('/health'))return Response.json({available:!stopped,side:true,origin:sideOrigin,run});
+    if(url.endsWith('/status'))return Response.json({run_id:run});
+    if(url.startsWith(config.WORKER_URL))return Response.json({id:1,result:{content:[]}});
+    if(malformed)return Response.json({id:999,result:{isError:true}});
+    return Response.json({jsonrpc:'2.0',id:1,result:{isError:true}});
+  },(label,name,reason)=>{log.push(label);if(reason)reasons.push('reason:'+reason)},()=>{},{now:()=>time});
+  const read=()=>route(config.WORKER_URL+'/mcp',params('get_issue'));
+  const count=k=>log.filter(x=>x===k).length;
+  await read();
+  for(let i=0;i<34;i++)assert.equal((await (await read()).json()).result.isError,true);
+  assert.equal(count('discovery'),35);
+  assert.equal(count('probe'),1);
+  assert.equal(count('worker'),1);
+  assert.equal(count('tunnel'),34);
+  time=30000;
+  await read();
+  assert.equal(count('probe'),2);
+  run='43';
+  await read();
+  assert.equal(count('probe'),3);
+  sideOrigin=sideOrigin.replace('fixture-only','other-fixture');
+  await read();
+  assert.equal(count('probe'),4);
+  malformed=true;
+  await read();
+  assert.equal(count('probe'),5);
+  assert.equal(count('worker'),2);
+  malformed=false; stopped=true;
+  await read();
+  assert.equal(count('fallback'),1);
+  assert.equal(count('worker'),3);
+  assert.equal(count('probe'),5);
+  assert.equal(reasons.filter(x=>x==='reason:tool-error').length,38);
+  assert.ok(reasons.includes('reason:invalid-reply'));
+});
+
+test('sample and route counters reconcile without including request arguments or tool names',async()=>{
+  const ledger=[];
+  const route=harness({...config,E2E_WORKER_SAMPLE:''},async url=>{
+    if(url.endsWith('/health'))return Response.json({...registration,side:true});
+    if(url.endsWith('/status'))return Response.json({run_id:'42'});
+    return Response.json({id:1,result:{content:[]}});
+  },(label,name,reason)=>{
+    ledger.push(name?`${label}:${name}`:label);
+    if(reason)ledger.push('reason:'+reason);
+  });
+  for(const name of ['append_text','github','git_run','get_me',...Array(121).fill('get_issue')])
+    await route(config.WORKER_URL+'/mcp',params(name,{query:'private-fixture'}));
+  const result=totals([...ledger,'audit'],21);
+  assert.equal(result.over,false);
+  assert.match(result.text,/Worker 17, tunnel 108; Worker requests 21/);
+  assert.match(result.text,/wrapper=1, git=1, restricted=1, pinned=1, first=1, sample=12/);
+  assert.match(result.text,/initial=1, checkpoint=2/);
+  assert.equal(ledger.filter(x=>x==='probe').length,3);
+  assert.doesNotMatch(result.text,/private-fixture|get_issue/);
+});
+
 test('every refusal rechecks discovery; stop redirects the read and all future calls to Worker',async()=>{
   for(const opt of [{fail:true},{status:503},{status:302},{status:401},{status:403},{status:429},{refuse:true}]){
     const f=simulate({...opt,stopAfter:1,env:{E2E_LANE:'tunnel'}});
