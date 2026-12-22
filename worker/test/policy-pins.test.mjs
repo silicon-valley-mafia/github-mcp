@@ -364,6 +364,26 @@ test("pin: POST connection {restore} runs BEFORE the base check (a stale base do
 });
 
 // ---------- Stop / Resume ----------
+test('offline AuthGuard: emergency Stop succeeds, records one warning and a cold reader sees the KV stop',async()=>{
+  const {env,cookie}=await setup();
+  const id=await keyId(KEY);
+  env.STATE.m.set('profiles',JSON.stringify({seeded:true,version:1,connections:{[id]:{enabled:true,tier:'full'}}}));
+  env.AUTH_GUARD={idFromName:k=>k,get(){throw Error('guard offline')}};
+  const {r,seen}=await ops(env,()=>raw(env,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}}));
+  const warning='guard not confirmed: some isolates may serve the previous profile for up to 120 s';
+  assert.equal(r.s,200);
+  assert.equal(r.d.ok,true);
+  assert.equal(r.d.note,warning);
+  assert.equal(r.d.warning,warning);
+  assert.equal(stored(env).connections[id].enabled,false);
+  assert.deepEqual(seen,['put profiles','put admin','put profiles_snapshot','delete profiles_snapshot']);
+  assert.equal(JSON.parse(env.STATE.m.get('admin')).log.filter(e=>e.what===warning).length,1);
+  const {wrapState}=await import('../src/auth-guard.js');
+  let reads=0;
+  const reader=wrapState({...env,STATE:{get(k,o){if(k==='profiles')reads++;return env.STATE.get(k,o)}}});
+  for(let i=0;i<2;i++)assert.equal((await loadProfilesForCall(reader,id)).connections[id].enabled,false);
+  assert.equal(reads,2);
+});
 test("pin: stop writes paused = {at, ids} only; a restricted, dated row keeps EVERYTHING but enabled through stop, a paused edit and resume", async () => {
   const { env, cookie } = await setup();
   const [a, b] = [await keyId(KEY), await keyId(KEY2)];
@@ -454,19 +474,25 @@ test("pin: expires_at == now is EXPIRED (checkCall, filterTools, connectionOff);
 });
 
 import { readdirSync, readFileSync } from 'node:fs';
-test('pin: classic put and private Book publisher only, 13 writer groups including revoke and sweep; 3 live puts including reconcile', () => {
+test('pin: one guarded profiles put, 13 classic writer groups and both private Book routes including reconcile', () => {
   const root = new URL('../src/', import.meta.url);
   const puts = [], writers = [];
-  for (const file of readdirSync(root).filter(name => name.endsWith('.js'))) {
+  for (const file of readdirSync(root,{recursive:true}).filter(name => /\.[cm]?js$/.test(name))) {
     const source = readFileSync(new URL(file,root),'utf8');
-    for (const _ of source.matchAll(/\.put\(\s*['"]profiles['"]/g)) puts.push(file);
+    for (const _ of source.matchAll(/(?:\.\s*(?:put|delete)|\[\s*['"`](?:put|delete)['"`]\s*\])\s*\(\s*['"`]profiles['"`]/g)) puts.push(file);
     for (const m of source.matchAll(/await policyTxn\(env, "([a-z-]+)", data\)/g)) writers.push(m[1]);
     assert.doesNotMatch(source,/await saveProfiles\(/);
   }
   // Reviewed second Book put: reconcile requires confirmation, Book mode, no markers,
   // and a matching pending revision and reviewed digests. It rejects stopped, paused or
   // previously published live versions, archives both documents and rechecks live bytes.
-  assert.deepEqual(puts.sort(),['policy-publisher.js','policy-publisher.js','profiles.js']);
+  assert.deepEqual(puts,['auth-guard.js']);
+  const guard=readFileSync(new URL('auth-guard.js',root),'utf8');
+  assert.match(guard,/export async function putProfiles\([^}]+await retireProfile\(env\)[^}]+await raw\.put\('profiles',text,options\)/);
+  const pub=readFileSync(new URL('policy-publisher.js',root),'utf8');
+  assert.equal(pub.match(/this\.#publishKV\(head\.text\)/g)?.length,2);
+  assert.match(pub,/putProfiles\(\{STATE:this\.#kv,AUTH_GUARD:this\.#guard\}/);
+  assert.match(readFileSync(new URL('policy-book-entry.js',root),'utf8'),/new PolicyPublisher\(ctx, env.STATE, env.AUTH_GUARD\)/);
   assert.deepEqual(writers.sort(),['seed','import','reconnect','connection','app','presets','guard','stop','resume','backup','sign-in','revoke','sweep'].sort());
 });
 

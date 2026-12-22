@@ -356,22 +356,64 @@ export class AuthGuard {
       await this.state.blockConcurrencyWhile(async () => { out = await revokeKV(this.env, b, this.store); });
       return Response.json(out);
     }
-    if (b.op === "lock") return Response.json(await this.locks.acquire(String(b.name || ""), Math.min(Number(b.ttl_ms) || LOCK_TTL_MS, 60000), Math.min(Number(b.wait_ms) || LOCK_WAIT_MS, 25000)));
+    if (b.op === "lock") {
+      const name=String(b.name || "");
+      const result=await this.locks.acquire(name, Math.min(Number(b.ttl_ms) || LOCK_TTL_MS, 60000), Math.min(Number(b.wait_ms) || LOCK_WAIT_MS, 25000));
+      // A classic writer may commit KV and then lose its doc_put. Retire
+      // the previous proof before granting access to the state writer.
+      if (name==='state' && result.token) this.profileProof=null;
+      return Response.json(result);
+    }
     if (b.op === "unlock") return Response.json({ ok: this.locks.release(String(b.name || ""), b.token) });
+    if (b.op === 'profile_retire' || (b.op==='doc_get' && b.name==='profiles' && b.recover)) {
+      this.profileProof=null;
+      this.profileWriter=crypto.randomUUID();
+      if(b.op==='profile_retire')return Response.json({ok:true,writer:this.profileWriter});
+    }
     if (b.op === "doc_get" && DOC_KEYS.includes(b.name)) {
       const d = await this.state.storage.get(`doc:${b.name}`);
       // Only the hot profile reader understands revision-only markers. The
       // locked writer must still use KV when a full copy would not fit.
       if (b.name === 'profiles' && d && now - d.at < DOC_FRESH_MS) {
         if (d.required) return Response.json(b.hot ? {has:false,required:d.required} : {has:false});
-        if (b.hot && typeof d.text === 'string') return new Response(d.text,{headers:{'x-profile-text':'1'}});
+        if (b.hot && typeof d.text === 'string') {
+          // A proof is minted for one full publication, not just its clock
+          // timestamp (two writes can share a millisecond). Object restart,
+          // another writer, expiry and oversized markers all fail closed.
+          const live=this.profileProof;
+          const proof=now>=d.at && live?.at===d.at && live?.text===d.text ? live.id : null;
+          const headers={'x-profile-until':String(d.at+DOC_FRESH_MS)};
+          if(proof)headers['x-profile-proof']=proof;
+          if (proof && b.ifProfile===proof)
+            return new Response(null,{status:204,headers});
+          return new Response(d.text,{headers:{...headers,'x-profile-text':'1'}});
+        }
       }
       return Response.json(d && now - d.at < DOC_FRESH_MS ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
     }
     if (b.op === "doc_put" && DOC_KEYS.includes(b.name)) {
+      // A late completion cannot resurrect a proof after another writer
+      // retired it. On overlap or restart fall back to comparing KV.
+      if (b.name==='profiles' && b.writer && b.writer!==this.profileWriter) {
+        this.profileProof=null;
+        this.profileWriter=null;
+        // The KV mutation landed without a retirement lease. Neither hot
+        // nor locked reads may use the previous text. Ordinary late writer
+        // IDs must not delete a newer writer's document.
+        if(b.writer==='retirement-missed')await this.state.storage.delete('doc:profiles');
+        return Response.json({ok:false});
+      }
+      const proof=b.name==='profiles'?crypto.randomUUID():null;
+      if(proof)this.profileProof=null;
       if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
       else if (typeof b.text === "string" && b.text.length <= DOC_MAX &&
-          (b.name !== 'profiles' || b.text.length <= 500000 || new TextEncoder().encode(b.text).length <= DOC_MAX)) await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
+          (b.name !== 'profiles' || b.text.length <= 500000 || new TextEncoder().encode(b.text).length <= DOC_MAX)) {
+        await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
+        if(proof && (!b.writer || b.writer===this.profileWriter)){
+          this.profileProof={id:proof,at:now,text:b.text};
+          return Response.json({ok:true,proof});
+        }
+      }
       else if (b.name === 'profiles' && typeof b.text === 'string') {
         // Stop/disable must not silently fall back to an older edge copy.
         const required = JSON.parse(b.text)?.updated_at;
@@ -454,6 +496,51 @@ async function call(env, body) {
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }
+export const guardWarning='guard not confirmed: some isolates may serve the previous profile for up to 120 s';
+export const profileNotice=Symbol('profile save notice');
+// A partition may leave the DO alive. The next profile read from an
+// isolate that observed it must revoke the old proof before comparison.
+export const recoveringGuards=new WeakSet();
+async function boundedGuard(promise) {
+  let timer;
+  try {return await Promise.race([promise,new Promise(resolve=>{
+    timer=setTimeout(()=>resolve(null),1500);
+  })]);} finally {clearTimeout(timer);}
+}
+async function retireProfile(env) {
+  if (!env.AUTH_GUARD) return;
+  const ack=await boundedGuard(call(env,{op:'profile_retire'}));
+  if(ack?.ok && ack.writer)return ack.writer;
+  recoveringGuards.add(env.AUTH_GUARD);
+}
+async function warnProfileSave(env) {
+  recoveringGuards.add(env.AUTH_GUARD);
+  if(env[profileNotice])env[profileNotice].warning=guardWarning;
+  else {
+    // Non-admin writes have no admin document to piggyback on.
+    console.warn(guardWarning);
+    await boundedGuard(evCall(env,{op:'add',events:[{
+      at:new Date().toISOString(),id:crypto.randomUUID(),text:guardWarning
+    }]}));
+  }
+  return {guardSaved:false,warning:guardWarning};
+}
+
+// The only profiles KV put, including raw Book publication and repair.
+// Recheck the emergency Stop fence after the asynchronous retirement.
+export async function putProfiles(env,text,options,canPublish) {
+  const raw=env.__rawState || env.STATE;
+  const writer=env.AUTH_GUARD ? await retireProfile(env) : undefined;
+  if (canPublish && !canPublish()) throw Error('Profile publication fenced');
+  const result=await raw.put('profiles',text,options);
+  if (!env.AUTH_GUARD) return result;
+  // Never downgrade to a legacy, writer-less publication on lost ack.
+  // A live guard rejects the non-UUID sentinel and drops any old proof.
+  const ack=await boundedGuard(call(env,{op:'doc_put',name:'profiles',writer:writer||'retirement-missed',text:typeof text==='string'?text:null}));
+  if(!writer || ack?.ok!==true)return warnProfileSave(env);
+  return {guardSaved:true,proof:ack.proof};
+}
+
 const kvStore = (env) => ({
   get: (k) => env.STATE.get(`guard:${k}`, "json"),
   put: (k, v) => env.STATE.put(`guard:${k}`, JSON.stringify(v), { expirationTtl: 3600 }),
@@ -518,14 +605,20 @@ function view(env, raw, locked) {
         return t.get(k, o);
       };
       if (p === "put") return async (k, v, o) => {
+        if (k==='profiles') return putProfiles(env,v,o);
         await t.put(k, v, o);
         if (DOC_KEYS.includes(k)) {
-          const receipt = await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
-          if (k === 'profiles') return {guardSaved:receipt?.ok === true};
+          await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
         }
       };
       if (p === "delete") return async (k) => {
+        const writer=k==='profiles' ? await retireProfile(env) : undefined;
         await t.delete(k);
+        if(k==='profiles'){
+          const ack=await boundedGuard(call(env,{op:'doc_put',name:k,gone:true,writer:writer||'retirement-missed'}));
+          if(!writer || !ack?.ok)return warnProfileSave(env);
+          return;
+        }
         if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, gone: true });
       };
       const v = t[p];

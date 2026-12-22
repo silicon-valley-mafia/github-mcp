@@ -44,8 +44,10 @@ async function fixture(t,scenario) {
       async delete(k){counts.delete++;db.delete(k);},
       async list(){counts.list++;return {keys:[],list_complete:true};}
     },
-    AUTH_GUARD:{idFromName:k=>k,get:()=>({fetch:async()=>{
-      counts.do++;return Response.json({has:false,value:null});
+    AUTH_GUARD:{idFromName:k=>k,get:()=>({fetch:async(_,init)=>{
+      counts.do++;
+      if(JSON.parse(init.body).op==='profile_retire')return Response.json({ok:true,writer:'fixture'});
+      return Response.json({has:false,value:null});
     }})},
     WAKE_LOCK:{idFromName:k=>k,get:()=>({fetch:(url,init)=>{
       counts.do++;return lock.fetch(new Request(url,init));

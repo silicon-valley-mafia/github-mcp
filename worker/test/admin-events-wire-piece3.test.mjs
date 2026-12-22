@@ -143,7 +143,12 @@ const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf
 // #543: only the isolated cron dispatch and import differ from main.
 // #550: profile-only hot text response, oversized revision and save receipt.
 // Sign-in, admin document and event queue behavior stay pinned.
-const AUTH_GUARD_SHA256 = '14e91976a9dfb68a6466547f0f036c73f36ef982db6a02831db3d91d121f4f93';
+// G6 slice 9: reviewed state-lock proof retirement and profile-only
+// doc_put/doc_get validator. No sign-in, token-page or event queue changes.
+// #588 round 2: retire before every profile mutation, including Book.
+// #588 round 3: bounded best-effort retirement, memory-only proof and outage notice.
+// #588 round 4: retirement-missed also evicts the stale profiles document.
+const AUTH_GUARD_SHA256 = '3ada3ca66a4aa5fe91aae16b33c264f79c600895e232ea80ecfa7fc9c9b1787d';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 

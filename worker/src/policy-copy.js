@@ -149,7 +149,7 @@ export async function policyControl(env,action,body,clientKeys) {
   if (action==='retry') {
     const r=await stub.retry();
     if(r.fenced && r.publish_pending)return {ok:false,blocked:true,error:'BLOCKED: compare and review both versions.'};
-    return {ok:true,publish_pending:r.publish_pending===true};
+    return {ok:true,publish_pending:r.publish_pending===true,...(r.guardWarning?{warning:r.guardWarning}:{})};
   }
   const proof=await policyResponse(env,'digests',clientKeys);
   if(action==='reconcile') {
@@ -159,7 +159,7 @@ export async function policyControl(env,action,body,clientKeys) {
     const result=await stub.reconcile(body.digest,body.prior,body.revision);
     if(result?.ok!==true || result.revision!==proof.revision || result.publish_pending!==false)
       return {ok:false,error:'BLOCKED: publication not confirmed. Compare copies again.'};
-    return {ok:true,revision:proof.revision,publish_pending:false};
+    return {ok:true,revision:proof.revision,publish_pending:false,...(result.guardWarning?{warning:result.guardWarning}:{})};
   }
   if(proof.blocked)return {ok:false,blocked:true,error:proof.warning};
   if (proof.publish_pending) return {ok:false,error:'saved, not yet in force (publishing)'};
