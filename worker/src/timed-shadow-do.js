@@ -14,8 +14,7 @@
 //                                                    indexed by (tombstone, at_ms) for bounded compaction
 //   releases(id)                                     fix 5: grants that stopped being active and may still have
 //                                                    receipts flagged protected; released in bounded batches later
-//   events(id, body)                                 append-only; never read except "is there any record" when the
-//                                                    gate is missing - the PRIMARY KEY makes an event id unique
+//   events(id, body)                                 recent shadow history; cleanup uses only rowids
 // Reads and commands load only the SCOPE they need: the gate, the target row, the active grants (all of them for a
 // command - bounded by the hard active ceiling - or the target's for a read), a grant named by the command and the
 // rows of loaded grants, and the ONE receipt of the request id. History is never loaded.
@@ -29,6 +28,7 @@ const CONN_ID = /^[a-f0-9]{16}$/;
 
 export const TABLES = Object.freeze(["rows", "grants", "epochs", "receipts", "events"]);
 export const COMPACT_BATCH = 20; // expired receipts turned into tombstones per command (bounded maintenance)
+const EVENT_HISTORY = 1024;
 export const RELEASE_BATCH = 20; // protected receipts of ended grants released per command (fix 5)
 const GATE = "gate";
 // fix 4 b: ONE canonical grant-id parser (decimal, no zero padding, no sign; generation >= 1, sequence >= 1), used by
@@ -153,6 +153,11 @@ export const SQL = Object.freeze({
   upsertGrant: "INSERT INTO grants (id, connection_id, state, due_ms, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, state = excluded.state, due_ms = excluded.due_ms, body = excluded.body",
   upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, protected, grant_id, body) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, protected = excluded.protected, grant_id = excluded.grant_id, body = excluded.body",
   insertEvent: "INSERT INTO events (id, body) VALUES (?, ?)",
+  trimEvents: "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events ORDER BY rowid LIMIT ?) AND rowid <= (SELECT max(rowid) FROM events) - ?",
+  legacyEnded: "SELECT id, body FROM grants WHERE state='ended' AND due_ms IS NULL LIMIT ?",
+  oldEnded: "SELECT id, body FROM grants WHERE state='ended' AND due_ms < ? ORDER BY due_ms LIMIT ?",
+  dateEnded: "UPDATE grants SET due_ms=? WHERE id=? AND state='ended'",
+  dropEnded: "DELETE FROM grants WHERE id=? AND state='ended'",
   // fix 1 item 5: seed receipts are bounded like command receipts (age from the stored creation time, tombstones keep
   // the request id refused for ever)
   createSeeds: "CREATE TABLE IF NOT EXISTS seeds (id TEXT PRIMARY KEY, at_ms INTEGER NOT NULL, tombstone INTEGER NOT NULL, body TEXT NOT NULL)",
@@ -171,6 +176,7 @@ export const ALL_STATEMENTS = Object.freeze([
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
   SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
   SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent, SQL.countRows,
+  SQL.trimEvents, SQL.legacyEnded, SQL.oldEnded, SQL.dateEnded, SQL.dropEnded,
   SQL.createKV(OBSERVE_TABLE), SQL.byId(OBSERVE_TABLE), SQL.upsertKV(OBSERVE_TABLE), // 3f-1
 ]);
 
@@ -307,7 +313,8 @@ export class TimedShadowCore {
     for (const [id, g] of Object.entries(grants)) {
       const b = JSON.stringify(g);
       if (bodies.grants.get(id) === b) continue;
-      const due = g.state === "active" && typeof g.effective_end_at === "string" ? Date.parse(g.effective_end_at) : null;
+      const due = g.state === "ended" ? Math.max(Date.parse(g.recorded_at), Date.parse(g.ended_at))
+        : typeof g.effective_end_at === "string" ? Date.parse(g.effective_end_at) : null;
       this.sql.exec(SQL.upsertGrant, id, g.connection_id, g.state, Number.isFinite(due) ? due : null, b);
       const before = bodies.grants.has(id) ? JSON.parse(bodies.grants.get(id)).state : null;
       // fix 5: leaving "active" queues ONE row; the flags are released later in bounded batches (#release). A grant
@@ -368,8 +375,30 @@ export class TimedShadowCore {
     return n;
   }
 
+  // Only from a non-replay transaction. Never touch command tombstones:
+  // request IDs remain spent forever, even after the grant body is gone.
+  #trimHistory(state, now) {
+    this.sql.exec(SQL.trimEvents, COMPACT_BATCH, EVENT_HISTORY);
+    // Reuse (state,due_ms) for ended rows. Backfill old NULLs incrementally.
+    const cutoff = now - LIMIT_CEILINGS.RECEIPT_DAYS_CEILING * DAY_MS;
+    const batch = this.#rows(SQL.legacyEnded, COMPACT_BATCH);
+    if (batch.length < COMPACT_BATCH) batch.push(...this.#rows(SQL.oldEnded, cutoff, COMPACT_BATCH - batch.length));
+    const active = new Set(state.active_ids);
+    for (const {id, body} of batch) {
+      if (active.has(id)) continue;
+      // Bad historical bytes must not disable live commands or be deleted.
+      let grant;
+      try { grant = JSON.parse(body); } catch { continue; }
+      if (grant?.state !== "ended" || grant.grant_id !== id || !ISO(grant.recorded_at) || !ISO(grant.ended_at)) continue;
+      const at = Math.max(Date.parse(grant.recorded_at), Date.parse(grant.ended_at));
+      if (at < cutoff) this.sql.exec(SQL.dropEnded, id);
+      else this.sql.exec(SQL.dateEnded, at, id);
+    }
+  }
+
   #compact(state, now) {
     if (!validClock(now)) return 0;
+    this.#trimHistory(state, now);
     const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
     let n = 0;
     for (const r of this.#rows(SQL.expiredReceipts, horizon, COMPACT_BATCH)) {

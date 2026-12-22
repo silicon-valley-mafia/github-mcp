@@ -59,6 +59,17 @@ function shimStorage() {
   H.set(SQL.grantsActiveFor, (c, st) => [...tbl("grants").values()].filter((r) => r.connection_id === c && r.state === st).map(g4));
   H.set(SQL.upsertGrant, (id, connection_id, state, due_ms, body) => { tbl("grants").set(id, { id, connection_id, state, due_ms, body }); return []; });
   H.set(SQL.insertEvent, (id, body) => { const t = tbl("events"); if (t.has(id)) throw new Error("UNIQUE constraint failed: events.id"); t.set(id, { id, body }); return []; });
+  H.set(SQL.trimEvents, (limit,keep) => {
+    const events=tbl("events");
+    for (const id of [...events.keys()].slice(0,Math.max(0,Math.min(limit,events.size-keep)))) events.delete(id);
+    return [];
+  });
+  const ended=()=>[...tbl("grants").values()].filter(g=>g.state==="ended");
+  H.set(SQL.legacyEnded, limit=>ended().filter(g=>g.due_ms===null).slice(0,limit));
+  H.set(SQL.oldEnded, (cutoff,limit)=>ended().filter(g=>g.due_ms!==null && g.due_ms<cutoff)
+    .sort((a,b)=>a.due_ms-b.due_ms).slice(0,limit));
+  H.set(SQL.dateEnded, (at,id)=>{const g=tbl("grants").get(id);if(g?.state==="ended")g.due_ms=at;return [];});
+  H.set(SQL.dropEnded, id=>{if(tbl("grants").get(id)?.state==="ended")tbl("grants").delete(id);return [];});
   const sql = {
     exec(q, ...args) {
       const h = H.get(q);
@@ -238,6 +249,72 @@ const dump = (storage) => JSON.stringify([...storage._tables()].map(([t, m]) => 
 const dumpState = (storage) => JSON.stringify([...storage._tables()].filter(([t]) => t !== "seeds").map(([t, m]) => [t, [...m].sort()]).sort()); // all but the id-binding receipts
 const mk = (storage, clock) => new TimedShadow({ storage }, {}, { now: () => clock.t });
 const UNAVAILABLE_KEYS = ["available", "detail", "ok", "reason", "shadow_only"];
+
+for (const [name, make] of BACKENDS) {
+  test(`[${name}] S5e-02 ended grants age out in batches; active grants and spent IDs survive`,()=>{
+    const storage=make(), clock={t:T0};
+    writeState(storage,world());
+    const d=mk(storage,clock), live=d.command(start({duration_minutes:null})).receipt.grant_id;
+    const first=start({id:ID2,request_id:"old0"});
+    for(let i=0;i<22;i++){
+      const grant=d.command({...first,request_id:"old"+i}).receipt.grant_id;
+      assert.ok(d.command({type:"end",id:ID2,generation:1,grant_id:grant,grant_rev:1,request_id:"end"+i}).ok);
+    }
+    const tables=()=>storage._tables(), grants=()=>tables().get("grants");
+    const [id,body]=[...grants()].find(([id])=>id!==live);
+    storage.sql.exec(SQL.upsertGrant,id,ID2,"ended",null,body);
+    clock.t+=30*DAY;
+    d.command({type:"reconcile"});
+    assert.equal(grants().size,23);
+    clock.t++;
+    d.command({type:"reconcile"});
+    assert.equal(grants().size,3);
+    const next=mk(storage,clock);
+    next.command({type:"reconcile"});
+    assert.deepEqual([...grants().keys()],[live]);
+    assert.equal(next.read(ID).decision.elevated,true);
+    assert.equal(JSON.parse(tables().get("receipts").get("old0")).tombstone,true);
+    clock.t+=365*DAY;
+    assert.equal(next.command(first).receipt.code,"request_expired");
+    assert.deepEqual([...grants().keys()],[live]);
+    storage.db?.close();
+  });
+
+  test(`[${name}] S5e-02 trim oldest shadow events only, 20 per pass, never on replay`,()=>{
+    const storage=make(),clock={t:T0};
+    writeState(storage,world());
+    const d=mk(storage,clock);
+    const first=d.command(label(1));
+    assert.ok(first.ok);
+    for(let i=0;i<1044;i++)storage.sql.exec(SQL.insertEvent,"event"+i,"{}");
+    const events=()=>storage._tables().get("events");
+    assert.deepEqual(d.command(label(1)).receipt,first.receipt);
+    assert.equal(events().size,1045);
+    d.command({type:"reconcile"});
+    assert.equal(events().size,1025);
+    d.command({type:"reconcile"});
+    assert.equal(events().size,1024);
+    assert.ok(!events().has("event19") && events().has("event20") && events().has("event1043"));
+    storage.db?.close();
+  });
+
+  test(`[${name}] S5e-02 history cleanup failure rolls back the entire command`,()=>{
+    const storage=make(), clock={t:T0};
+    writeState(storage,world());
+    const d=mk(storage,clock), grant=d.command(start()).receipt.grant_id;
+    assert.ok(d.command({type:"end",id:ID,generation:1,grant_id:grant,grant_rev:1,request_id:"finish"}).ok);
+    for(let i=0;i<1024;i++)storage.sql.exec(SQL.insertEvent,"old"+i,"{}");
+    const before=storage._raw(),exec=storage.sql.exec.bind(storage.sql);
+    storage.sql.exec=(q,...args)=>{
+      if(q===SQL.dropEnded)throw Error("injected prune failure");
+      return exec(q,...args);
+    };
+    clock.t+=31*DAY;
+    assert.equal(d.command(label(8)).detail,"storage_error");
+    assert.deepEqual(storage._raw(),before);
+    storage.db?.close();
+  });
+}
 
 for (const [name, make] of BACKENDS) {
   test(`[${name}] fresh object: no row -> not available (never a grant); no public fetch surface`, async () => {
@@ -831,7 +908,8 @@ test("shim covers exactly the statements the object declares (unknown SQL throws
   d.read(ID); d.command(start()); d.command(start()); d.command({ type: "end", request_id: "e", id: ID, generation: 1, grant_id: `tg_${ID}_1_1`, grant_rev: 1 });
   for (const q of seen) assert.ok(ALL_STATEMENTS.includes(q), q);
   const src = fs.readFileSync(new URL("../src/timed-shadow-do.js", import.meta.url), "utf8");
-  assert.doesNotMatch(src, /SELECT[^`"]*FROM events/, "the event log is never read");
+  assert.equal(SQL.trimEvents, "DELETE FROM events WHERE rowid IN (SELECT rowid FROM events ORDER BY rowid LIMIT ?) AND rowid <= (SELECT max(rowid) FROM events) - ?");
+  assert.doesNotMatch(src.replace(SQL.trimEvents,""), /SELECT[^`"]*FROM events/, "only the pinned rowid cleanup can inspect events");
 });
 
 test("fix 4 d: real SQLite - the cleanup query SEARCHes the (protected, tombstone, at_ms) index; no table scan, no temp sort", { skip: DatabaseSync ? false : "node:sqlite not available in this Node" }, () => {
