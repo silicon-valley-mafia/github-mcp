@@ -14,6 +14,12 @@ export function routeScope(env,resolve) {
 }
 export function routed(env) { return !!env[candidate]; }
 export function publishing(env) { return !!env[notice]?.pending; }
+// A missing binding must not disable the existing offline emergency path.
+async function markStop(book,data) {
+  let ready;
+  try { ready=await book?.markStop?.(data.updated_at); } catch { return; }
+  if (ready===false) throw new PolicyError('policy write still in flight; retry Stop',503);
+}
 export async function guardedPut(data,text,put,kind) {
   const old=classicBases.get(data);
   if (!old) return put(text);
@@ -22,6 +28,7 @@ export async function guardedPut(data,text,put,kind) {
   catch { if (kind!=='stop') throw new PolicyError(); }
   if (!token) {
     if (kind!=='stop') throw new Retry();
+    await markStop(old.book,data);
     data.policy_stop=data.paused.at;
     return put(JSON.stringify(data));
   }
@@ -60,7 +67,7 @@ export async function readForWrite(env,classic,stop=false) {
   let snapshot,book;
   try {
     book=(env[source] || env[candidate])(env);
-    snapshot=await book.writerRead();
+    snapshot=await book.writerRead(stop);
     if (snapshot.mode==='kv'||snapshot.mode==='follow') {
       const data=await classic(env);
       classicBases.set(data,{book,epoch:snapshot.epoch});
@@ -77,13 +84,14 @@ export async function readForWrite(env,classic,stop=false) {
     if (!stop) throw error instanceof PolicyError ? error : new PolicyError();
     // A cached pre-flip AuthGuard row can be older than a Book publication.
     const data=await classic(env.__rawState ? Object.assign(Object.create(env),{STATE:env.__rawState}) : env);
-    bases.set(data,{emergency:true});
+    bases.set(data,{emergency:true,book});
     return data;
   }
 }
 export function bookBase(data) { return bases.get(data); }
 export async function bookPut(env,kind,data,text,base,put) {
   let result;
+  if (kind==='stop') await markStop(base.book,data);
   if (!base.emergency) {
     try { result=await base.book.commit(base.digest,text,kind); }
     catch { if (kind!=='stop') throw new PolicyError('save outcome unknown; compare copies before retrying',503); }
@@ -97,6 +105,9 @@ export async function bookPut(env,kind,data,text,base,put) {
     else if (result?.code==='fenced' && kind!=='stop') throw new PolicyError('live copy differs',409);
   }
   if (kind!=='stop'||!data.paused?.at) throw new PolicyError();
+  // The disabled Book head may have committed but failed publication.
+  // Re-arm the guard before writing the emergency KV copy.
+  if (!base.emergency) await markStop(base.book,data);
   data.policy_stop=data.paused.at;
   await put(JSON.stringify(data));
   return {committed:true,published:true,emergency:true};

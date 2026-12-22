@@ -31,8 +31,8 @@ export function tracePolicy(env, initial) {
   }
   return async (targets, edit) => {
     Object.assign(state, {get, put, delete:del});
-    // Authoritative writer reads and commit each verify the publication fence.
-    assert.deepEqual(ops, env.fixtureBook ? ['get','get','put'] : ['get','put']);
+    // Book: writer read, commit recovery, final live-byte check, exactly one put.
+    assert.deepEqual(ops, env.fixtureBook ? ['get','get','get','put'] : ['get','put']);
     const after = state.m.get('profiles');
     if (env.fixtureBook) {
       const head = await env.fixtureBook.read();
