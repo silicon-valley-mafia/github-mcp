@@ -785,6 +785,7 @@ async function forward(env, runner, bodyText, protocol, extra = {}, replayOnly=f
       accept: "application/json, text/event-stream",
       "x-runner-key": env.RUNNER_KEY,
       "mcp-protocol-version": runnerVersion(protocol, PROTOCOLS), // owner rule 2026-12-14: any client version works
+      ...(env.FORWARD_TIMEOUT_MS && {'x-mcp-deadline-ms':String(Date.now()+Number(env.FORWARD_TIMEOUT_MS))}),
       ...extra,
     },
     body: bodyText,

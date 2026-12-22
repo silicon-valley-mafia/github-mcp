@@ -62,7 +62,13 @@ export function gitConnection() {
 
 // Wraps an http-style handler so everything it runs sees the context of its own request.
 export function withCallContext(handler) {
-  return (req, res) => als.run({ ...contextFromHeaders(req.headers || {}), requests: {} }, () => handler(req, res));
+  return (req, res) => als.run({ ...contextFromHeaders(req.headers || {}), requests: {},
+    deadline:Number(req.headers?.['x-mcp-deadline-ms']) || req.queueDeadline || Date.now()+110000,
+    disconnect:req.queueSignal }, () => handler(req, res));
+}
+export function pacingContext() {
+  const {deadline,disconnect}=als.getStore() || {};
+  return {deadline,disconnect};
 }
 
 // For tests and direct calls.
