@@ -928,7 +928,7 @@ export async function loadProfiles(env) {
   return raw && raw.connections ? raw : { version: 1, connections: {} };
 }
 import {callPolicy,policyChanged} from './hot-reads.js';
-import {putProfiles} from './auth-guard.js';
+import {putProfiles,profileNotice} from './auth-guard.js';
 // Agent review G17 (2026-12-13): the profiles value carries every connection's version history (up to ~2 MB) and was
 // JSON-parsed on EVERY tools/list and tools/call. The hot path (connectionProfile) now reads it as text and parses only
 // when the text differs. The guarded classic request path also memoizes the
@@ -965,22 +965,24 @@ export async function policyTxn(env, kind, data) {
   if (kind === 'resume') delete data.policy_stop;
   data.updated_at = new Date().toISOString();
   const text = JSON.stringify(data);
-  const put = value => putProfiles(env,value);
+  let receipt;
+  const put = async value => (receipt=await putProfiles(env,value));
   const base = bookBase(data);
-  if (base) return bookPut(env,kind,data,text,base,put);
+  if (base) {
+    const result=await bookPut(env,kind,data,text,base,put);
+    const warning=result?.guardWarning || receipt?.warning;
+    if(warning && env[profileNotice])env[profileNotice].warning=warning;
+    return warning ? {...result,warning} : result;
+  }
   if (hasWriter(env)) await guardedPut(data,text,put,kind);
   else {
-    const receipt = await put(text);
+    await put(text);
     // Bind a proof only to the exact serialized value acknowledged by the
     // guard, never a caller-owned object that may have changed during put.
     if (env.AUTH_GUARD) policyChanged(env.__rawState || env.STATE, receipt?.proof ? JSON.parse(text) : data, receipt?.proof);
-    // KV may already be committed. Do not report a confirmed emergency
-    // change if other isolates cannot yet see its guard revision.
-    if (receipt?.guardSaved === false && (kind === 'stop' || kind === 'connection')) {
-      throw Error('Profile written to KV but guard synchronization was not confirmed. Verify before retrying.');
-    }
   }
   notePolicyPut(env, data, text, kind);
+  if(receipt?.warning)return receipt;
 }
 
 // Compatibility for callers of the original two-argument helper.

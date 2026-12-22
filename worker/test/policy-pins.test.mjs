@@ -364,6 +364,26 @@ test("pin: POST connection {restore} runs BEFORE the base check (a stale base do
 });
 
 // ---------- Stop / Resume ----------
+test('offline AuthGuard: emergency Stop succeeds, records one warning and a cold reader sees the KV stop',async()=>{
+  const {env,cookie}=await setup();
+  const id=await keyId(KEY);
+  env.STATE.m.set('profiles',JSON.stringify({seeded:true,version:1,connections:{[id]:{enabled:true,tier:'full'}}}));
+  env.AUTH_GUARD={idFromName:k=>k,get(){throw Error('guard offline')}};
+  const {r,seen}=await ops(env,()=>raw(env,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}}));
+  const warning='guard not confirmed: some isolates may serve the previous profile for up to 120 s';
+  assert.equal(r.s,200);
+  assert.equal(r.d.ok,true);
+  assert.equal(r.d.note,warning);
+  assert.equal(r.d.warning,warning);
+  assert.equal(stored(env).connections[id].enabled,false);
+  assert.deepEqual(seen,['put profiles','put admin','put profiles_snapshot','delete profiles_snapshot']);
+  assert.equal(JSON.parse(env.STATE.m.get('admin')).log.filter(e=>e.what===warning).length,1);
+  const {wrapState}=await import('../src/auth-guard.js');
+  let reads=0;
+  const reader=wrapState({...env,STATE:{get(k,o){if(k==='profiles')reads++;return env.STATE.get(k,o)}}});
+  for(let i=0;i<2;i++)assert.equal((await loadProfilesForCall(reader,id)).connections[id].enabled,false);
+  assert.equal(reads,2);
+});
 test("pin: stop writes paused = {at, ids} only; a restricted, dated row keeps EVERYTHING but enabled through stop, a paused edit and resume", async () => {
   const { env, cookie } = await setup();
   const [a, b] = [await keyId(KEY), await keyId(KEY2)];

@@ -1,5 +1,6 @@
 // No credentials, grant records, admin state or authorization decisions here.
 import {readFlights} from './read-flight.js';
+import {recoveringGuards} from './auth-guard.js';
 const profileReads = readFlights(), toolReads = readFlights();
 export const POLICY_MS = 5000;
 const CATALOG_MS = 30000;
@@ -30,19 +31,24 @@ export function policyChanged(raw, data, proof) {
 async function recentProfile(env, proof) {
   // Bound even a stub or response body that ignores cancellation.
   const signal = AbortSignal.timeout(1500);
-  return Promise.race([fetchProfile(env, signal, proof), new Promise(resolve =>
+  const recovering=recoveringGuards.has(env.AUTH_GUARD);
+  const doc=await Promise.race([fetchProfile(env, signal, proof,recovering), new Promise(resolve =>
     signal.addEventListener('abort', () => resolve(null), {once:true}))]);
+  if(!doc)recoveringGuards.add(env.AUTH_GUARD);
+  else if(recovering && typeof doc.has==='boolean')recoveringGuards.delete(env.AUTH_GUARD);
+  return doc;
 }
-async function fetchProfile(env, signal, proof) {
+async function fetchProfile(env, signal, proof,recover) {
   try {
     const ns = env.AUTH_GUARD;
     const stub = ns.get(ns.idFromName('auth'));
     const r = await stub.fetch('https://auth-guard/', {method:'POST',
-      signal,body:JSON.stringify({op:'doc_get',name:'profiles',hot:true,ifProfile:proof})});
+      signal,body:JSON.stringify({op:'doc_get',name:'profiles',hot:true,ifProfile:recover?undefined:proof,recover})});
     if (!r.ok) return null;
     const tag=r.headers.get('x-profile-proof');
-    if(r.status===204)return proof && tag===proof ? {matched:true} : {};
-    if (r.headers.get('x-profile-text') === '1') return {has:true,text:await r.text(),proof:tag};
+    const until=Number(r.headers.get('x-profile-until')) || undefined;
+    if(r.status===204)return !recover && proof && tag===proof ? {matched:true,until} : {};
+    if (r.headers.get('x-profile-text') === '1') return {has:true,text:await r.text(),proof:tag,until};
     // Neither legacy JSON nor a required-revision marker is a proof.
     const d=await r.json();
     return {has:d?.has,text:d?.text,required:d?.required,gone:d?.gone};
@@ -52,7 +58,7 @@ export async function callPolicy(env, id, load) {
   const raw = binding(env);
   const old = policies.get(raw);
   // Never infer the default tier from absence in a cached document.
-  const usable = slot => fresh(slot, POLICY_MS) && (id == null || Object.hasOwn(slot.value.connections,id))
+  const usable = slot => fresh(slot, POLICY_MS) && (!slot.until || Date.now()<slot.until) && (id == null || Object.hasOwn(slot.value.connections,id))
     && (!revisions.has(raw) || slot.value.updated_at >= revisions.get(raw));
   if (usable(old)) return old.value;
   const known=id!=null && old && Object.hasOwn(old.value.connections,id);
@@ -108,7 +114,8 @@ function resolvePolicy(raw, old, snapshot, doc, at, cache = true) {
   if(doc?.matched){
     if(!old?.proof || policies.get(raw)!==old || old.value.updated_at!==revisions.get(raw) ||
        Date.now()<at || Date.now()-at>=POLICY_MS)throw new ProfilePending();
-    if(cache)policies.set(raw,{...old,at});
+    if(doc.until && Date.now()>=doc.until)throw new ProfilePending();
+    if(cache)policies.set(raw,{...old,at,until:doc.until});
     return old.value;
   }
   let value = project(snapshot.data), saved;
@@ -138,6 +145,7 @@ function resolvePolicy(raw, old, snapshot, doc, at, cache = true) {
     const slot=saved ? {value,at,guardText:doc.text,guardValue:saved} : {value,at};
     if(doc.has && doc.proof && typeof value.updated_at==='string' &&
        (value===saved || doc.text===snapshot.text))slot.proof=doc.proof;
+    if(doc.until)slot.until=doc.until;
     policies.set(raw,slot);
   }
   return value || snapshot.data;

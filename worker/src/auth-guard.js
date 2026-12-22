@@ -365,10 +365,10 @@ export class AuthGuard {
       return Response.json(result);
     }
     if (b.op === "unlock") return Response.json({ ok: this.locks.release(String(b.name || ""), b.token) });
-    if (b.op === 'profile_retire') {
+    if (b.op === 'profile_retire' || (b.op==='doc_get' && b.name==='profiles' && b.recover)) {
       this.profileProof=null;
       this.profileWriter=crypto.randomUUID();
-      return Response.json({ok:true,writer:this.profileWriter});
+      if(b.op==='profile_retire')return Response.json({ok:true,writer:this.profileWriter});
     }
     if (b.op === "doc_get" && DOC_KEYS.includes(b.name)) {
       const d = await this.state.storage.get(`doc:${b.name}`);
@@ -380,10 +380,13 @@ export class AuthGuard {
           // A proof is minted for one full publication, not just its clock
           // timestamp (two writes can share a millisecond). Object restart,
           // another writer, expiry and oversized markers all fail closed.
-          const proof=now>=d.at && d.proof===this.profileProof ? d.proof : null;
+          const live=this.profileProof;
+          const proof=now>=d.at && live?.at===d.at && live?.text===d.text ? live.id : null;
+          const headers={'x-profile-until':String(d.at+DOC_FRESH_MS)};
+          if(proof)headers['x-profile-proof']=proof;
           if (proof && b.ifProfile===proof)
-            return new Response(null,{status:204,headers:{'x-profile-proof':proof}});
-          return new Response(d.text,{headers:{'x-profile-text':'1',...(proof?{'x-profile-proof':proof}:{})}});
+            return new Response(null,{status:204,headers});
+          return new Response(d.text,{headers:{...headers,'x-profile-text':'1'}});
         }
       }
       return Response.json(d && now - d.at < DOC_FRESH_MS ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
@@ -401,9 +404,9 @@ export class AuthGuard {
       if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
       else if (typeof b.text === "string" && b.text.length <= DOC_MAX &&
           (b.name !== 'profiles' || b.text.length <= 500000 || new TextEncoder().encode(b.text).length <= DOC_MAX)) {
-        await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now, ...(proof?{proof}:{}) });
+        await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
         if(proof && (!b.writer || b.writer===this.profileWriter)){
-          this.profileProof=proof;
+          this.profileProof={id:proof,at:now,text:b.text};
           return Response.json({ok:true,proof});
         }
       }
@@ -489,11 +492,34 @@ async function call(env, body) {
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }
+export const guardWarning='guard not confirmed: some isolates may serve the previous profile for up to 120 s';
+export const profileNotice=Symbol('profile save notice');
+// A partition may leave the DO alive. The next profile read from an
+// isolate that observed it must revoke the old proof before comparison.
+export const recoveringGuards=new WeakSet();
+async function boundedGuard(promise) {
+  let timer;
+  try {return await Promise.race([promise,new Promise(resolve=>{
+    timer=setTimeout(()=>resolve(null),1500);
+  })]);} finally {clearTimeout(timer);}
+}
 async function retireProfile(env) {
   if (!env.AUTH_GUARD) return;
-  const ack=await call(env,{op:'profile_retire'});
-  if (!ack?.ok) throw Error('Profile guard unavailable before write. Retry.');
-  return ack.writer;
+  const ack=await boundedGuard(call(env,{op:'profile_retire'}));
+  if(ack?.ok && ack.writer)return ack.writer;
+  recoveringGuards.add(env.AUTH_GUARD);
+}
+async function warnProfileSave(env) {
+  recoveringGuards.add(env.AUTH_GUARD);
+  if(env[profileNotice])env[profileNotice].warning=guardWarning;
+  else {
+    // Non-admin writes have no admin document to piggyback on.
+    console.warn(guardWarning);
+    await boundedGuard(evCall(env,{op:'add',events:[{
+      at:new Date().toISOString(),id:crypto.randomUUID(),text:guardWarning
+    }]}));
+  }
+  return {guardSaved:false,warning:guardWarning};
 }
 
 // The only profiles KV put, including raw Book publication and repair.
@@ -504,8 +530,11 @@ export async function putProfiles(env,text,options,canPublish) {
   if (canPublish && !canPublish()) throw Error('Profile publication fenced');
   const result=await raw.put('profiles',text,options);
   if (!env.AUTH_GUARD) return result;
-  const ack=await call(env,{op:'doc_put',name:'profiles',writer,text:typeof text==='string'?text:null});
-  return {guardSaved:ack?.ok===true,proof:ack?.ok===true?ack.proof:undefined};
+  // Never downgrade to a legacy, writer-less publication on lost ack.
+  // A live guard rejects the non-UUID sentinel and drops any old proof.
+  const ack=await boundedGuard(call(env,{op:'doc_put',name:'profiles',writer:writer||'retirement-missed',text:typeof text==='string'?text:null}));
+  if(!writer || ack?.ok!==true)return warnProfileSave(env);
+  return {guardSaved:true,proof:ack.proof};
 }
 
 const kvStore = (env) => ({
@@ -579,8 +608,13 @@ function view(env, raw, locked) {
         }
       };
       if (p === "delete") return async (k) => {
-        if (k==='profiles') await retireProfile(env);
+        const writer=k==='profiles' ? await retireProfile(env) : undefined;
         await t.delete(k);
+        if(k==='profiles'){
+          const ack=await boundedGuard(call(env,{op:'doc_put',name:k,gone:true,writer:writer||'retirement-missed'}));
+          if(!writer || !ack?.ok)return warnProfileSave(env);
+          return;
+        }
         if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, gone: true });
       };
       const v = t[p];

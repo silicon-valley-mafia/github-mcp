@@ -11,7 +11,7 @@ import {signingStatus} from './signing-key.js';
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock, withNamedLock, profileNotice } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, replayPolicy, publishing, bookBase } from './policy-writer.js';
 import { policyOn, followOn, policyPath, policyResponse, policyArchive, policyControl, policyRevision, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
@@ -535,7 +535,14 @@ async function suggestions(env) {
 // describes (this one KV write, as before); it is the receipt the event queue is filled from. saveState offers the
 // log to the queue after the doc is saved: in the background, never awaited, never throwing, no KV write
 // (admin-events-routes.js).
-async function saveState(env, s) { prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s); }
+async function saveState(env, s) {
+  const notice=env[profileNotice];
+  if(notice?.warning && !notice.logged){
+    logEvent(s,notice.warning);
+    notice.logged=true;
+  }
+  prunePending(s); await env.STATE.put("admin", JSON.stringify(s)); queueEvents(env, s);
+}
 // arch (optional): what goes to the event files instead of `what` - a typed summary, for lines that show text the owner typed
 function logEvent(s, what, arch) { const e = { at: new Date().toISOString(), what: scrubEvent(what).slice(0, 2000), id: newEventId() }; s.log = [e, ...(s.log || [])].slice(0, LOG_MAX); notePending(s, typeof arch === "string" ? { ...e, arch: scrubEvent(arch) } : e); }
 
@@ -770,7 +777,25 @@ export async function logLocked(env, text) {
   });
 }
 export async function handleAdmin(request, env, path, deps) {
-  try { return await dispatchAdmin(request,env,path,deps); }
+  try {
+    const notice={};
+    const scope=Object.create(env);
+    scope[profileNotice]=notice;
+    const response=await dispatchAdmin(request,scope,path,deps);
+    if(notice.warning && !notice.logged){
+      // Some routes (for example first-read seeding) have no admin put.
+      const events={};
+      logEvent(events,notice.warning);
+      queueEvents(scope,events);
+    }
+    if(!notice.warning || !response.headers.get('content-type')?.includes('application/json'))return response;
+    const body=await response.json();
+    body.warning=body.warning && body.warning!==notice.warning ? `${body.warning}; ${notice.warning}` : notice.warning;
+    if(path==='/admin/api/stop' && body.stopped)body.note=notice.warning;
+    const headers=new Headers(response.headers);
+    headers.delete('content-length');
+    return new Response(JSON.stringify(body),{status:response.status,headers});
+  }
   catch (error) {
     if (!(error instanceof AdminBodyError)) throw error;
     return error.message === 'too large' ? j({error:'admin body exceeds 2000000 bytes'},413) : j({error:'invalid JSON object'},400);

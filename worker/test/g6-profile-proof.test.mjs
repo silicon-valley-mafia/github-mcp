@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker,{_resetMemory,AuthGuard} from '../src/index.js';
-import {wrapState,DOC_FRESH_MS} from '../src/auth-guard.js';
+import {wrapState,DOC_FRESH_MS,guardWarning,putProfiles} from '../src/auth-guard.js';
 import {keyId,loadProfilesForCall,saveProfiles} from '../src/profiles.js';
 import {ProfilePending} from '../src/hot-reads.js';
 import {readOwner} from '../src/read-flight.js';
@@ -65,19 +65,68 @@ for(const lost of [false,true])test(`Book publication retires the classic proof 
   kv.put=(k,v)=>{events.push('kv');return put(k,v)};
   f.policy.updated_at=new Date(Date.now()).toISOString();
   f.policy.connections[f.id].enabled=false;
-  assert.equal((await book.commit(seed.digest,JSON.stringify(f.policy),'connection')).published,true);
-  assert.deepEqual(events,['profile_retire','kv','doc_put']);
+  const saved=await book.commit(seed.digest,JSON.stringify(f.policy),'connection');
+  assert.equal(saved.published,true);
+  assert.equal(saved.guardWarning,lost?guardWarning:undefined);
+  assert.deepEqual(events,['profile_retire','kv','doc_put',...(lost?['ev']:[])]);
   const before=f.reads;
   assert.equal((await f.read()).connections[f.id].enabled,false);
   assert.equal(f.reads,before+1);
 });
 
-test('unlocked save cannot mutate KV without retirement acknowledgement',async t=>{
-  const f=await setup(t),before=f.kv;
-  f.env.AUTH_GUARD.get=()=>{throw Error('offline')};
+test('lost retirement still puts once, attempts publication and fences the surviving guard',async t=>{
+  const f=await setup(t),calls=[];
+  const get=f.env.AUTH_GUARD.get;
+  f.env.AUTH_GUARD.get=()=>({fetch:(u,init)=>{
+    const b=JSON.parse(init.body);
+    calls.push(b.op);
+    if(b.op==='profile_retire')throw Error('offline');
+    if(b.op==='ev')assert.equal(b.args.events[0].text,guardWarning);
+    return get().fetch(u,init);
+  }});
+  const put=f.env.__rawState.put;
+  f.env.__rawState.put=(k,v)=>{calls.push('kv');return put(k,v)};
   f.policy.connections[f.id].enabled=false;
-  await assert.rejects(saveProfiles(f.env,f.policy),/guard unavailable/);
-  assert.equal(f.kv,before);
+  assert.equal((await saveProfiles(f.env,f.policy)).warning,guardWarning);
+  assert.equal(JSON.parse(f.kv).connections[f.id].enabled,false);
+  assert.deepEqual(calls,['profile_retire','kv','doc_put','ev']);
+  f.advance(5000);
+  assert.equal((await f.read()).connections[f.id].enabled,false);
+  assert.equal(f.reads,2);
+  await assert.rejects(putProfiles(f.env,'unsafe',undefined,()=>false),/fenced/);
+  assert.equal(calls.filter(op=>op==='kv').length,1);
+});
+
+test('first recovery contact revokes a surviving proof and rotates the writer; restart cannot restore it',async t=>{
+  const f=await setup(t);
+  const {writer}=await (await f.rpc({op:'profile_retire'})).json();
+  const {proof}=await (await f.rpc({op:'doc_put',name:'profiles',writer,text:f.kv})).json();
+  const check={op:'doc_get',name:'profiles',hot:true,ifProfile:proof};
+  assert.equal((await f.rpc(check)).status,204);
+  const get=f.env.AUTH_GUARD.get;
+  f.env.AUTH_GUARD.get=()=>{throw Error('offline')};
+  f.policy.updated_at=new Date(Date.now()).toISOString();
+  f.policy.connections[f.id].enabled=false;
+  await putProfiles(f.env,JSON.stringify(f.policy));
+  assert.equal((await f.read()).connections[f.id].enabled,false);
+  f.env.AUTH_GUARD.get=get;
+  assert.equal((await f.read()).connections[f.id].enabled,false);
+  assert.equal(f.reads,3);
+  assert.equal((await f.rpc(check)).status,200);
+  assert.equal((await (await f.rpc({op:'doc_put',name:'profiles',writer,text:'late'})).json()).ok,false);
+  const renewed=await (await f.publish()).json();
+  f.restart();
+  assert.equal((await f.rpc({...check,ifProfile:renewed.proof})).status,200);
+});
+
+test('a late match never extends the guard publication beyond 120 seconds',async t=>{
+  const f=await setup(t);
+  f.advance(DOC_FRESH_MS-5001);
+  await f.read();
+  assert.equal(f.reads,1);
+  f.advance(1);
+  await f.read();
+  assert.equal(f.reads,2);
 });
 
 test('exact guard proof coalesces 50 expired reads without KV and cannot extend the 120 s guard window',async t=>{
@@ -131,7 +180,7 @@ test('a late exact match cannot overwrite a concurrent local save',async t=>{
 
 test('missing ID joining a conditional refill still gets a real lookup',async t=>{
   const f=await setup(t);
-  f.kv=JSON.stringify({...f.policy,updated_at:new Date().toISOString(),
+  f.kv=JSON.stringify({...f.policy,updated_at:new Date(Date.now()).toISOString(),
     connections:{...f.policy.connections,new:{enabled:false}}});
   const [,other]=await Promise.all([f.read(),f.read('new')]);
   assert.equal(other.connections.new.enabled,false);
@@ -141,7 +190,7 @@ test('missing ID joining a conditional refill still gets a real lookup',async t=
 test('outage after a proof reads fresh KV, never caches fallback or rolls back its floor',async t=>{
   const f=await setup(t),old=f.kv;
   f.intercept=()=>new Response(null,{status:503});
-  f.policy.updated_at=new Date().toISOString();
+  f.policy.updated_at=new Date(Date.now()).toISOString();
   f.policy.connections[f.id].enabled=false;
   f.kv=JSON.stringify(f.policy);
   assert.equal((await f.read()).connections[f.id].enabled,false);
@@ -165,7 +214,7 @@ test('restart, missing proof and attempted spoofing cannot validate cache',async
 
 test('a higher guard revision still fences KV after a failed mismatch read',async t=>{
   const f=await setup(t);
-  f.policy.updated_at=new Date().toISOString();
+  f.policy.updated_at=new Date(Date.now()).toISOString();
   f.policy.connections[f.id].enabled=false;
   await f.publish();
   f.kvError=true;
@@ -179,7 +228,7 @@ test('a higher guard revision still fences KV after a failed mismatch read',asyn
 
 test('oversized marker is never a proof; lagging KV gets retryable 503',async t=>{
   const f=await setup(t);
-  f.policy.updated_at=new Date().toISOString();
+  f.policy.updated_at=new Date(Date.now()).toISOString();
   f.policy.connections[f.id].enabled=false;
   f.policy.history={hidden:'x'.repeat(1500001)};
   await f.publish();
@@ -197,7 +246,7 @@ test('oversized marker is never a proof; lagging KV gets retryable 503',async t=
 test('writer lock retires fast validation even if its later guard publication fails',async t=>{
   const f=await setup(t);
   const {token}=await (await f.rpc({op:'lock',name:'state'})).json();
-  f.policy.updated_at=new Date().toISOString();
+  f.policy.updated_at=new Date(Date.now()).toISOString();
   f.policy.connections[f.id].enabled=false;
   f.kv=JSON.stringify(f.policy);
   await f.rpc({op:'unlock',name:'state',token});
