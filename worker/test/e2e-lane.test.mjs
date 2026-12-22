@@ -142,6 +142,76 @@ function simulate(options={}){
   },(label,name)=>log.push(name?`${label}:${name}`:label),s=>masks.push(s));
   return {log,calls,masks,call:(name,args)=>route(config.WORKER_URL+'/mcp',params(name,args))};
 }
+function readiness(answers,side=true,probeMs=0) {
+  const notes=[],log=[],waits=[],routes=[];
+  let now=0;
+  const route=harness(config,async(url,init)=>{
+    if(url.endsWith('/health'))return Response.json({...registration,side});
+    if(url.endsWith('/status')){
+      assert.equal(init.redirect,'error');
+      now+=probeMs;
+      const answer=answers.shift();
+      if(answer instanceof Error)throw answer;
+      return answer;
+    }
+    routes.push(url.startsWith(origin)?'side':'worker');
+    return Response.json({jsonrpc:'2.0',id:1,result:{content:[]}});
+  },label=>log.push(label),()=>{},{
+    note:text=>notes.push(text),now:()=>now,
+    sleep:async ms=>{waits.push(ms);now+=ms}
+  });
+  return {notes,log,waits,routes,async run(){
+    for(let i=0;i<3;i++)await route(config.WORKER_URL+'/mcp',params('get_issue'));
+  }};
+}
+
+test('side readiness survives three transient failures without another Worker discovery or replay',async()=>{
+  const error=Object.assign(Error(origin+config.E2E_TUNNEL_KEY),{cause:{code:'ENOTFOUND'}});
+  const f=readiness([error,new Response(origin,{status:530}),new Response(null,{status:502}),
+    Response.json({run_id:'42'})]);
+  await f.run();
+  assert.deepEqual(f.routes,['worker','side','side']);
+  assert.deepEqual(f.waits,[1000,2000,4000]);
+  assert.equal(f.log.filter(v=>v==='discovery').length,1);
+  assert.equal(f.log.filter(v=>v==='probe').length,4);
+  assert.deepEqual(f.notes,['side run 42 probe 1: DNS','side run 42 probe 2: HTTP 530',
+    'side run 42 probe 3: HTTP 502','side run 42 probe 4: HTTP 200 ready']);
+});
+
+test('readiness never retries auth, wrong identity, malformed success or non-side failures',async()=>{
+  for(const [response,reason,side] of [
+    [new Response(null,{status:401}),'HTTP 401',true],
+    [new Response(null,{status:403}),'HTTP 403',true],
+    [Response.json({run_id:'9'}),'HTTP 200 wrong run',true],
+    [new Response('invalid'),'HTTP 200 invalid reply',true],
+    [new Response(null,{status:503}),'HTTP 503',false]
+  ]){
+    const f=readiness([response],side);
+    await f.run();
+    assert.deepEqual(f.waits,[]);
+    assert.deepEqual(f.routes,['worker','worker','worker']);
+    assert.deepEqual(f.notes,[`${side?'side':'primary'} run 42 probe 1: ${reason}`]);
+  }
+});
+
+test('persistent side failure has a finite probe budget and never logs raw errors',async()=>{
+  const f=readiness(Array.from({length:8},()=>Object.assign(Error(origin),{cause:{code:config.MCP_KEY}})));
+  await f.run();
+  assert.equal(f.notes.length,8);
+  assert.ok(f.notes.every(x=>x.endsWith(': transport')));
+  assert.equal(f.waits.reduce((sum,n)=>sum+n,0),27000);
+  assert.deepEqual(f.routes,['worker','worker','worker']);
+  assert.equal(f.log.filter(v=>v==='fallback').length,1);
+});
+
+test('slow timeouts use the same readiness deadline instead of stacking eight timeouts',async()=>{
+  const f=readiness(Array.from({length:8},()=>new DOMException('fixture','TimeoutError')),true,8000);
+  await f.run();
+  assert.deepEqual(f.waits,[1000,2000]);
+  assert.deepEqual(f.notes,[1,2,3].map(n=>`side run 42 probe ${n}: timeout`));
+  assert.deepEqual(f.routes,['worker','worker','worker']);
+});
+
 test('one discovery, no dropped calls, authenticated direct requests and pinned Worker probes',async()=>{
   const f=simulate();
   await f.call('get_user');

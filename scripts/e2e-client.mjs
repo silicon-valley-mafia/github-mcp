@@ -29,7 +29,7 @@ if(command==='report'){
   // stderr is an Actions command channel even when smoke uses stdout for IPC.
   const route=harness(env,globalThis.fetch,record,value=>{
     if(env.GITHUB_ACTIONS==='true')process.stderr.write(`::add-mask::${value}\n`);
-  });
+  },{note:message=>process.stderr.write(`E2E ${message}\n`)});
   if(command==='smoke'){
     // One long-lived client: share discovery across shell command substitutions.
     for await(const line of createInterface({input:process.stdin})){
