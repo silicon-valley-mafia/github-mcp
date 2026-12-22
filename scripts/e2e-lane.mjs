@@ -32,7 +32,7 @@ export function harness(env,send,record,mask=()=>{},{
     fallback=true;
     current=null;
   }
-  async function discover(reason,prior){
+  async function discover(reason){
     try {
       if(!env.E2E_TUNNEL_KEY || !env.MCP_KEY || new URL(base).protocol!=='https:')return disable();
       record('discovery',undefined,reason);
@@ -50,14 +50,9 @@ export function harness(env,send,record,mask=()=>{},{
       // Edge registration can precede DNS propagation for a new side origin.
       // Retry only transient readiness failures, never auth or a run mismatch.
       const side=d.side===true;
-      // Only after a matching MCP error envelope on a working side connection.
-      // The Worker just rechecked Stop, policy and the run-bound private open.
-      // Never reuse discovery itself, or slide the original status deadline.
-      if(reason==='tool-error' && side && prior?.side && prior.run===d.run &&
-          prior.origin===d.origin && now()>=prior.verified && now()-prior.verified<30000){
-        current={...prior,used:0};
-        return;
-      }
+      // A refused or lost listener gets one policy recheck, not another
+      // direct attempt. Do not spend the readiness budget on a dead route.
+      if(reason==='http-error'||reason==='transport-error')return disable();
       // Reuse a working lookup on the next policy checkpoint, never across
       // runner changes or a newly assigned side hostname.
       let direct=side && resolvedOrigin?.origin===d.origin && resolvedOrigin.run===d.run
@@ -89,7 +84,7 @@ export function harness(env,send,record,mask=()=>{},{
             try {body=await probe.json()} catch {note(label+status+' invalid reply');return disable()}
             if(String(body?.run_id)!==d.run){note(label+status+' wrong run');return disable()}
             note(label+status+' ready');
-            current={origin:d.origin,headers,used:0,send:direct,run:d.run,side,verified:now()};
+            current={origin:d.origin,headers,used:0,send:direct};
             resolvedOrigin=direct===send?undefined:{origin:d.origin,run:d.run,send:direct};
             return;
           }
@@ -102,10 +97,9 @@ export function harness(env,send,record,mask=()=>{},{
       }
     }catch{disable()}
   }
-  function refresh(reason,prior){
-    const same=prior===current;
+  function refresh(reason){
     current=null;
-    if(!fallback)pending??=discover(reason,same?prior:null).finally(()=>{pending=null});
+    if(!fallback)pending??=discover(reason).finally(()=>{pending=null});
     return pending;
   }
   function eligible(body){
@@ -152,16 +146,17 @@ export function harness(env,send,record,mask=()=>{},{
         'mcp-protocol-version':'2025-06-18'}),body:init.body,signal:init.signal,redirect:'manual'});
       if(res.ok){
         const reply=pickMessage(await res.clone().text(),res.headers.get('content-type'),msg.id);
-        if(reply && !reply.error && !reply.result?.isError)return res;
-        // A tool-level refusal may itself be the expected test result.
-        await refresh(reply?'tool-error':'invalid-reply',target);
-        if(!fallback && reply)return res;
+        // A matching MCP error is a completed read, not a lost listener.
+        // It still consumes one of the 50 calls. Never replay it.
+        if(reply)return res;
       }else{
-        await refresh('http-error');
-        if([401,403,429,523,530].includes(res.status) || res.status>=500 || res.status<400)disable();
+        if([401,403,410,502,503,504,520,521,522,523,524,525,526,530].includes(res.status)){
+          if(current===target)await refresh('http-error');
+          disable();
+        }else if(res.status===429 || res.status>=500 || res.status<400)disable();
       }
     }catch{
-      await refresh('transport-error');
+      if(current===target)await refresh('transport-error');
       disable();
     }
     try{await res?.body?.cancel()}catch{}
@@ -196,7 +191,7 @@ export function totals(lines,limit){
   const counts=keys=>keys.map(k=>`${k}=${count('reason:'+k)}`).join(', ');
   const reasons=lines.some(k=>k.startsWith('reason:')) ?
     `\nWorker routing: ${counts(['protocol','wrapper','git','restricted','pinned','first','sample','unavailable','replay','worker-mode'])}.`+
-    `\nDiscovery: ${counts(['initial','checkpoint','tool-error','invalid-reply','http-error','transport-error'])}; audit=${count('audit')}.` : '';
+    `\nDiscovery: ${counts(['initial','checkpoint','http-error','transport-error'])}; audit=${count('audit')}.` : '';
   return {over,text:`E2E calls: Worker ${worker}, tunnel ${tunnel}; Worker requests ${requests} (budget ${limit}); tunnel probes ${count('probe')}.`+
     (count('fallback')?' Tunnel unavailable: Worker fallback.':'')+(over?' Worker budget exceeded.':'')+reasons};
 }
