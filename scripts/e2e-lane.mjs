@@ -25,7 +25,8 @@ export function harness(env,send,record,mask=()=>{}){
       if(!env.E2E_TUNNEL_KEY || !env.MCP_KEY || new URL(base).protocol!=='https:')return disable();
       record('discovery');
       const reply=await send(base+'/health',{headers:{...auth,'x-e2e-discovery':'1'},
-        signal:AbortSignal.timeout(8000),redirect:'error'});
+        // A private runner may need to start its separate read endpoint.
+        signal:AbortSignal.timeout(40000),redirect:'error'});
       if(!reply.ok)return disable();
       const d=await reply.json();
       if(d.available!==true || typeof d.origin!=='string' ||
@@ -34,8 +35,19 @@ export function harness(env,send,record,mask=()=>{}){
       mask(d.origin);
       mask(new URL(d.origin).hostname);
       const headers={'x-e2e-tunnel-key':env.E2E_TUNNEL_KEY,'x-mcp-test':'1'};
-      record('probe');
-      const probe=await send(d.origin+'/status',{headers,redirect:'error',signal:AbortSignal.timeout(8000)});
+      // Edge registration can precede DNS propagation for a new side origin.
+      // Retry only transient readiness failures, never auth or a run mismatch.
+      let probe;
+      for(let attempt=0;;attempt++){
+        record('probe');
+        try {
+          probe=await send(d.origin+'/status',{headers,redirect:'error',signal:AbortSignal.timeout(8000)});
+          if(![502,503,530].includes(probe.status))break;
+          await probe.body?.cancel();
+        } catch { /* DNS or transport not ready */ }
+        if(d.side!==true || attempt>=2)return disable();
+        await new Promise(resolve=>setTimeout(resolve,1000));
+      }
       if(!probe.ok || String((await probe.json()).run_id)!==d.run)return disable();
       current={origin:d.origin,headers,used:0};
     }catch{disable()}
