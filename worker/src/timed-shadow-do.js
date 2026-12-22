@@ -20,6 +20,7 @@
 // rows of loaded grants, and the ONE receipt of the request id. History is never loaded.
 // A replay (the request id already has a receipt) is answered READ-ONLY. Every other command also compacts at most
 // COMPACT_BATCH expired receipts (oldest first, via the index) into tombstones, keeping receipts of active grants.
+import { createHmac } from "node:crypto";
 import { applyTimed, loadState, admit, activeGrantOf, emptyState, timedDecision, resolveLimits, LIMIT_CEILINGS, permissionKey, fingerprint } from "./timed-access.js";
 import { reconcileOutcome } from "./timed-reconcile.js";
 import { translateRow, inheritsTier, retierProfile, CLASSIC_TIERS as TIERS_OK } from "./timed-classic.js";
@@ -64,7 +65,7 @@ export const SNAP_MARK = "gate_snap"; // third review 5a: {snap, at} = the newes
 export const STOP_MARK = "stop"; // 3d: the classic Stop the shadow gate mirrors {stop_at, state stopped|resumed|gap, epoch, at}
 const MIRROR_KINDS = ["stop", "resume", "reset", "delete", "gate"]; // sync-table key: the shared default tier's OWN snapshot version (fix 1 item 1)
 const ISO = (s) => typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(Date.parse(s)).toISOString() === s;
-const DIGEST = /^[0-9a-f]{32}$/; // fix 2: exactly what fingerprint() emits
+const DIGEST = /^[0-9a-f]{32}$/; // non-authoritative sync checksum, never a grant or request binding
 export const SEED_OUTCOMES = Object.freeze(["seeded", "in_sync", "updated", "fenced", "stale_snapshot", "ambiguous", "unsynchronized"]);
 const DAY_MS = 86400000;
 const isVersion = (v) => Number.isSafeInteger(v) && v >= 1;
@@ -107,9 +108,10 @@ export const changeKey = (connection_id) => "chg:" + connection_id;
 // 3f-4 (finding 3): the ONE at-issuance integrity check of a stored grant, shared by read() and #compare: at its own
 // start instant, with this row's versions and the STORED gate epoch, it must be a fully valid elevation (identity,
 // versions, interval, liveness at issuance, canonical patch, terms hash). -> "active" or the reason it is not.
-export function grantIntegrity(state, row, g, connection_id) {
+const onFault = kind => console.warn("timed shadow decision failed", kind);
+export function grantIntegrity(state, row, g, connection_id, sign) {
   return timedDecision({ ...row.profile, enabled: true }, g, {
-    now: Date.parse(g.start_at), connection_id, generation: row.generation, policy_rev: row.policy_rev,
+    now: Date.parse(g.start_at), connection_id, generation: row.generation, policy_rev: row.policy_rev, sign, onFault,
     stop_epoch: state.stop_epoch, stop_active: false, feature_enabled: true, // fix 3: the STORED gate epoch
   }).reason;
 }
@@ -149,6 +151,11 @@ export const SQL = Object.freeze({
   grantsActive: "SELECT id, connection_id, state, body FROM grants WHERE state = ? ORDER BY due_ms",
   grantsActiveFor: "SELECT id, connection_id, state, body FROM grants WHERE connection_id = ? AND state = ?",
   expiredReceipts: "SELECT id, at_ms, protected, grant_id, body FROM receipts WHERE protected = 0 AND tombstone = 0 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  oldTombstones: "SELECT id, at_ms, body FROM receipts WHERE protected = 0 AND tombstone = 1 AND at_ms < ? ORDER BY at_ms LIMIT ?",
+  createSpent: "CREATE TABLE IF NOT EXISTS spent (id TEXT PRIMARY KEY) WITHOUT ROWID",
+  markSpent: "INSERT OR IGNORE INTO spent (id) VALUES (?)",
+  isSpent: "SELECT id FROM spent WHERE id = ?",
+  dropReceipt: "DELETE FROM receipts WHERE id = ? AND protected = 0 AND tombstone = 1",
   upsertKV: (t) => `INSERT INTO ${t} (id, body) VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET body = excluded.body`,
   upsertGrant: "INSERT INTO grants (id, connection_id, state, due_ms, body) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET connection_id = excluded.connection_id, state = excluded.state, due_ms = excluded.due_ms, body = excluded.body",
   upsertReceipt: "INSERT INTO receipts (id, at_ms, tombstone, protected, grant_id, body) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET at_ms = excluded.at_ms, tombstone = excluded.tombstone, protected = excluded.protected, grant_id = excluded.grant_id, body = excluded.body",
@@ -170,6 +177,7 @@ export const SQL = Object.freeze({
   countRows: "SELECT COUNT(*) AS n FROM rows", // 3e: admin status (one number)
 });
 export const ALL_STATEMENTS = Object.freeze([
+  SQL.oldTombstones, SQL.createSpent, SQL.markSpent, SQL.isSpent, SQL.dropReceipt, SQL.anyRow("spent"),
   ...["rows", "epochs", "events", ...SEED_KV].map(SQL.createKV), ...SEED_KV.flatMap((t) => [SQL.byId(t), SQL.upsertKV(t), SQL.anyRow(t)]),
   SQL.byId("seeds"), SQL.anyRow("seeds"), SQL.createSeeds, SQL.indexSeeds, SQL.upsertSeed, SQL.expiredSeeds, SQL.oldSeedTombstones, SQL.deleteSeed, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
   SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
@@ -208,11 +216,22 @@ export function mirrorRid(o) {
 export class TimedShadowCore {
   // ctx.storage.sql + ctx.storage.transactionSync (Cloudflare SQLite DO API). opts.now / opts.limits are for tests
   // and the later binding; the clock is read once per command and handed to the pure reducer.
+  #sign;
+  #historyDays;
+  #spent(id) { return typeof id === "string" && this.#rows(SQL.isSpent,id).length !== 0; }
   constructor(ctx, env, opts = {}) {
     this.storage = ctx.storage;
     this.sql = ctx.storage.sql;
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
-    this.limits = opts.limits;
+    this.limits = {...opts.limits};
+    const secret=env?.TIMED_FINGERPRINT_KEY;
+    if (typeof secret === "string" && secret.trim().length>=32) {
+      this.#sign = text => createHmac("sha256",secret).update(text).digest("hex");
+    }
+    const days=Number(env?.TIMED_HISTORY_DAYS);
+    if(Number.isInteger(days) && days>=1 && days<=LIMIT_CEILINGS.HISTORY_DAYS_CEILING)this.limits.history_days=days;
+    this.#historyDays=resolveLimits(this.limits).history_days;
+    this.sql.exec(SQL.createSpent);
     for (const t of ["rows", "epochs", "events", ...SEED_KV, OBSERVE_TABLE]) this.sql.exec(SQL.createKV(t));
     this.observeDropped = 0; // 3f-1: observations dropped without a write (refused shape, daily budget); added to the stored count by the next write
     for (const q of [SQL.createSeeds, SQL.indexSeeds, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn, SQL.indexReceipts, SQL.indexReceiptGrant, SQL.createReleases]) this.sql.exec(q);
@@ -242,12 +261,12 @@ export class TimedShadowCore {
     const gates = this.#rows(SQL.gate);
     if (gates.length === 0) {
       // fresh only when EVERY table is empty (an events-only or rows-only database is damaged, never re-initialised)
-      for (const t of ["rows", "grants", "receipts", "events", "releases", ...SEED_TABLES]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
+      for (const t of ["rows", "grants", "receipts", "spent", "events", "releases", ...SEED_TABLES]) if (this.#rows(SQL.anyRow(t)).length) throw new Corrupt("no_gate");
       return { raw: emptyState(), bodies, fresh: true };
     }
     if (gates.length !== 1 || gates[0].id !== GATE) throw new Corrupt("bad_gate");
     const gate = this.#parse(gates[0].body);
-    if (!isObj(gate) || ["rows", "grants", "receipts"].some((k) => own(gate, k))) throw new Corrupt("bad_gate");
+    if (!isObj(gate) || ["rows", "grants", "receipts", "spent_ids"].some((k) => own(gate, k))) throw new Corrupt("bad_gate");
     // the SHARED active list is validated whole (types, uniqueness, ceiling) before any per-connection slicing
     const ids = gate.active_ids;
     if (!Number.isSafeInteger(gate.seq) || gate.seq < 0) throw new Corrupt("bad_gate");
@@ -375,12 +394,22 @@ export class TimedShadowCore {
     return n;
   }
 
-  // Only from a non-replay transaction. Never touch command tombstones:
-  // request IDs remain spent forever, even after the grant body is gone.
+  // Only from a non-replay transaction. Keep a key-only uniqueness index:
+  // legacy opaque IDs have no verifiable age and must never run again.
   #trimHistory(state, now) {
     this.sql.exec(SQL.trimEvents, COMPACT_BATCH, EVENT_HISTORY);
     // Reuse (state,due_ms) for ended rows. Backfill old NULLs incrementally.
-    const cutoff = now - LIMIT_CEILINGS.RECEIPT_DAYS_CEILING * DAY_MS;
+    const cutoff = now - this.#historyDays * DAY_MS;
+    const tombCutoff = cutoff - resolveLimits(this.limits).receipt_days * DAY_MS;
+    for (const r of this.#rows(SQL.oldTombstones,tombCutoff,COMPACT_BATCH)) {
+      let rec;
+      try { rec=JSON.parse(r.body); } catch { continue; }
+      if (rec?.tombstone!==true || !ISO(rec.at) || Date.parse(rec.at)!==r.at_ms ||
+          r.at_ms>=tombCutoff || !/^(?:[0-9a-f]{32}|h1:[0-9a-f]{64})$/.test(rec.fp) ||
+          Object.keys(rec).sort().join(",")!=="at,fp,tombstone") continue;
+      this.sql.exec(SQL.markSpent,r.id);
+      this.sql.exec(SQL.dropReceipt,r.id);
+    }
     const batch = this.#rows(SQL.legacyEnded, COMPACT_BATCH);
     if (batch.length < COMPACT_BATCH) batch.push(...this.#rows(SQL.oldEnded, cutoff, COMPACT_BATCH - batch.length));
     const active = new Set(state.active_ids);
@@ -555,6 +584,7 @@ export class TimedShadowCore {
       try {
         this.storage.transactionSync(() => {
           const L = this.#load({ rowIds: [], grants: "all", receiptId: a.request_id });
+          if (this.#spent(a.request_id)) { out=no("request_expired"); return; }
           if (L.fresh || !this.#seeded()) { out = no("not_seeded"); return; } // not seeded: nothing is written, seed first
           if (!loadState(L.raw).ok) throw new Corrupt("corrupt_state");
           if (this.#rows(SQL.byId("seeds"), a.request_id).length) { out = no("request_id_reused"); return; }
@@ -562,11 +592,13 @@ export class TimedShadowCore {
             const rec = L.raw.receipts[a.request_id];
             const born = isObj(rec) ? Date.parse(rec.at) : NaN;
             if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
-            else if (!isObj(rec.receipt) || rec.receipt.action !== type) out = no("request_id_reused");
+            else if (!isObj(rec.receipt) || rec.receipt.action !== type ||
+                ((this.#sign || rec.fp.startsWith("h1:")) && rec.fp!==fingerprint(a,this.#sign,"feature"))) out = no("request_id_reused");
             else out = { ok: rec.receipt.ok === true, shadow_only: true, replay: true, receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
             return;
           }
-          const r = applyTimed(L.raw, a.enabled ? { type, request_id: a.request_id, expected_epoch: L.raw.stop_epoch, actor_ref: "admin" } : { type, request_id: a.request_id, actor_ref: "admin" }, { now, limits: this.limits });
+          const r = applyTimed(L.raw, a.enabled ? { type, request_id: a.request_id, expected_epoch: L.raw.stop_epoch, actor_ref: "admin" } : { type, request_id: a.request_id, actor_ref: "admin" }, { now, limits: this.limits, sign:this.#sign, indexedHistory:true });
+          if(this.#sign && r.state.receipts[a.request_id])r.state.receipts[a.request_id].fp=fingerprint(a,this.#sign,"feature");
           if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
           if (!loadState(r.state).ok) throw new Corrupt("feature_integrity");
           let compacted = this.#release(r.state, now);
@@ -625,6 +657,7 @@ export class TimedShadowCore {
         const replay = typeof a.request_id === "string" && L.bodies.receipts.has(a.request_id);
         const no = (c) => { out = { ok: false, shadow_only: true, receipt: { ok: false, code: c }, events: 0, compacted: 0 }; };
         // fix 1 item 4: ONE request-id namespace - an id used by a seed is never accepted by a command (zero writes)
+        if (this.#spent(a.request_id)) return no("request_expired");
         if (!replay && typeof a.request_id === "string" && this.#rows(SQL.byId("seeds"), a.request_id).length) return no("request_id_reused");
         // review of 3e: commands of the admin grants route (request ids "admin:...")
         const adminGrant = typeof a.request_id === "string" && a.request_id.startsWith("admin:") && ["start", "extend", "end"].includes(a.type);
@@ -642,7 +675,7 @@ export class TimedShadowCore {
             if (adminGrant && validClock(now)) {
               const at = new Date(now).toISOString();
               const receipt = { ok: false, action: a.type, request_id: a.request_id, at, code: why, error: "" };
-              Object.defineProperty(L.raw.receipts, a.request_id, { value: { fp: fingerprint(action), at, receipt }, writable: true, enumerable: true, configurable: true });
+              Object.defineProperty(L.raw.receipts, a.request_id, { value: { fp: fingerprint(action,this.#sign), at, receipt }, writable: true, enumerable: true, configurable: true });
               if (!loadState(L.raw).ok) throw new Corrupt("refusal_integrity");
               this.#persist(L.bodies, L.raw, []);
               out = { ok: false, shadow_only: true, receipt: JSON.parse(JSON.stringify(receipt)), events: 0, compacted: 0 };
@@ -651,7 +684,7 @@ export class TimedShadowCore {
             return no(why);
           }
         }
-        const r = applyTimed(L.raw, action, { now, limits: this.limits });
+        const r = applyTimed(L.raw, action, { now, limits: this.limits, sign:this.#sign, indexedHistory:true });
         if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
         let compacted = 0;
         if (!replay) { // a replay is answered READ-ONLY
@@ -714,7 +747,7 @@ export class TimedShadowCore {
     }
     if (new Set(ids).size !== ids.length) return refuse("duplicate_id");
     let fp;
-    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows, ...(a.source_at === undefined ? {} : { source_at: a.source_at }) }); } catch { return refuse("bad_rows"); }
+    try { fp = fingerprint({ snapshot_at: a.snapshot_at, default_tier: a.default_tier, rows: a.rows, ...(a.source_at === undefined ? {} : { source_at: a.source_at }) },this.#sign,"seed"); } catch { return refuse("bad_rows"); }
     let out;
     try {
       this.storage.transactionSync(() => {
@@ -739,7 +772,7 @@ export class TimedShadowCore {
         // 3d (tombstone cap): a NEW seed older than the window is refused - so a dropped tombstone's input can never run
         if (!(snapMs >= now - resolveLimits(this.limits).receipt_days * DAY_MS)) { out = refuse("snapshot_expired"); return; }
         // one request-id namespace: a command's id is never accepted by a seed
-        if (this.#rows(SQL.byId("receipts"), a.request_id).length) { out = refuse("request_id_reused"); return; }
+        if (this.#spent(a.request_id) || this.#rows(SQL.byId("receipts"), a.request_id).length) { out = refuse("request_id_reused"); return; }
         const results = {}, events = [], syncWrites = [];
         const at = new Date(now).toISOString();
         const counted = () => { const c = {}; for (const v of Object.values(results)) c[v] = (c[v] || 0) + 1; return c; };
@@ -837,11 +870,11 @@ export class TimedShadowCore {
         const fencedIds = raw.active_ids.filter((gid) => fenced.has(raw.grants[gid].connection_id));
         const hidden = {}, shown = {};
         for (const [gid, g] of Object.entries(raw.grants)) (g.state === "active" && !fencedIds.includes(gid) ? hidden : shown)[gid] = g;
-        const rc1 = applyTimed({ ...raw, grants: shown, active_ids: fencedIds }, { type: "reconcile" }, { now, limits: { ...(this.limits || {}), reconcile_batch: LIMIT_CEILINGS.RECONCILE_BATCH_CEILING } });
+        const rc1 = applyTimed({ ...raw, grants: shown, active_ids: fencedIds }, { type: "reconcile" }, { now, indexedHistory:true, sign:this.#sign, limits: { ...(this.limits || {}), reconcile_batch: LIMIT_CEILINGS.RECONCILE_BATCH_CEILING } });
         if (!rc1.receipt || rc1.receipt.ok !== true) throw new Corrupt(rc1.receipt && rc1.receipt.code === "corrupt_state" ? "corrupt_state" : "seed_rejected");
         const left = new Set(rc1.state.active_ids);
         const rcIn = { ...rc1.state, grants: { ...rc1.state.grants, ...hidden }, active_ids: raw.active_ids.filter((gid) => !fencedIds.includes(gid) || left.has(gid)) };
-        const rc2 = applyTimed(rcIn, { type: "reconcile" }, { now, limits: this.limits });
+        const rc2 = applyTimed(rcIn, { type: "reconcile" }, { now, limits: this.limits, sign:this.#sign, indexedHistory:true });
         if (!rc2.receipt || rc2.receipt.ok !== true) throw new Corrupt(rc2.receipt && rc2.receipt.code === "corrupt_state" ? "corrupt_state" : "seed_rejected");
         const rc = { state: rc2.state, events: [...rc1.events, ...rc2.events], receipt: { ok: true, settled: [...(rc1.receipt.settled || []), ...(rc2.receipt.settled || [])] } };
         for (const gid of rc.state.active_ids) if (fenced.has(rc.state.grants[gid].connection_id)) throw new Corrupt("fence_incomplete");
@@ -884,6 +917,7 @@ export class TimedShadowCore {
       this.storage.transactionSync(() => {
         const id = o.id;
         let L = this.#load({ rowIds: id ? [id] : [], grants: "all", receiptId: a.request_id });
+        if (this.#spent(a.request_id)) { out=no("request_expired"); return; }
         if (L.fresh) { out = no("not_seeded"); return; } // nothing mirrored yet: a later seed starts from classic
         if (o.kind === "gate") { // gap recovery ends single grants: their rows are needed (bounded by the active ceiling)
           const conns = [...new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id))];
@@ -901,13 +935,14 @@ export class TimedShadowCore {
           const rec = raw.receipts[a.request_id];
           const born = isObj(rec) ? Date.parse(rec.at) : NaN;
           if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
-          else if (!isObj(rec.receipt) || (o.kind === "gate" ? !["stop", "resume"].includes(rec.receipt.action) : rec.receipt.action !== o.kind)) out = no("receipt_mismatch");
+          else if (!isObj(rec.receipt) || ((this.#sign || rec.fp.startsWith("h1:")) && rec.fp!==fingerprint(o,this.#sign,"mirror")) ||
+              (o.kind === "gate" ? !["stop", "resume"].includes(rec.receipt.action) : rec.receipt.action !== o.kind)) out = no("receipt_mismatch");
           else out = { ok: rec.receipt.ok === true, shadow_only: true, mirror: "replay", receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
           return;
         }
         // the same reset (connection, instant) already recorded with the OTHER live flag: a different request under the
         // same observation - refused, never replayed and never applied a second time
-        if (o.kind === "reset" && this.#rows(SQL.byId("receipts"), mirrorRid({ ...o, live: !o.live })).length) { out = no("request_id_reused"); return; }
+        if (o.kind === "reset" && (this.#spent(mirrorRid({...o,live:!o.live})) || this.#rows(SQL.byId("receipts"), mirrorRid({ ...o, live: !o.live })).length)) { out = no("request_id_reused"); return; }
         const at = new Date(now).toISOString();
         const marks = [];
         let action = null, outcome = "applied", recover = false, bind = false, recCut = null, recMark = null;
@@ -1020,7 +1055,7 @@ export class TimedShadowCore {
             const gr = st.grants[gid];
             if (!gr || gr.state !== "active" || !(Date.parse(gr.start_at) <= cutoff)) continue;
             const row = own(st.rows, gr.connection_id) ? st.rows[gr.connection_id] : null;
-            const r1 = applyTimed(st, { type: "end", request_id: `${a.request_id}:end:${n++}`, id: gr.connection_id, generation: row ? row.generation : gr.generation, grant_id: gid, grant_rev: gr.grant_rev, actor_ref: "system/cron" }, { now, limits: this.limits });
+            const r1 = applyTimed(st, { type: "end", request_id: `${a.request_id}:end:${n++}`, id: gr.connection_id, generation: row ? row.generation : gr.generation, grant_id: gid, grant_rev: gr.grant_rev, actor_ref: "system/cron" }, { now, limits: this.limits, sign:this.#sign, indexedHistory:true });
             if (r1.receipt && r1.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
             if (r1.receipt.ok !== true) {
               // a record of a deleted / reset connection or one that already ended grants nothing (the admission
@@ -1037,7 +1072,7 @@ export class TimedShadowCore {
             marks.push([STOP_MARK, recMark ? { ...recMark, epoch: st.stop_epoch, at } : { stop_at: sm.stop_at, state: "resumed", epoch: st.stop_epoch, seen: o.source_at, at }]);
           }
         } else if (action) {
-          r = applyTimed(raw, action, { now, limits: this.limits });
+          r = applyTimed(raw, action, { now, limits: this.limits, sign:this.#sign, indexedHistory:true });
           if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
         }
         if (action && r.receipt.ok === true) {
@@ -1059,6 +1094,7 @@ export class TimedShadowCore {
           r = { ...r, receipt };
         }
         if (!loadState(r.state).ok) throw new Corrupt("mirror_integrity");
+        if(this.#sign && r.state.receipts[a.request_id])r.state.receipts[a.request_id].fp=fingerprint(o,this.#sign,"mirror");
         let compacted = this.#release(r.state, now);
         this.#persist(L.bodies, r.state, r.events);
         compacted += this.#compact(r.state, now);
@@ -1120,7 +1156,7 @@ export class TimedShadowCore {
       // 3f-4 (finding 3): a stored grant that fails the at-issuance integrity check read() uses is never compared
       // (admit() alone masks the damage before the grant's start and after its cutoff)
       const g = activeGrantOf(S.state, o.id);
-      if (g && grantIntegrity(S.state, row, g, o.id) !== "active") return { result: "uncomparable", why: OBSERVE_UNCOMPARABLE[1] };
+      if (g && grantIntegrity(S.state, row, g, o.id,this.#sign) !== "active") return { result: "uncomparable", why: OBSERVE_UNCOMPARABLE[1] };
       // 3f-4 (finding 2): never classify against state that changed AFTER the decision's clock - the active grant
       // started after it, the connection's newest grant change (start / extension / end) or the gate (the mirrored
       // Stop / Resume, the feature switch, any gate epoch move) is newer than it. Bounded: three single-row reads.
@@ -1129,7 +1165,7 @@ export class TimedShadowCore {
       const gm = this.#syncMark(STOP_MARK);
       if (gm && Math.max(Date.parse(gm.stop_at), own(gm, "seen") ? Date.parse(gm.seen) : -Infinity) > clock) return changed;
       if (this.#changeAt(CHANGE_GATE) > clock || this.#changeAt(changeKey(o.id)) > clock) return changed;
-      const a = admit(L.raw, o.id, clock);
+      const a = admit(L.raw, o.id, clock,{sign:this.#sign,onFault});
       if (!a.available || !VERIFIED_REASONS.includes(a.reason)) return unc;
       const p = row.profile;
       const baseOff = p.enabled !== true || !!(p.expires_at && !(Date.parse(p.expires_at) > clock));
@@ -1200,10 +1236,10 @@ export class TimedShadowCore {
       const row = own(state.rows, connection_id) ? state.rows[connection_id] : null;
       const g = row && !row.deleted ? activeGrantOf(state, connection_id) : null;
       if (g) {
-        const check = grantIntegrity(state, row, g, connection_id); // 3f-4: the helper #compare shares
+        const check = grantIntegrity(state, row, g, connection_id,this.#sign); // 3f-4: the helper #compare shares
         if (check !== "active") return unavailable(check);
       }
-      const a = admit(L.raw, connection_id, now);
+      const a = admit(L.raw, connection_id, now,{sign:this.#sign,onFault});
       if (!a.available) return a.reason === "corrupt_state" ? unavailable("corrupt_state") : { ok: false, available: false, shadow_only: true, reason: code(a.reason) };
       if (!VERIFIED_REASONS.includes(a.reason)) return unavailable(a.reason);
       return {
