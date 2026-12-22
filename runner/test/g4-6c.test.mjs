@@ -13,7 +13,8 @@ import {glob} from '../deny-paths.mjs';
 import {glob as workerGlob,checkCall,normalizeProfile,parseApiCall,parseGhCall} from '../../worker/src/profiles.js';
 import {ensureUploads} from '../paths.mjs';
 import {makeRunCommand} from '../run-command.mjs';
-import {regexRunner,REGEX_BUDGET_MS} from '../safe-regex.mjs';
+import {regexRunner,REGEX_BUDGET_MS,regexPoolStats} from '../safe-regex.mjs';
+import {makeOfficialWriteGuard} from '../aggregator.mjs';
 import {applyEdits} from '../text-edits.mjs';
 
 const repo={owner:'me',repo:'r'},head='a'.repeat(40);
@@ -30,7 +31,7 @@ async function gh(method,p){
   if(p.includes('/compare/'))return ok({merge_base_commit:{sha:'main'}});
   if(p.endsWith('/me/r'))return ok({default_branch:'main'});
   if(p.endsWith('/git/trees/bad'))return ok({tree:[{type:'tree',path:'.github',sha:'inner'}]});
-  if(p.endsWith('/git/trees/inner'))return ok({tree:[{type:'tree',path:'actions',sha:'changed'}]});
+  if(p.endsWith('/git/trees/inner'))return ok({tree:[{type:'tree',path:'workflows',sha:'changed'}]});
   if(p.endsWith('/trees/'+head)||p.endsWith('/trees/main'))return ok({tree:[]});
   return {status:404,data:{}};
 }
@@ -40,6 +41,8 @@ test('S6c-01 release creation checks only new tags with workflow writes off',asy
   const check=()=>checkApiWorkflows(gh,parseApiCall(a),a.body);
   assert.match(await check(),/would change/);
   const args=['release','create','v','--target','bad'];
+  assert.match(await checkGhWorkflows(gh,parseGhCall({...repo,args}),args),/would change/);
+  args[1]='edit';
   assert.match(await checkGhWorkflows(gh,parseGhCall({...repo,args}),args),/would change/);
   assert.equal(await runWithContext({workflows:true},check),null);
   a.body.tag_name='existing';
@@ -70,12 +73,40 @@ test('S6c-04 dispatch pins REST and CLI head, auto depends on permission',async 
   const merge=(...flags)=>cli.tools.gh_run({...repo,args:['pr','merge','1','--merge',...flags]});
   await merge();
   assert.equal(argv[argv.indexOf('--match-head-commit')+1],head);
-  await assert.rejects(merge('--auto'),/requires workflow/);
+  await merge('--auto');
+  assert.ok(argv.includes('--auto'));
+  assert.equal(argv[argv.indexOf('--match-head-commit')+1],head);
+  await assert.rejects(merge('--auto','--match-head-commit','other'),/Cannot pin/);
   await runWithContext({workflows:true},()=>merge('--auto'));
   assert.ok(argv.includes('--auto'));
 });
-test('S6c-05 includes actions signature',async()=>{
-  assert.equal(await workflowsSig(gh,'me','r','bad'),'.github/actions:changed');
+test('R4 local actions follow direct write policy',async()=>{
+  const local=(m,p)=>p.endsWith('/inner')?{data:{tree:[{path:'actions',sha:'changed'}]}}:gh(m,p);
+  assert.equal(await workflowsSig(local,'me','r','bad'),'');
+});
+test('N2 orphan without protected content needs no compare',async()=>{
+  let calls=0;
+  const read=(m,p)=>{calls++;return gh(m,p)};
+  assert.equal(await checkRefWorkflows(read,'me','r','heads/gh-pages',head,null),null);
+  assert.equal(calls,1);
+});
+test('N3 pin only supported schemas; otherwise recheck the head',async()=>{
+  const args={...repo,pullNumber:1};
+  const guard=makeOfficialWriteGuard(gh);
+  assert.equal(await guard('merge_pull_request',args,{properties:{expectedHeadSha:{}}}),null);
+  assert.equal(args.expectedHeadSha,head);
+  let reads=0;
+  const changed=makeOfficialWriteGuard((m,p)=>p.endsWith('/pulls/1') && ++reads===2?{data:{head:{sha:'other'}}}:gh(m,p));
+  const plain={...repo,pullNumber:1};
+  assert.match(await changed('merge_pull_request',plain,{}),/head changed/);
+  assert.ok(!('expectedHeadSha' in plain));
+});
+test('N4/N5 batched filters queue above four workers and drain',async()=>{
+  const jobs=Array.from({length:12},()=>regexRunner().filter(['a','ab','b'],[/^a/],[/b/]));
+  await Promise.resolve();
+  assert.deepEqual(regexPoolStats(),{live:4,queued:8});
+  for(const mask of await Promise.all(jobs))assert.deepEqual(mask,[true,false,false]);
+  assert.equal(regexPoolStats().queued,0);
 });
 test('S6c-06 Worker and runner match legacy glob semantics',()=>{
   const chars=['','*','/','a','A','[','?','\n','ß','ſ','S','é','É','😀','.'];
@@ -108,19 +139,25 @@ test('S6c-08 POSIX Git timeout closes descendant pipes',{skip:process.platform==
   assert.match(result.stderr,/stopped after 1000 ms/);
 });
 test('S6c-09 private upload root rejects links and other owners',t=>{
-  const dir=tmp(t),root=ensureUploads(path.join(dir,'root'));
+  const dir=tmp(t),builtin=(p,uid)=>ensureUploads(p,uid,{},p),root=builtin(path.join(dir,'root'));
   if(process.getuid)assert.equal(fs.statSync(root).mode&0o777,0o700);
-  assert.throws(()=>ensureUploads(root,-1),/Unsafe/);
+  assert.throws(()=>builtin(root,-1),/Unsafe/);
   const link=path.join(dir,'link');
   fs.symlinkSync(root,link,'junction');
-  assert.throws(()=>ensureUploads(link),/Unsafe/);
+  assert.throws(()=>builtin(link),/Unsafe/);
+  assert.equal(ensureUploads(link,-1,{UPLOAD_DIR:link},link),link);
+  assert.equal(ensureUploads(link,-1,{MCP_SCRATCH_DIR:dir},link),link);
+  const file=path.join(dir,'file');
+  fs.writeFileSync(file,'');
+  assert.doesNotThrow(()=>ensureUploads(file,-1,{UPLOAD_DIR:file}));
 });
 test('S6c-10 exact byte limit and projected substitution checks',async t=>{
   const old=process.env.REGEX_MAX_OUTPUT_BYTES;
   t.after(()=>{if(old===undefined)delete process.env.REGEX_MAX_OUTPUT_BYTES;else process.env.REGEX_MAX_OUTPUT_BYTES=old});
   process.env.REGEX_MAX_OUTPUT_BYTES='4';
   const rx=regexRunner();
-  assert.equal(await rx.replace(/a/g,'aa','é'),'éé');
-  await assert.rejects(rx.replace(/a/g,'aaa','é'),/output limit/);
-  assert.throws(()=>applyEdits('aaaa',[{regex:'a',new:'$&$&',count:0}],'\n'),/output limit/);
+  assert.equal(await rx.replace(/a/g,'aaaa','é'),'éééé');
+  await assert.rejects(rx.replace(/a/g,'aaaaa','é'),/output limit/);
+  assert.equal(applyEdits('abcdef',[{regex:'a',new:'X'}],'\n').text,'Xbcdef');
+  assert.throws(()=>applyEdits('aaaaa',[{regex:'a',new:'$&$&',count:0}],'\n'),/output limit/);
 });

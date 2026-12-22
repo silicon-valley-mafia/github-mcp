@@ -25,8 +25,15 @@ export function scratchRoot(env = process.env, { platform = process.platform, tm
   return clean(env.MCP_SCRATCH_DIR) || clean(env.RUNNER_TEMP) || osTemp(platform, tmpdir);
 }
 
-export function ensureUploads(root,uid=process.getuid?.()){
+export function ensureUploads(root,uid=process.getuid?.(),env=process.env,builtin=uploadDir({})){
   root=path.resolve(root);
+  if(clean(env.UPLOAD_DIR) || clean(env.MCP_SCRATCH_DIR) || root!==path.resolve(builtin)){
+    try {
+      fs.mkdirSync(root,{recursive:true,mode:0o700});
+      if(process.platform!=='win32')fs.chmodSync(root,0o700);
+    } catch {} // Owner-selected links and mounted volumes are best effort.
+    return root;
+  }
   fs.mkdirSync(root,{recursive:true,mode:0o700});
   const st=fs.lstatSync(root);
   if(!st.isDirectory() || st.isSymbolicLink() || (uid!==undefined && st.uid!==uid))

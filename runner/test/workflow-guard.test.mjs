@@ -72,7 +72,7 @@ test("merging a PR that changes workflows is refused unless the connection may; 
   assert.match(bad, /merging pull request #1 would change files under \.github\/workflows\/ .*off limits.*Nothing was changed/);
   assert.equal(await runWithContext({ workflows: true }, () => checkPullMergeWorkflows(gh, "me", "r", 1)), null);
   assert.equal(await checkPullMergeWorkflows(gh, "me", "r", 2), null, "main changed workflows after the branch point, the PR did not");
-  assert.equal(await checkPullMergeWorkflows(gh, "me", "r", 99), null, "missing PR: GitHub answers 404 itself");
+  assert.equal(await checkPullMergeWorkflows(gh, "me", "r", 99), 'pull request not found');
   const stats = { checked: 0, refused: 0, last: null };
   await checkMergeWorkflows(gh, "me", "r", "main", "feat", "x", stats);
   assert.equal(stats.refused, 1);

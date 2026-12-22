@@ -27,7 +27,7 @@ export function withFiles(inner, { root, keyOk, fetchBlob, ownerAllowed = () => 
     if (!Number.isInteger(size) || size < 1 || size > MAX_FILE) return send(res, 400, { error: "x-mcp-file-size must be 1..100000000" });
     if (want && !/^[0-9a-f]{64}$/.test(want)) return send(res, 400, { error: "x-mcp-file-sha256 must be 64 hex characters" });
     const dir = path.join(root, id), part = path.join(root, `${id}.part`);
-    try {ensureUploads(root)} catch {return send(res,507,{error:'upload storage unavailable'})}
+    try {if(!fs.statSync(ensureUploads(root)).isDirectory())throw Error()} catch {return send(res,507,{error:'upload storage unavailable'})}
     if (fs.existsSync(dir)) return send(res, 409, { error: "this upload target was used already" });
     try { checkUploadPiece(root, { id, isNew: true, addBytes: size, env }); }
     catch { stats.upload_refused++; return send(res,507,{error:'upload storage unavailable or limit reached (check UPLOAD_MAX_OPEN and disk limits)'}); }

@@ -401,7 +401,7 @@ export const OFFICIAL_UNCHECKABLE = new Set([...COPILOT_AGENT_WRITERS, "merge_pu
 export const OFFICIAL_COPY_TOOLS = new Set(["fork_repository", "create_repository_from_template", "update_pull_request_branch"]);
 
 export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
-  return async (name, args) => {
+  return async (name, args, schema) => {
     // TODO 376b: protected paths, checked again here for the official file writers and merges (the Worker checks
     // their arguments first). Unnamed-file writers (merges) are refused like the Worker does.
     if (args && typeof args === "object" && OFFICIAL_PATH_WRITERS.has(name)) {
@@ -426,11 +426,19 @@ export function makeOfficialWriteGuard(gh, stats = officialGuardStats) {
       const { owner, repo } = args;
       const pullNumber = args.pullNumber ?? args.pull_number;
       if (typeof owner !== "string" || typeof repo !== "string" || !owner || !repo || !Number.isInteger(Number(pullNumber))) return null;
-      return checkPullMergeWorkflows(gh, owner, repo, Number(pullNumber),undefined,sha=>{
+      return checkPullMergeWorkflows(gh, owner, repo, Number(pullNumber),undefined,async sha=>{
         if(name==='merge_pull_request'){
           if(args.expectedHeadSha && args.expectedHeadSha!==sha)return 'Pull request head changed. Nothing was changed';
-          args.expectedHeadSha=sha;
+          if(schema?.properties?.expectedHeadSha)args.expectedHeadSha=sha;
+          else {
+            const read=internalGh('guards',gh);
+            const pr=await read('GET',`/repos/${owner}/${repo}/pulls/${Number(pullNumber)}`,undefined,{allow:[404]});
+            if(pr.status===404)return 'pull request not found';
+            if(pr.data?.head?.sha!==sha)return 'Pull request head changed. Nothing was changed';
+            delete args.expectedHeadSha;
+          }
         }
+        return null;
       });
     }
     const { owner, repo, branch } = args;
@@ -1292,7 +1300,7 @@ async function callOfficial(gmsUrl, token, body) {
 // One MCP reply from a fetch Response (shared with the Worker).
 import { readRpc } from '../worker/src/rpc-reader.js';
 import { discovery } from './discovery.mjs';
-import { noteRequest } from './call-context.mjs';
+import { noteRequest, internalGh } from './call-context.mjs';
 
 // GitHub's hosted MCP server (api.githubcopilot.com). It is built from the same code plus GitHub-internal parts, so
 // it has tools the open-source binary cannot have (create_pull_request_with_copilot, Copilot Spaces, support docs
@@ -1571,7 +1579,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
     // #113: an official write that would replace a folder with a file (or put a file inside a file) is refused first.
     if (method === "tools/call" && params && officialWriteGuard && (GUARDED_OFFICIAL_WRITES.has(params.name)
       || OFFICIAL_PATH_WRITERS.has(params.name) || OFFICIAL_UNCHECKABLE.has(params.name))) {
-      const bad = await officialWriteGuard(params.name, params.arguments || {});
+      const schema=state.officialTools?.find(t=>t.name===params.name)?.inputSchema;
+      const bad = await officialWriteGuard(params.name, params.arguments || {},schema);
       if (bad) return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, bad)}` }], isError: true } };
     }
     // Unsigned bot commits: an official push_files / create_or_update_file / delete_file that would run with the app

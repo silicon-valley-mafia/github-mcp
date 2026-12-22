@@ -10,6 +10,7 @@ export function regexTimeoutMessage(ms) {
 }
 
 function execute({op,re,input,by,cap}){
+  if(op==='filter')return input.map(p=>(!re.length || re.some(r=>r.test(p))) && !by.some(r=>r.test(p)));
   if(op==='edits'){
     const {text,edits,eol,budget}=input;
     return {result:applyEdits(text,edits,eol,budget),left:budget.left};
@@ -26,7 +27,7 @@ function execute({op,re,input,by,cap}){
   }
   // Stream matches instead of materializing all replacements before checking.
   const all=re.global?input.matchAll(re):[re.exec(input)];
-  let out='',pos=0,left=cap;
+  let out='',pos=0,left=cap+Buffer.byteLength(input);
   for(const m of all){
     if(!m)break;
     const prefix=input.slice(pos,m.index);
@@ -46,37 +47,65 @@ if(workerData==='mcp-regex')parentPort.on('message',job=>{
   catch(e){parentPort.postMessage({error:e.message})}
 });
 
-// Each call owns a lazy thread. Reuse it across files, retire between
-// calls and terminate on expiry even if V8 is still matching.
+// FIFO leases. Count a terminating thread until it actually exits.
+const idle=new Map(),waiting=[];
+let live=0;
+export const regexPoolStats=()=>({live,queued:waiting.length});
+function release(w){
+  const next=waiting.shift();
+  if(next)return next.resolve(w);
+  idle.set(w,setTimeout(()=>{idle.delete(w);w.terminate()},250).unref());
+  w.unref();
+}
+function acquire(){
+  return new Promise((resolve,reject)=>{
+    const w=idle.keys().next().value;
+    if(w){
+      clearTimeout(idle.get(w));idle.delete(w);w.ref();return resolve(w);
+    }
+    if(live>=4){waiting.push({resolve,reject});return}
+    const worker=new Worker(new URL(import.meta.url),{workerData:'mcp-regex',execArgv:[],env:{}});
+    live++;
+    worker.once('exit',()=>{
+      live--;
+      clearTimeout(idle.get(worker));idle.delete(worker);
+      const next=waiting.shift();
+      if(next)acquire().then(next.resolve,next.reject);
+    });
+    resolve(worker);
+  });
+}
 export function regexRunner(ms=budgetMs){
-  const end=Date.now()+ms;
-  let thread,idle,tail=Promise.resolve();
+  let end=Date.now()+ms,tail=Promise.resolve();
   function run(job){
-    const task=tail.then(()=>new Promise((resolve,reject)=>{
-      clearTimeout(idle);
+    const task=tail.then(async()=>{
+      const start=Date.now();
+      const w=await acquire();
+      end+=Date.now()-start; // queue time is not matching time
+      return new Promise((resolve,reject)=>{
       const remaining=end-Date.now();
-      if(remaining<=0){thread?.terminate();thread=null;return reject(Error(regexTimeoutMessage(ms)))}
-      const w=thread??=new Worker(new URL(import.meta.url),{workerData:'mcp-regex',execArgv:[],env:{}});
+      if(remaining<=0){release(w);return reject(Error(regexTimeoutMessage(ms)))}
       const timer=setTimeout(()=>fail(Error(regexTimeoutMessage(ms))),remaining);
       function clear(){
         clearTimeout(timer);
         w.off('message',done);w.off('error',fail);w.off('exit',exit);
       }
-      function fail(error){clear();thread=null;w.terminate();reject(error)}
+      function fail(error){clear();w.terminate();reject(error)}
       function exit(){fail(Error('Regex worker stopped'))}
       function done({value,error}){
         clear();
-        idle=setTimeout(()=>{thread=null;w.terminate()},250);
-        idle.unref();w.unref();
+        release(w);
         if(error)reject(Error(error));else resolve(value);
       }
       w.on('message',done);w.on('error',fail);w.on('exit',exit);w.ref();
       try {w.postMessage(job)} catch(e){fail(e)}
-    }));
+      });
+    });
     tail=task.catch(()=>{});
     return task;
   }
   return {
+    filter:(input,re,by)=>run({op:'filter',input,re,by}),
     test:(re,input)=>run({op:'test',re,input:String(input)}),
     lines:(re,input)=>run({op:'lines',re,input}),
     replace:(re,input,by)=>run({op:'replace',re,input:String(input),by:String(by),cap:replaceLimit()}),

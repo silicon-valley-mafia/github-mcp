@@ -325,7 +325,7 @@ function applyEditsInner(text, edits, eol) {
       const sel = pick(m.length, e, i, "regex", where(spans));
       if (!sel) throw new Error(`edit ${i + 1}: regex matched ${m.length} time(s), expected ${want === 0 ? "at least 1" : want}; nothing written`);
       const rep = conv(e.new, false);
-      let left=(budget?.cap??replaceLimit())-Buffer.byteLength(s);
+      let left=budget?.cap??replaceLimit(); // charge only net growth
       for(const j of sel)left+=Buffer.byteLength(m[j][1][0]);
       const r = splice(s, sel.map(j=>{
         const [off,g,named]=m[j];
