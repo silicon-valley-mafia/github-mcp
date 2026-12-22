@@ -136,6 +136,23 @@ test("slow download answers running, follow-up finishes", async () => {
   assert.equal(Buffer.from(r2.content_base64, "base64").toString(), "late");
 });
 
+test("S6a: accept only global IPv6 unicast minus special ranges; exclude the Azure platform address", () => {
+  for(const ip of ["::","::7f00:1","::127.0.0.1","::8.8.8.8","::ffff:127.0.0.1",
+    "::ffff:a83f:8110","64:ff9b::a00:1","64:ff9b::c000:201","64:ff9b:1::a00:1",
+    "64:ff9b:1:a00:0:100::","64:ff9b:2::808:808","64:ff9b:0:1::808:808",
+    "fec0::1","feff::1","1fff:ffff::1","4000::1","2001::1","2001:0000:abcd::1",
+    "2001:1::1","2001:01ff:ffff::1","2001:db8::1","2002:a83f:8110::1","168.63.129.16"]){
+    assert.equal(isPrivateIp(ip),true,ip);
+    assert.equal(isPrivateHost(ip.includes(":")?`[${ip}]`:ip),true,ip);
+  }
+  for(const ip of ["2000::1","2001:200::1","3fff:ffff::1","2606:4700::1111","168.63.129.15","168.63.129.17",
+    "2606:50c0::1","2a0a:a440::1","::ffff:808:808","::ffff:8.8.8.8","64:ff9b::808:808",
+    "64:ff9b:1::808:808","64:ff9b:1:808:8:800::"]){
+    assert.equal(isPrivateIp(ip),false,ip);
+    if(ip.includes(":"))assert.equal(isPrivateHost(new URL(`https://[${ip}]/`).hostname),false,ip);
+  }
+});
+
 test("bug hunt 2026-12-13: private addresses by trailing dot, CGNAT, mapped IPv6 and DNS are refused", async () => {
   for (const h of ["localhost.", "127.0.0.1.", "0.1.2.3", "100.64.0.1", "[::ffff:127.0.0.1]", "[fd00::1]", "[fe80::1]", "224.0.0.1"]) assert.ok(isPrivateHost(h), h);
   for (const h of ["github.com", "8.8.8.8", "100.128.0.1"]) assert.ok(!isPrivateHost(h), h);

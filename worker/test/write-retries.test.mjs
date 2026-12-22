@@ -74,10 +74,10 @@ async function fixture(t,maxPending=200) {
     return response;
   });
   async function call(id,args={},name='create_issue',key=env.MCP_KEY,headers={}) {
-    const request=new Request('https://fixture.workers.dev/mcp',{method:'POST',
+    const request=new Request('https://fixture.workers.dev/mcp',{method:'POST',signal:hooks.signal,
       headers:{...headers,authorization:'Bearer '+key,'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:{owner:'o',repo:'r',title:'private input',...args}}})});
-    const res=await worker.fetch(request,env,{waitUntil:p=>waits.push(p)});
+    const res=await worker.fetch(request,env,{waitUntil:p=>{waits.push(p);hooks.retained?.(p)}});
     const m=await res.json();
     assert.equal(m.id,id,JSON.stringify(m));
     return {result:m.result,error:m.error,delay:res.headers.get('retry-after')};
@@ -248,9 +248,13 @@ test('handover with 50 admitted calls still draining on the first runner',async 
 });
 
 test('lost reply then handover: no second execution and a matching retry hint',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
   const f=await fixture(t);
   f.lose();
   assert.match((await f.call(1,keyedArgs)).result.content[0].text,/^OUTCOME_UNKNOWN/);
+  assert.equal([...f.rows.values()][0].until,now+900000);
+  now+=899999;
+  await f.sweep();
   f.restart(true);
   const {result,delay}=await f.call(1,keyedArgs);
   assert.match(result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
@@ -340,6 +344,18 @@ test('trusted pre-admission refusal releases claim; expiry and cleanup are bound
   assert.equal(f.rows.size,0);
 });
 
+test('PC lost reply holds the key for 15 minutes despite the human-readable error message',async t=>{
+  let now=Date.now(),calls=0;t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t);
+  f.env.PC_PROVIDER='on';
+  f.env.PC_CONNECTIONS=JSON.stringify({home:{principal:await keyId(f.env.MCP_KEY),sha256:'a'.repeat(64)}});
+  f.env.PC_HUB={idFromName:k=>k,get:()=>({fetch:async()=>{calls++;throw Error('lost')}})};
+  assert.equal((await f.call(1,keyedArgs)).error.data.code,'OUTCOME_UNKNOWN');
+  now+=899999;f.restart(true);
+  assert.match((await f.call(2,keyedArgs)).result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+  assert.equal(calls,1);
+});
+
 test('PC offline releases; successful PC receipt prevents another dispatch',async t=>{
   const f=await fixture(t);
   f.env.PC_PROVIDER='on';
@@ -362,9 +378,16 @@ test('late release cannot erase a newer claim; alarm pages remove expired rows',
   const claim=id=>claimWrite(f.env,'fixture',{name:'create_issue',arguments:{idempotency_key:String(id)}},'runner');
   const old=await claim(1);
   now+=900000;
-  assert.equal((await claim(1)).kind,'run');
+  const replacement=await claim(1);
+  assert.equal(replacement.kind,'run');
+  await old.settle({content:[{type:'text',text:'late'}]});
+  await old.hold();
   await old.settle(null,true);
-  assert.equal((await claim(1)).kind,'duplicate');
+  const current=await claim(1);
+  assert.equal(current.kind,'duplicate');
+  assert.equal(current.owner,replacement.owner);
+  assert.equal(current.result,undefined);
+  assert.equal([...f.rows.values()][0].until,now+180000);
   await Promise.all(Array.from({length:128},(_,i)=>claim(i+2)));
   now+=900000;
   await f.sweep();assert.equal(f.rows.size,2);
@@ -402,6 +425,7 @@ for(const [kind,reply] of [['tool',{result:{isError:true,content:[]}}],['JSON-RP
 
 for(const prefix of ['OUTCOME_UNKNOWN','IDEMPOTENCY_OUTCOME_UNKNOWN']) {
   for(const kind of ['tool','JSON-RPC']) test(`${kind} ${prefix} keeps the claim across handover`,async t=>{
+    let now=Date.now();t.mock.method(Date,'now',()=>now);
     const f=await fixture(t), message=prefix+': verify before retrying';
     f.fail(kind==='tool'
       ? {result:{isError:true,content:[{type:'text',text:message}]}}
@@ -409,6 +433,9 @@ for(const prefix of ['OUTCOME_UNKNOWN','IDEMPOTENCY_OUTCOME_UNKNOWN']) {
     const first=await f.call(1,keyedArgs);
     assert.equal(first.error?.message ?? first.result.content[0].text,message);
     assert.equal(f.rows.size,1);
+    assert.equal([...f.rows.values()][0].until,now+900000);
+    now+=899999;
+    await f.sweep();
     f.restart(true);
     const retry=await f.call(2,keyedArgs);
     assert.match(retry.result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
@@ -425,21 +452,141 @@ test('full_app owner refusal precedes the claim',async t=>{
   assert.equal(f.counts.executions,0);
 });
 
-test('abandoned claim expires at three minutes; success lives 15 minutes from finish',async t=>{
+test('S6a: same owner can finish after three minutes and replay across handover',async t=>{
   let now=Date.now();t.mock.method(Date,'now',()=>now);
   const f=await fixture(t);
-  f.lose();await f.call(1,keyedArgs);f.restart(true);
-  now+=179999;
-  assert.equal((await f.call(2,keyedArgs)).delay,'5');
-  now++;
   const {ready,release}=f.pause(1);
-  const retry=f.call(3,keyedArgs);
-  await ready;now+=5000;release();await retry;
-  assert.equal(f.counts.executions,2);
+  const slow=f.call(3,keyedArgs);
+  await ready;now+=180001;release();await slow;
+  assert.equal(f.counts.executions,1);
+  assert.equal([...f.rows.values()][0].until,now+900000);
   f.restart(true);now+=899999;
   const replay=await f.call(4,keyedArgs);
   assert.ok(replay.result._meta.idempotent_replay);
   assert.deepEqual(replay.result,flagged({content:[{type:'text',text:'private result'}]}));
+  assert.equal(f.counts.executions,1);
   now++;await f.call(5,keyedArgs);
-  assert.equal(f.counts.executions,3);
+  assert.equal(f.counts.executions,2);
+});
+
+test('abandoned, unforwarded claim expires after three minutes',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t);
+  const claim=()=>claimWrite(f.env,'fixture',{name:'create_issue',arguments:keyedArgs},'one');
+  assert.equal((await claim()).kind,'run');
+  now+=179999;
+  assert.equal((await claim()).kind,'duplicate');
+  now++;
+  assert.equal((await claim()).kind,'run');
+});
+
+test('S6a: slow active forward survives alarm and retry before it finishes',async t=>{
+  let now=Date.now(),renew;
+  t.mock.method(Date,'now',()=>now);
+  const native=setTimeout;
+  t.mock.method(globalThis,'setTimeout',(fn,ms,...args)=>{
+    if(ms===150000){renew=fn;return;}
+    return native(fn,ms,...args);
+  });
+  const f=await fixture(t),{ready,release}=f.pause(1);
+  const slow=f.call(1,keyedArgs);
+  await ready;
+  try{
+    now+=150000;await renew();
+    now+=30001;await f.sweep();f.restart(true);
+    assert.match((await f.call(2,keyedArgs)).result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+  }finally{release();await slow;}
+  assert.ok((await f.call(3,keyedArgs)).result._meta.idempotent_replay);
+  assert.equal(f.counts.executions,1);
+});
+
+for(const failure of ['before','after','both'])test(`S6a: hold failure ${failure} retries only the receipt once`,async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t),ns=f.env.WRITE_RECEIPTS,get=ns.get,holds=[];
+  ns.get=id=>({fetch:async(url,init)=>{
+    if(JSON.parse(init.body).op==='hold'){
+      holds.push(init.body);
+      if(failure==='both')return new Response(null,{status:503});
+      if(holds.length===1){
+        if(failure==='after')await get(id).fetch(url,init);
+        throw Error('hold unavailable');
+      }
+    }
+    return get(id).fetch(url,init);
+  }});
+  f.lose();
+  assert.match((await f.call(1,keyedArgs)).result.content[0].text,/^OUTCOME_UNKNOWN/);
+  assert.equal(holds.length,2);
+  assert.equal(holds[0],holds[1]);
+  now+=failure==='both'?179999:899999;
+  f.restart(true);
+  assert.match((await f.call(2,keyedArgs)).result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+  assert.equal(f.counts.executions,1);
+});
+
+for(const pc of [false,true])test(`S6a: abort after ${pc?'PC':'hosted'} dispatch retains hold until settlement`,async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t),controller=new AbortController();
+  f.hooks.signal=controller.signal;
+  let ready,release,pcCalls=0;
+  if(pc){
+    let started;
+    ready=new Promise(r=>started=r);
+    const gate=new Promise(r=>release=r);
+    f.env.PC_PROVIDER='on';
+    f.env.PC_CONNECTIONS=JSON.stringify({home:{principal:await keyId(f.env.MCP_KEY),sha256:'a'.repeat(64)}});
+    f.env.PC_HUB={idFromName:k=>k,get:()=>({fetch:async()=>{
+      pcCalls++;started();await gate;
+      return Response.json({jsonrpc:'2.0',id:1,result:{content:[]}});
+    }})};
+  }else ({ready,release}=f.pause(1));
+  const pending=f.call(1,keyedArgs);
+  await ready;
+  try{
+    const retained=[];
+    f.hooks.retained=p=>retained.push(p);
+    now+=1000;controller.abort();
+    assert.equal(retained.length,1);
+    await retained[0];
+    assert.equal([...f.rows.values()][0].until,now+900000);
+    f.hooks.signal=undefined;
+    now+=899999;await f.sweep();f.restart(true);
+    assert.match((await f.call(2,keyedArgs)).result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+  }finally{release();await pending;}
+  assert.equal(pc?pcCalls:f.counts.executions,1);
+  assert.ok([...f.rows.values()][0].result);
+});
+
+test('S6a: an abort after completion does not submit a hold',async t=>{
+  const f=await fixture(t),controller=new AbortController();
+  f.hooks.signal=controller.signal;
+  await f.call(1,keyedArgs);
+  const before=f.counts.do;
+  controller.abort();await f.drain();
+  assert.equal(f.counts.do,before);
+});
+
+for(const failure of ['before','after','both'])test(`S6a: finish failure ${failure} retries only the receipt once`,async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t),ns=f.env.WRITE_RECEIPTS,get=ns.get;
+  const finishes=[];
+  ns.get=id=>({fetch:async(url,init)=>{
+    if(JSON.parse(init.body).op==='finish'){
+      finishes.push(init.body);
+      if(failure==='both')return new Response(null,{status:503});
+      if(finishes.length===1){
+        if(failure==='after')await get(id).fetch(url,init);
+        throw Error('receipt response lost');
+      }
+    }
+    return get(id).fetch(url,init);
+  }});
+  const original=await f.call(1,keyedArgs);
+  assert.equal(finishes.length,2);
+  assert.equal(finishes[0],finishes[1]);
+  now+=899999;await f.sweep();f.restart(true);
+  const retry=await f.call(2,keyedArgs);
+  if(failure==='both')assert.match(retry.result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+  else assert.deepEqual(retry.result,flagged(original.result));
+  assert.equal(f.counts.executions,1);
 });

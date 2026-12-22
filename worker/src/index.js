@@ -981,6 +981,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
   const counted = method === 'tools/call';
   const finishAdmission = counted ? admit(env,request.signal) : null;
+  let stopReceiptWatch;
   try {
   const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
   // F4 skills (src/skills.js): answered here for both eras, same for every connection, no runner and no GitHub call.
@@ -1241,11 +1242,13 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     if (entry?.kind==='duplicate') return repeated(entry);
     let refused=false;
     const note=observe(params);
-    const response=await pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params },undefined,
+    const dispatched=pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params },undefined,
       entry ? code=>{refused=code!=='OUTCOME_UNKNOWN';return note?.(code);} : note);
+    stopReceiptWatch=entry?.watch(request.signal,ctx);
+    const response=await dispatched;
     if (entry) {
       if (refused) await entry.settle(null,true);
-      else await response.clone().json().then(m=>entry.settle(m.result,m.error)).catch(()=>{});
+      else await response.clone().json().then(m=>entry.settle(m.result,m.error)).catch(()=>entry.hold());
     }
     return response;
   }
@@ -1405,7 +1408,9 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   let res, timedOut = false;
   try {
     const startedAt = Date.now();
-    res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra,replayOnly);
+    const dispatched=forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra,replayOnly);
+    stopReceiptWatch=entry?.watch(request.signal,ctx);
+    res = await dispatched;
     if (res?.ok && !res.headers.get('retry-after')) serviceMs = 0.8 * serviceMs + 0.2 * Math.max(1, Date.now() - startedAt);
     // Holding a branch: read the (small) write reply fully before the turn ends, so the next write starts only after
     // this one is complete. A reply that breaks off mid-way counts as "outcome unknown" (the write may have happened).
@@ -1427,6 +1432,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
   if (entry && res && [400,401,403,405,413,429,521,522,523,530].includes(res.status))
     await entry.settle(null,true);
+  else if (entry && (!res || timedOut || res.status>=500)) await entry.hold();
   if (taskRec) {
     if (res && res.status === 202) {
       try { await res.body?.cancel(); } catch {}
@@ -1521,6 +1527,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   let matched;
   try { matched = await readRpc(res, id); }
   catch {
+    if (entry && writing) await entry.hold();
     if (completion) return reply(EMPTY_COMPLETION);
     if (writing) return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
     return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);
@@ -1570,6 +1577,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
   return json(matched, res.status, retry);
   } finally {
+    stopReceiptWatch?.();
     finishAdmission?.();
   }
 }

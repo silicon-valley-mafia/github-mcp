@@ -3,6 +3,42 @@ import assert from 'node:assert/strict';
 import {makeTokenPool} from '../token-pool.mjs';
 import {runInternal,withCallContext} from '../call-context.mjs';
 import {createHandler} from '../aggregator.mjs';
+import {writeLane} from '../write-lane.mjs';
+
+for(const bad of [Infinity,-Infinity,NaN])test(`S6a: ${bad} cooldown defaults to 60 seconds`,async()=>{
+  let t=12345,wake;
+  const lane=writeLane(()=>t,{setTimeout(fn,ms){wake={fn,ms}},clearTimeout(){}});
+  lane.limit(bad);
+  const job=lane.acquire('/git/blobs','POST',t+61000);
+  assert.equal(wake.ms,60000);
+  t+=wake.ms;wake.fn();await job;lane.release();
+});
+
+test('S6a: even an excessive cooldown ends at one hour, then strict mode applies',async()=>{
+  let now=42,wake;
+  const lane=writeLane(()=>now,{setTimeout(fn,ms){wake={fn,ms}},clearTimeout(){}});
+  lane.limit(now+99_000_000);
+  const first=lane.acquire('/git/blobs','POST',now+3_610_000);
+  assert.equal(wake.ms,3_600_000);
+  now+=wake.ms;wake.fn();await first;lane.release();
+  const next=lane.acquire('/git/blobs','POST',now+5000);
+  assert.equal(wake.ms,1000);
+  now+=1000;wake.fn();await next;lane.release();
+});
+
+test('S6a: reject only waiter 501 and drain all 500 accepted writes exactly once',async()=>{
+  const lane=writeLane(()=>0,{setTimeout(){},clearTimeout(){}});
+  const enter=()=>lane.acquire('/git/blobs','POST',60_000);
+  for(let i=0;i<6;i++)await enter();
+  const started=[];
+  const pending=Array.from({length:500},(_,id)=>enter().then(()=>{started.push(id);lane.release()}));
+  await assert.rejects(enter(),e=>e.code==='QUEUE_TIMEOUT' && e.retry_after_s>0 && /retryable/.test(e.message));
+  assert.deepEqual(started,[]);
+  for(let i=0;i<6;i++)lane.release();
+  await Promise.all(pending);
+  assert.deepEqual(started,Array.from({length:500},(_,i)=>i));
+  await enter();lane.release();
+});
 
 const api='https://api.github.com', repo=api+'/repos/o/r/', issues=repo+'issues', blob=repo+'git/blobs';
 const post={method:'POST'};

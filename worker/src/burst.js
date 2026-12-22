@@ -109,6 +109,7 @@ export function orderedTools(env,catalog,wake) {
   const tools = catalog.tools.slice();
   if (!tools.some(t=>t.name===wake.name)) tools.push(wake);
   tools.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+  Object.freeze(tools);
   if (catalog.hash) slot.ordered = {hash:catalog.hash,tools};
   return tools;
 }

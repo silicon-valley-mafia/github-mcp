@@ -50,6 +50,7 @@ export function writeLane(now,timers) {
   return {
     acquire(url,method,until,...signals){
       return new Promise((resolve,reject)=>{
+        if(queue.length>=500)return reject(refusal());
         const job={content:content(url,method),until,signals:signals.filter(Boolean),resolve,reject};
         queue.push(job);
         for(const s of job.signals)s.addEventListener('abort',pump,{once:true});
@@ -61,7 +62,8 @@ export function writeLane(now,timers) {
     },
     release(){active--;pump()},
     limit(until){
-      next=Math.max(next,until);
+      const t=now();
+      next=Math.max(next,Number.isFinite(until)?Math.min(until,t+3_600_000):t+60_000);
       strictUntil=next+300000;
       pump();
     },
