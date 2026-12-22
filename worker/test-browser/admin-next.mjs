@@ -711,6 +711,7 @@ async function exercise(browser, width, height, colorScheme) {
           const captured = classicPage.waitForRequest(isSave);
           await classicPage.locator('#cpb [data-a=save]').click();
           classicBytes = (await captured).postDataBuffer();
+          assert.match(JSON.parse(classicBytes.toString()).expected_row_rev,/^[0-9a-f]{64}$/);
         } finally {
           await classicPage.close();
         }

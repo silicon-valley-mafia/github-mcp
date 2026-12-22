@@ -24,10 +24,23 @@ const urgent=e=>!['allow','note'].includes(e.decision) || e.err==='refused' || e
 
 // Each journal has one supervisor. A restart in the same run reopens the
 // directory. Never share credentials, append state or a ref across roles.
-export function groupedLogs({env=process.env,clients,live,commit,rateSample,root=dataDir(env),now=Date.now}){
+export function groupedLogs({env=process.env,clients,live,commit,rateSample,root=dataDir(env),now=Date.now,alert=()=>{},log=console.log}){
   const cfg=auditSettings(env),usage=usageSettings(env);
   let settings=logEnv(env),timer,legacy=!!env.AUDIT_FLUSH_MS && !env.LOG_FLUSH_SECONDS;
-  const cadence=()=>legacy?cfg.flushMs:settings.LOG_FLUSH_SECONDS*1000;
+  let reset=0,restore;
+  const normal=()=>legacy?cfg.flushMs:settings.LOG_FLUSH_SECONDS*1000;
+  const cadence=()=>reset>now()?Math.max(normal(),Math.min(600000,4*normal())):normal();
+  function observe(headers){
+    const remaining=headers?.get('x-ratelimit-remaining'),limit=Number(headers?.get('x-ratelimit-limit'));
+    const until=Number(headers?.get('x-ratelimit-reset'))*1000;
+    if(remaining==null || !(limit>0 && Number(remaining)*10<limit && until>now() && until>reset))return;
+    reset=until;
+    log(`Log writer below 10% remaining; interval ${cadence()/1000}s until ${new Date(reset).toISOString()}`);
+    if(timer)start();
+    clearTimeout(restore);
+    restore=setTimeout(()=>{reset=0;if(timer)start();log('Log writer rate reset; restored interval')},reset-now());
+    restore.unref();
+  }
   function start(){
     clearInterval(timer);
     timer=setInterval(()=>flush(),cadence());
@@ -40,7 +53,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
       if(pending.size)flush();
       start();
     }
-    if(!settings.LOG_BATCH || bytes>=settings.LOG_BATCH_KB*1024)flush();
+    if((!settings.LOG_BATCH && reset<=now()) || bytes>=settings.LOG_BATCH_KB*1024)flush();
   }
   const spec=String(env.AUDIT_LOG_REPO||'').trim();
   const enabled=/^[A-Za-z0-9-]{1,39}\/[A-Za-z0-9._-]{1,100}$/.test(spec);
@@ -105,7 +118,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
     try {enqueue({role:'audit',events:clean,urgent:priority,slot:Math.floor((now()-started)/30000)})}
     catch(e){stats.failures++;stats.last_error='Audit journal unavailable';throw e}
     lastBeat=beat;
-    if(!internal && (closing || priority || !settings.LOG_BATCH || bytes>=settings.LOG_BATCH_KB*1024 || count>=(cfg.flushAt||cfg.maxBuffer)))flush('audit');
+    if(!internal && (closing || priority || (reset<=now() && !settings.LOG_BATCH) || bytes>=settings.LOG_BATCH_KB*1024 || count>=(cfg.flushAt||cfg.maxBuffer)))flush('audit');
     return count;
   }
   async function target(role,row){
@@ -117,7 +130,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
       info=(await gh('GET','/repos/'+repo)).data;
       branches.set(role+repo,info);
     }
-    if(row.target?.id && info.id!==row.target.id)throw Error('Log destination changed');
+    if(info.archived || (row.target?.id && info.id!==row.target.id))throw Error('Log destination unavailable');
     return {repo,branch:row.target?.branch || (role==='audit' && cfg.branch) || info.default_branch || 'main',id:info.id};
   }
   async function write(role,rows,dest,policy,onlyDays){
@@ -194,18 +207,20 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
       }
     }
     const queue=[...pending.values()].filter(x=>x.role===role);
+    const blocked=new Set(),moved=new Set();
     if(queue.some(x=>x.urgent))queue.sort((a,b)=>Number(!!b.urgent)-Number(!!a.urgent));
     let written=0;
     for(let i=0;i<queue.length;){
-      const first=load(queue[i].id),dest=await target(role,first);
-      const items=[],rows=[],paths=new Set(),policy=settings;
+      const first=load(queue[i].id),pin=first.target;
+      if(first.path && blocked.has(first.path)){i++;continue}
+      const items=[],rows=[],paths=new Set(),policy=reset>now()?{...settings,LOG_BATCH:true}:settings;
       let size=0;
       while(i<queue.length && size<policy.LOG_BATCH_KB*1024 && rows.length<5000){
         const item=queue[i],row=rows.length?load(item.id):first;
         if(rows.length && (!policy.LOG_BATCH || (!policy.LOG_GROUP_KEEPER && (row.index||first.index))))break;
-        if(row.target && (row.target.repo!==dest.repo || row.target.branch!==dest.branch || (row.target.id && row.target.id!==dest.id)))break;
+        if(row.target && (!pin || row.target.repo!==pin.repo || row.target.branch!==pin.branch || row.target.id!==pin.id))break;
         if(!row.target && first.target && rows.length)break;
-        if(row.path && paths.has(row.path))break;
+        if(row.path && (paths.has(row.path)||blocked.has(row.path)))break;
         if(row.path){
           const index=row.index && row.index.dir+'/INDEX.md';
           if(paths.size+1+Number(!!index&&!paths.has(index))>policy.LOG_BATCH_FILES)break;
@@ -213,9 +228,10 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
         }
         items.push(item);rows.push(row);size+=item.size;i++;
       }
-      if(!items.length)throw Error('Log binding mismatch');
-      for(const row of rows)if(!row.target || (!row.target.id && dest.id)){row.target=dest;persist(row)}
+      let dest;
       try {
+        dest=await target(role,first);
+        for(const row of rows)if(!row.target || (!row.target.id && dest.id)){row.target=dest;persist(row)}
         if(role==='audit'){
           const days=[...new Set(rows.flatMap(r=>r.events.map(e=>e.at.slice(0,10))))];
           const step=policy.LOG_BATCH?Math.floor(policy.LOG_BATCH_FILES/(usage.on?2:1)):1;
@@ -224,8 +240,22 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
       }
       catch(e){
         stats.failures++;stats.last_error='Log delivery failed; journal retained';
-        await live?.failed(dest.repo,e);
-        if(role==='logs')break; // an older tail must never overwrite a later one
+        if(dest)try{await live?.failed(dest.repo,e)}catch{}
+        for(const row of rows){row.failures=(row.failures||0)+1;persist(row)}
+        if(live && first.target && first.failures>=2 && !moved.has(first.id)){
+          try{
+            const next=await target(role,{});
+            if(next.repo.toLowerCase()!==first.target.repo.toLowerCase()){
+              for(const row of rows){row.target=next;row.failures=0;persist(row)}
+              moved.add(first.id);
+              stats.rerouted=(stats.rerouted||0)+rows.length;
+              await Promise.resolve(alert(role)).catch(()=>{});
+              i-=items.length;
+              continue;
+            }
+          }catch{} // Keep this group pinned; unrelated destinations can progress.
+        }
+        for(const row of rows)if(row.path)blocked.add(row.path);
         continue;
       }
       for(const item of items){ack(item);written+=item.n}
@@ -262,8 +292,38 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
   const metrics=()=>({...stats,files_per_batch:stats.batches?stats.files/stats.batches:0,journal_pending:pending.size});
   const audit={enabled,add,size:()=>count,flush:()=>flush('audit'),stats:()=>({enabled,sink:enabled?'repo':'off',buffered:count,...metrics()})};
   const upload=Object.assign(args=>confirm(stage(args)),{resolvesBranch:true});
-  return {audit,stage,confirm,upload,flush,metrics,start,configure,
-    settings:()=>({...settings,LOG_FLUSH_SECONDS:cadence()/1000}),
+  function snapshot(){
+    const rows=[],dropped=[];
+    let left=980000;
+    for(const id of [...pending.keys()].sort().reverse()){
+      const row=load(id),n=Buffer.byteLength(JSON.stringify(row))+1;
+      if(dropped.length || n>left){dropped.push(id);continue}
+      rows.push(row);left-=n;
+    }
+    return {rows:rows.reverse(),count:dropped.length,oldest:dropped.reverse().slice(0,12)};
+  }
+  async function replay(rows){
+    for(const row of rows){
+      if(pending.has(row.id))continue;
+      if(!/^\d{16}-[a-f0-9-]{36}$/.test(row.id) || !['logs','audit'].includes(row.role))throw Error('Invalid journal');
+      if(row.role==='audit'){
+        if(!enabled || !Array.isArray(row.events) || !row.events.every(e=>cleanEvent(e) && /^\d{4}-\d\d-\d\dT/.test(e.at)))throw Error('Invalid audit');
+        row.events=row.events.map(cleanEvent);
+      }else{
+        if(!env.LOG_KEEP_REPO || env.LOG_KEEP_REPO==='off' || !/^runner-logs\/\d{4}-\d\d\/(?:live\/run-\d+|run-\d+-job-\d+)\.txt$/.test(row.path) ||
+          (row.index && row.index.dir!==path.dirname(row.path).replaceAll('\\','/')))throw Error('Invalid log');
+      }
+      if(row.target){
+        const allowed=live?await live.resolve(row.role):{repo:row.role==='audit'?spec:env.LOG_KEEP_REPO};
+        if(![allowed.repo,...(allowed.old||[])].includes(row.target.repo))delete row.target;
+      }
+      persist(row);remember(row);
+    }
+    await flush();
+    return rows.every(row=>!pending.has(row.id));
+  }
+  return {audit,stage,confirm,upload,flush,metrics,start,configure,observe,snapshot,replay,
+    settings:()=>({...settings,LOG_FLUSH_SECONDS:cadence()/1000,configured_seconds:normal()/1000,rate_reset:reset>now()?reset:null}),
     close(){clearInterval(timer);timer=null;closing=true;return flush()},get interval(){return cadence()}};
 }
 

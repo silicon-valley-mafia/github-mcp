@@ -33,9 +33,11 @@ Owner `server_info.audit_log` retains original fields and adds `batches`, `files
 
 ## Failed publication during handover or Stop
 
-The outgoing runner waits for GitHub publication, rather than copying private log contents to Worker KV. This costs zero additional KV writes and no extra GitHub requests on an empty journal. `finishLogs` starts the journal drain alongside the final tail and any keeper sweep. While records remain, it awaits retries after 100, 200, 400, 800 and then 1000 ms per retry, within one deadline. A final check includes late admissions. Retries reuse the same pinned destination, log IDs, head reconciliation and existing write pacing. Records are removed only after confirmation.
+The outgoing runner first tries GitHub. `finishLogs` drains alongside the final tail and keeper sweep with delays of 100, 200, 400, 800 and then 1000 ms. After two failed attempts, an unavailable pinned group can move to a newly resolved private repository for that role. The runner reports a warning and requests an admin event. Other groups can proceed. Readers should order records by `at`, not physical line order: priority, retries and handover can reorder lines.
 
-The shared deadline is `AUDIT_SHUTDOWN_MS` (default 20000 ms, range 1000–60000 ms), or 5000 ms on memory restart. An Actions cancellation may give run.sh only 4 seconds. A transient failure that clears within the drain window no longer requires a successor to read the old VM disk. If GitHub remains unavailable through exit, the runner reports the unconfirmed count and retains the disk journal. This is not a cross-VM replica: forced VM destruction before confirmation can still lose those rows. No credential or log payload is sent to Worker KV.
+Shutdown reserves up to 3500 ms of `AUDIT_SHUTDOWN_MS` (default 20000 ms) for an authenticated Worker transfer if records remain. One KV put stores the newest complete rows within 980000 bytes under a unique `log-rescue:ROLE:UUID` key. Overflow is reported as an admin event with the oldest dropped count and up to 12 IDs. Boot and overlap checks at 90 and 300 seconds use the guard index (no ordinary KV access; installations without AUTH_GUARD use KV list). Replay syncs to disk, reconciles audit `log_id` and deletes the key only after publication. A hard kill, loss of the Worker connection or overflow can still lose data. Memory restart uses the local journal and a 5000 ms window.
+
+Below 10% remaining on the writing identity, the normal interval stretches fourfold up to 600 seconds without shortening a longer selection. Automatic grouping protects the low-rate window, not urgent events. `server_info.audit_log.settings` shows `configured_seconds`, effective `LOG_FLUSH_SECONDS` and `rate_reset` (epoch ms or null). The runner logs activation and restoration. Both cards warn below 10 seconds, above 600 seconds and when batching is off. `run.sh` does not force AUDIT_FLUSH_MS; saved settings win.
 
 ## Admin controls (hosted runner)
 
@@ -50,7 +52,7 @@ Open **Log writes** in classic Settings or **More → Server settings** in `/adm
 | LOG_COALESCE_HEARTBEATS | on | on/off | Keep one heartbeat per minute. |
 | LOG_SKIP_IDENTICAL | on | on/off | Avoid unchanged tail and tree publications. |
 | LOG_GROUP_KEEPER | on | on/off | Group completed job logs with a shared index. |
-| LOG_SHUTDOWN_RETRIES | 20 | 0–100 | Additional drain attempts after the initial flush. |
+| LOG_SHUTDOWN_RETRIES | 20 | 1–100 | Additional drain attempts after the initial flush. |
 | LOG_SHUTDOWN_SECONDS | 20 | 1–60 | Retry window bounded by the outer shutdown deadline. |
 
 These process environment values are startup fallbacks. A saved admin snapshot takes precedence, including over `AUDIT_FLUSH_MS`, which otherwise applies when `LOG_FLUSH_SECONDS` is unset. `server_info.audit_log.settings` shows active values. The shared disk journal and immediate critical, security and emergency flushes cannot be disabled by these controls. Existing PC and file sink policies are separate.

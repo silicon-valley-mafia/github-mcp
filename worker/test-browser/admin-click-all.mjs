@@ -1130,6 +1130,11 @@ try {
       await page.waitForSelector('#lwFlush:enabled');
       const logs=page.locator('#logWrites');
       step('Log writes live counters',await logs.locator('input').count()===9 && (await logs.innerText()).includes('Journal backlog: 3'));
+      await logs.locator('#lw-LOG_FLUSH_SECONDS').fill('9');
+      await logs.getByText(/frequent writes/).waitFor();
+      await logs.locator('#lw-LOG_FLUSH_SECONDS').fill('601');
+      await logs.getByText(/over ten minutes/).waitFor();
+      await logs.locator('#lw-LOG_FLUSH_SECONDS').fill('60');
       await logs.locator('#lw-LOG_BATCH_FILES').fill('32');
       await logs.locator('#lwSave').click();
       await logs.getByText('Saved. Applies on the next runner pull.').waitFor();

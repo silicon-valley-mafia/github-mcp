@@ -39,6 +39,13 @@ export async function tokenStatusGate(env, content, at, kind = 'token') {
 }
 
 export async function cronOperation(state,b) {
+  if(b.op==='cron_log_rescue' && /^log-rescue:[ab]:$/.test(b.prefix)){
+    if(b.action==='list')return Response.json({keys:[...(await state.storage.list({prefix:b.prefix,limit:8})).keys()]});
+    if(!b.key?.startsWith(b.prefix))return Response.json({}, {status:400});
+    if(b.action==='add')await state.storage.put(b.key,Date.now());
+    if(b.action==='remove')await state.storage.delete(b.key);
+    return Response.json({});
+  }
   const statusOp = /^cron_(token|connect)_(claim|confirm)$/.exec(b.op);
   if (statusOp) {
     const key = `cron:${statusOp[1]}_status`;

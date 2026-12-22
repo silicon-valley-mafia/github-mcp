@@ -177,7 +177,7 @@ test("3a expiry boundary: expires_at == now is expired on BOTH sides; 1 ms befor
 });
 
 // ---------- edits ----------
-const editAction = (edit, rid = "r-e") => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit });
+const editAction = (edit, rid = "r-e") => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, base_rev:1, edit });
 function modelAfterEdit(classicRow, def, edit) {
   const t = translateRow(classicRow, ID, { default_tier: def });
   const st = emptyState({ default_tier: def }); st.rows[ID] = t.row;

@@ -34,7 +34,6 @@ export function nextPage(signedIn, mode, nonce, build = '', newUi = false, retir
     <link nonce="${nonce}" rel="stylesheet" href="${url(css)}">
     <script nonce="${nonce}" type="module" src="${url(js)}" ${chunks}></script></head>
     <body data-build="${signedIn ? safeBuild : ''}"${signedIn ? ` data-ui="${newUi?'new':'classic'}"${retire?' data-retire="yes"':''}` : ''}>${signedIn ? '<svg aria-hidden="true" width="0" height="0" hidden></svg><main></main>' : login}
-    ${signedIn?`<script nonce="${nonce}" src="/admin/assets/log-writes.js"></script>`:''}
     <noscript>Enable JavaScript to use this page.</noscript></body></html>`;
   return new Response(html, { headers: {
     'Content-Type': 'text/html; charset=utf-8',

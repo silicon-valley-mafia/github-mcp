@@ -74,6 +74,7 @@ import {signingStatus} from './signing-key.js';
 export const VERSION = "0.42.0";
 import { policyOn, policyScope, seedPolicy } from './policy-copy.js';
 import { flushPolicy, tracking } from './policy-follow.js';
+import {rescue} from './log-rescue.js';
 import {logKey,logConfig} from './admin-next/log-writes.js';
 import { handleAdmin, adminCleanupTick, snapshotTick, recoverStorage, getRepoVariables } from './admin.js';
 import { coordinate,validPlan } from './storage-roles.js';
@@ -2244,6 +2245,14 @@ export default {
     const path = u.pathname.replace(/\/+$/, "") || "/";
     // Authenticate before reading the body. Only a parsed coordinator read
     // can skip settings; mutations keep the ordinary wrapped environment.
+    if(path==='/runner/log-rescue' && request.method==='POST'){
+      if(!rawEnv.RUNNER_KEY || !await runnerKeyOk(request,rawEnv))return json({},401);
+      const body=await readBodyCapped(request,1048576,true);
+      if(body.tooLarge)return json({},413);
+      let data;
+      try{data=JSON.parse(body.text)}catch{return json({},400)}
+      return rescue(rawEnv,data,text=>storageEvent(rawEnv,text)).catch(()=>json({},503));
+    }
     const storagePost = (path==='/runner/storage' || path==='/runner/storage/drill') && request.method==='POST';
     let storageData, storageError;
     if (storagePost) {

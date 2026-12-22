@@ -9,6 +9,8 @@ name = "github-mcp"
 # Entry = index.js (the Worker) + the TimedShadow and PolicyBook classes (need cloudflare:workers; see worker-entry.js).
 main = "src/worker-entry.js"
 compatibility_date = "2026-11-01"
+# Synchronous HMAC inside TimedShadow's SQLite transaction.
+compatibility_flags = ["nodejs_compat"]
 workers_dev = true
 
 [[kv_namespaces]]

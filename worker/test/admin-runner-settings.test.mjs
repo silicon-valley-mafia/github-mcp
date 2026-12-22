@@ -89,7 +89,14 @@ test('Log writes: signed admin only, saved KV reaches authenticated pull, live f
   assert.match(env.STATE.m.get('admin'),/owner requested Flush now/);
   for(const route of ['/admin/server','/admin/next/more/server']){
     const r=await worker.fetch(new Request('https://x.workers.dev'+route,{headers:{cookie}}),env,ctx);
-    assert.match(await r.text(),/script nonce="[a-f0-9]+" src="\/admin\/assets\/log-writes.js"/);
+    const html=await r.text();
+    if(route==='/admin/server')assert.match(html,/script nonce="[a-f0-9]+" src="\/admin\/assets\/log-writes.js"/);
+    else {
+      assert.doesNotMatch(html,/assets\/log-writes.js/);
+      const src=html.match(/data-server="([^"]+)"/)[1];
+      const asset=await worker.fetch(new Request('https://x.workers.dev'+src,{headers:{cookie}}),env,ctx);
+      assert.match(await asset.text(),/Flush now/);
+    }
   }
 });
 

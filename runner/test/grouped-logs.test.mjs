@@ -196,8 +196,9 @@ test('live settings: file cap, keeper grouping and batching switches retain mand
   assert.equal(w.settings().LOG_BATCH,false);
 });
 
-test('shutdown configuration limits retry count and timeout; zero retries still flushes',async t=>{
-  for(const [retries,seconds,n] of [[0,20,1],[2,20,3],[20,1,4]]){
+test('shutdown configuration limits retry count and timeout; one retry is mandatory',async t=>{
+  assert.throws(()=>fixture(t).open().configure({LOG_SHUTDOWN_RETRIES:0}));
+  for(const [retries,seconds,n] of [[1,20,2],[2,20,3],[20,1,4]]){
     const f=fixture(t),w=f.open();
     w.configure({LOG_SHUTDOWN_RETRIES:retries,LOG_SHUTDOWN_SECONDS:seconds});
     f.offline(true);w.audit.add([event]);
@@ -207,6 +208,76 @@ test('shutdown configuration limits retry count and timeout; zero retries still 
     assert.equal(w.metrics().failures,n);
     assert.equal(w.metrics().journal_pending,1);
   }
+});
+
+test('C1 old repository gone: retry resolves the new role and alerts',async t=>{
+  const f=fixture(t),alerts=[];
+  let repo='me/a';
+  const live={resolve:()=>({repo}),failed(){},privateRepo:(_,s)=>{
+    if(s!==repo)throw Error('gone');
+    return {id:s,default_branch:'main'};
+  }};
+  const w=f.open({live,alert:role=>alerts.push(role)});
+  w.audit.add([event]);f.offline(true);await w.flush();
+  repo='me/new';f.offline(false);w.audit.add([event]);await w.flush();
+  assert.equal(w.metrics().written,2);
+  assert.equal(w.metrics().journal_pending,0);
+  assert.deepEqual(alerts,['audit']);
+  assert.ok(f.calls.at(-1).includes('/me/new/'));
+});
+
+test('D1 single failure write, replay after lost ack and delete only on success',async t=>{
+  const {logRescue}=await import('../log-rescue.mjs');
+  const {rescue}=await import('../../worker/src/log-rescue.js');
+  const a=fixture(t),b=fixture(t),kv=new Map(),events=[];
+  let puts=0,lose=true;
+  const STATE={put(k,v){puts++;kv.set(k,v)},get:k=>JSON.parse(kv.get(k)),delete:k=>kv.delete(k),
+    list:()=>({keys:[...kv.keys()].map(name=>({name}))})};
+  const r=logRescue({WORKER_URL:'https://fixture'},(_,init)=>{
+    const body=JSON.parse(init.body);
+    if(lose && body.op==='ack')throw Error('lost');
+    return rescue({STATE},body,x=>events.push(x));
+  });
+  const outgoing=a.open();
+  await r.stop(outgoing,outgoing.close(),1000);
+  assert.equal(puts,0);
+  a.offline(true);
+  outgoing.stage({files:[{path:'runner-logs/2026-12/live/run-1.txt',bytes:Buffer.alloc(800000)}]});
+  outgoing.audit.add([event]);
+  await r.stop(outgoing,outgoing.flush(),1000);
+  assert.equal(puts,1);assert.match(events[0],/1 oldest dropped/);
+  const incoming=b.open();
+  await assert.rejects(r.recover(incoming),/lost/);
+  assert.equal(kv.size,1);
+  lose=false;await r.recover(incoming);
+  assert.equal(kv.size,0);
+  assert.equal(JSON.parse(b.files.get('github-mcp-usage/2026-12/2026-12-22.json')).events,1);
+});
+
+test('D1 guard index: no normal KV access, one KV write, confirmed deletion',async()=>{
+  const {rescue}=await import('../../worker/src/log-rescue.js');
+  const {cronOperation}=await import('../../worker/src/cron-state.js');
+  const index=new Map(),storage={put:(k,v)=>index.set(k,v),delete:k=>index.delete(k),list:()=>index};
+  const AUTH_GUARD={idFromName:n=>n,get:()=>({fetch:(_,init)=>cronOperation({storage},JSON.parse(init.body))})};
+  let reads=0,puts=0,value;
+  const STATE={put(k,v){puts++;value=v},get(){reads++;return JSON.parse(value)},delete(){value=null}};
+  const call=async b=>(await rescue({STATE,AUTH_GUARD},{role:'a',...b})).json();
+  await call({op:'read'});assert.equal(reads,0);
+  await call({op:'save',rows:[{id:'sample'}]});assert.equal(puts,1);
+  const {key,rows}=await call({op:'read'});
+  assert.equal(rows[0].id,'sample');
+  await call({op:'ack',key});assert.equal(index.size,0);assert.equal(value,null);
+});
+
+test('D2 rate response below 10 percent stretches cadence until reset',t=>{
+  const f=fixture(t),logs=[],w=f.open({log:m=>logs.push(m)});
+  const rate=n=>w.observe(new Headers({'x-ratelimit-remaining':String(n),'x-ratelimit-limit':'5000','x-ratelimit-reset':'60'}));
+  rate(500);assert.equal(w.interval,60000);
+  rate(499);assert.equal(w.settings().LOG_FLUSH_SECONDS,240);
+  assert.equal(logs.length,1);
+  w.configure({LOG_FLUSH_SECONDS:200});assert.equal(w.interval,600000);
+  w.configure({LOG_FLUSH_SECONDS:3600});assert.equal(w.interval,3600000);
+  w.configure({LOG_FLUSH_SECONDS:1});f.setTime(60000);assert.equal(w.interval,1000);
 });
 
 test('Stop, handover, SIGTERM and memory restart share final drain including late keeper writes',async t=>{

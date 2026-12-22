@@ -7,7 +7,7 @@ export const logFields={
   LOG_COALESCE_HEARTBEATS:['Coalesce heartbeats',true,'Keep one heartbeat per minute.'],
   LOG_SKIP_IDENTICAL:['Skip identical writes',true,'Skip unchanged tails and avoid empty commits.'],
   LOG_GROUP_KEEPER:['Group keeper writes',true,'Publish completed job logs together with their monthly index.'],
-  LOG_SHUTDOWN_RETRIES:['Shutdown flush retries',20,'Retry failed deliveries this many times before exit.',0,100],
+  LOG_SHUTDOWN_RETRIES:['Shutdown flush retries',20,'Retry failed deliveries this many times before exit.',1,100],
   LOG_SHUTDOWN_SECONDS:['Shutdown timeout (s)',20,'Limit final retries to this time within the process shutdown deadline.',1,60]
 };
 export const logKey='log_writes_v1';
@@ -66,6 +66,13 @@ export const cardScript=String.raw`
         else{input.type='number';input.min=lo;input.max=hi;input.required=true;input.value=d.values[key]}
         l.append(input);row.append(l,el('br'),el('small',help+' Default: '+(flag?(def?'on':'off'):def+' ('+lo+'–'+hi+')')));form.append(row);
       }
+      const warning=el('p');warning.setAttribute('role','alert');form.append(warning);
+      function warn(){
+        const s=inputs.LOG_FLUSH_SECONDS.valueAsNumber;
+        warning.textContent=(!inputs.LOG_BATCH.checked||s<10?'Warning: frequent writes can exhaust the GitHub request limit. ':'')+
+          (s>600?'Warning: logs may stay on this machine for over ten minutes.':'');
+      }
+      form.addEventListener('input',warn);warn();
       button('Save log writes','lwSave',async()=>{
         const values={};
         for(const [key,i] of Object.entries(inputs)){
@@ -84,9 +91,6 @@ export const cardScript=String.raw`
   function find(){
     const old=document.getElementById('logWritesHost');
     if(old){if(document.getElementById('app')?.style.display==='block')mount(old);return}
-    if(!location.pathname.replace(/\/$/,'').endsWith('/more/server'))return;
-    const heading=Array.from(document.querySelectorAll('main h3')).find(h=>h.textContent==='Runner settings');
-    if(heading?.parentElement?.parentElement)mount(heading.parentElement.parentElement);
   }
   new MutationObserver(find).observe(document.body,{childList:true,subtree:true,attributes:true,attributeFilter:['style']});
   find();

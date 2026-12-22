@@ -21,6 +21,18 @@ function shimStorage() {
   const tbl = (t) => { if (!tables.has(t)) throw new Error("no such table: " + t); return tables.get(t); };
   const out = (rows) => rows.map((r) => ({ ...r }));
   const H = new Map();
+  H.set(SQL.createSpent,()=>{if(!tables.has("spent"))tables.set("spent",new Map());return []});
+  H.set(SQL.anyRow("spent"),()=>[...tbl("spent").values()].slice(0,1));
+  H.set(SQL.isSpent,id=>tbl("spent").has(id)?[{id}]:[]);
+  H.set(SQL.markSpent,id=>{tbl("spent").set(id,{id});return []});
+  H.set(SQL.oldTombstones,(cutoff,n)=>[...tbl("receipts").values()]
+    .filter(r=>r.protected===0 && r.tombstone===1 && r.at_ms<cutoff)
+    .sort((a,b)=>a.at_ms-b.at_ms).slice(0,n));
+  H.set(SQL.dropReceipt,id=>{
+    const row=tbl("receipts").get(id);
+    if(row?.tombstone===1 && !row.protected)tbl("receipts").delete(id);
+    return [];
+  });
   H.set(SQL.createSeeds, () => { if (!tables.has("seeds")) tables.set("seeds", new Map()); return []; });
   H.set(SQL.indexSeeds, () => []);
   H.set(SQL.oldSeedTombstones, (h, lim) => [...tbl("seeds").values()].filter((r) => r.tombstone === 1 && r.at_ms < h).sort((a, b) => a.at_ms - b.at_ms).slice(0, lim).map((r) => ({ id: r.id, at_ms: r.at_ms, body: r.body })));
@@ -244,13 +256,70 @@ const world = () => {
   return s;
 };
 const start = (extra = {}) => ({ type: "start", request_id: "r-start", id: ID, generation: 1, base_rev: 1, stop_epoch: 0, duration_minutes: 60, patch: { tier: "read-write" }, ...extra });
-const label = (i, id = ID) => ({ type: "permanent_edit", request_id: "lbl-" + id.slice(0, 2) + "-" + i, id, generation: 1, edit: { kind: "owned", fields: { label: "name " + i } } });
+const label = (i, id = ID) => ({ type: "permanent_edit", request_id: "lbl-" + id.slice(0, 2) + "-" + i, id, generation: 1, base_rev:1, edit: { kind: "owned", fields: { label: "name " + i } } });
 const dump = (storage) => JSON.stringify([...storage._tables()].map(([t, m]) => [t, [...m].sort()]).sort());
 const dumpState = (storage) => JSON.stringify([...storage._tables()].filter(([t]) => t !== "seeds").map(([t, m]) => [t, [...m].sort()]).sort()); // all but the id-binding receipts
 const mk = (storage, clock) => new TimedShadow({ storage }, {}, { now: () => clock.t });
 const UNAVAILABLE_KEYS = ["available", "detail", "ok", "reason", "shadow_only"];
 
 for (const [name, make] of BACKENDS) {
+  test(`[${name}] S6d history retention: prune bodies in batches, never replay a spent id`,()=>{
+    const storage=make(),clock={t:T0};
+    writeState(storage,world());
+    const open=()=>new TimedShadow({storage},{TIMED_HISTORY_DAYS:"10"},{now:()=>clock.t});
+    const d=open(),live=d.command(start({duration_minutes:null})).receipt.grant_id;
+    const old=d.command(start({id:ID2,request_id:"old"})).receipt.grant_id;
+    assert.ok(d.command({type:"end",id:ID2,generation:1,grant_id:old,grant_rev:1,request_id:"end-old"}).ok);
+    for(let i=0;i<25;i++)assert.ok(d.command(label(i)).ok);
+    const tick=()=>d.command({type:"reconcile"});
+    clock.t+=10*DAY;tick();tick();
+    assert.ok(storage._tables().get("grants").has(old));
+    clock.t+=7*DAY;tick();
+    assert.ok(!storage._tables().get("grants").has(old));
+    assert.equal(storage._tables().get("receipts").size,28);
+    clock.t++;tick();
+    assert.equal(storage._tables().get("receipts").size,8);
+    tick();
+    assert.deepEqual([...storage._tables().get("receipts").keys()],["r-start"]);
+    assert.equal(open().command(label(0)).receipt.code,"request_expired");
+    assert.equal(open().read(ID).grant.grant_id,live);
+    storage.db?.close();
+  });
+  test(`[${name}] S6d keyed shadow: authenticates terms and receipts, rejects rotation and downgrade`,()=>{
+    const storage=make();
+    writeState(storage,world());
+    const open=key=>new TimedShadow({storage},key?{TIMED_FINGERPRINT_KEY:key}:{},{now:()=>T0});
+    const key="synthetic-timed-secret-for-tests-only",d=open(key);
+    const issued=d.command(start()),id=issued.receipt.grant_id;
+    assert.equal(issued.ok,true);
+    assert.equal(open(key).read(ID).decision.elevated,true);
+    assert.deepEqual(open(key).command(start()).receipt,issued.receipt);
+    assert.equal(d.command(start({duration_minutes:61})).receipt.code,"request_id_reused");
+    const tables=storage._tables(),g=JSON.parse(tables.get("grants").get(id));
+    assert.match(g.terms_hash,/^h1:[0-9a-f]{64}$/);
+    assert.match(JSON.parse(tables.get("receipts").get("r-start")).fp,/^h1:[0-9a-f]{64}$/);
+    assert.ok(!dump(storage).includes(key));
+    for(const other of ["different-synthetic-key-of-at-least-32-characters","short",null]){
+      assert.equal(open(other).read(ID).available,false);
+      assert.equal(open(other).command(start()).receipt.code,"request_id_reused");
+    }
+    g.patch.tier="full";
+    storage.sql.exec(SQL.upsertGrant,id,ID,"active",null,JSON.stringify(g));
+    assert.equal(d.read(ID).detail,"terms_mismatch");
+    storage.db?.close();
+  });
+  test(`[${name}] blank and short fingerprint keys use the absent-key shadow checksum`,()=>{
+    const storage=make();writeState(storage,world());
+    const open=secret=>new TimedShadow({storage},{TIMED_FINGERPRINT_KEY:secret},{now:()=>T0});
+    const first=open(undefined).command(start());
+    assert.ok(first.ok);
+    for(const value of [""," ".repeat(40),"x".repeat(31),"   short   "]){
+      assert.deepEqual(open(value).command(start()).receipt,first.receipt);
+      assert.equal(open(value).read(ID).decision.elevated,true);
+    }
+    assert.equal(open("x".repeat(32)).read(ID).available,false);
+    storage.db?.close();
+  });
   test(`[${name}] S5e-02 ended grants age out in batches; active grants and spent IDs survive`,()=>{
     const storage=make(), clock={t:T0};
     writeState(storage,world());
@@ -916,6 +985,9 @@ test("fix 4 d: real SQLite - the cleanup query SEARCHes the (protected, tombston
   const s = realStorage();
   new TimedShadow({ storage: s }, {}, { now: () => T0 });
   const plan = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.expiredReceipts).all(T0, 20).map((r) => r.detail).join(" | ");
+  const tombPlan=s.db.prepare("EXPLAIN QUERY PLAN "+SQL.oldTombstones).all(T0,20).map(r=>r.detail).join(" | ");
+  assert.match(tombPlan,/SEARCH receipts USING INDEX receipts_age/,tombPlan);
+  assert.doesNotMatch(tombPlan,/SCAN receipts|TEMP B-TREE/,tombPlan);
   assert.match(plan, /SEARCH receipts USING INDEX receipts_age \(protected=\? AND tombstone=\? AND at_ms<\?\)/, plan);
   assert.doesNotMatch(plan, /SCAN receipts|TEMP B-TREE/, plan);
   const p2 = s.db.prepare("EXPLAIN QUERY PLAN " + SQL.protectedOf).all("x", 20).map((r) => r.detail).join(" | ");

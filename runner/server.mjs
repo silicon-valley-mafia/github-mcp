@@ -11,6 +11,7 @@ import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
 import { withCallContext, infoOwner, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
+import {logRescue} from './log-rescue.mjs';
 import { groupedLogs, finishLogs } from './grouped-logs.mjs';
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
@@ -498,6 +499,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const startedAt = new Date().toISOString();
   let watchdog;
   const extraStatus = () => ({ ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
+    ...(audit?.stats?.().rerouted?{log_rerouted:audit.stats().rerouted}:{}),
     version: SERVER_VERSION, started_at: startedAt, max_minutes: Number(process.env.MAX_MINUTES) || null,
     ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}),
     ...(heartbeat ? { heartbeat: heartbeat.stats() } : {}), ...(liveLog ? { live_log: liveLog.stats() } : {}) });
@@ -588,8 +590,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   // #157: without it the log writes are internal area "audit" (INTERNAL_TOKEN), in a clean context (no caller limits).
-  const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : internalGh("audit", gh, { inherit: false });
-  const logsGh = internalGh("logs", gh, { inherit: false });
+  const rescue=process.env.WORKER_URL?logRescue(process.env):null;
+  const monitored=client=>async(url,init)=>{
+    const response=await client(url,init);
+    if(init.method!=='GET')writer.observe(response.headers);
+    return response;
+  };
+  const logGh=makeGh(token,monitored((url,init)=>pool.fetch(url,init)),{credentialKind:pool.credentialKind});
+  const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN,monitored(fetch)) : internalGh("audit", logGh, { inherit: false });
+  const logsGh = internalGh("logs", logGh, { inherit: false });
   const adminGh=makeGh(token);
   const liveStorage=process.env.GITHUB_ACTIONS==='true' && process.env.WORKER_URL &&
     !storageConfig().off && String(process.env.STORAGE_ROLLOVER||'auto').toLowerCase()==='auto'
@@ -603,6 +612,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const sink = auditSink();
   if (sink.warning) console.log(`audit log: ${sink.warning}`);
   const writer=groupedLogs({clients:{audit:auditGh,logs:logsGh},live:liveStorage,commit:commitChanges,
+    alert:()=>rescue?.alert(),
     env:{...process.env,AUDIT_LOG_REPO:sink.mode==='repo'?process.env.AUDIT_LOG_REPO:''},
     // #160 part 2b: last known calls left per token source, from GitHub's own reply headers
     rateSample: () => (pool.stats().sources || []).filter((s) => s.enabled && Number.isFinite(s.remaining))
@@ -617,6 +627,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   };
   const interval=sink.mode==='file'?auditSettings().flushMs:writer.interval;
   writer.flush();
+  if(rescue && (writer.audit.enabled || process.env.LOG_KEEP_REPO)){
+    const recover=()=>rescue.recover(writer).catch(()=>console.warn('Log journal recovery deferred'));
+    recover();
+    // The successor may already be running when the old VM drains.
+    for(const ms of [90000,300000])setTimeout(recover,ms).unref();
+  }
   // TODO #77 queue: OFF unless QUEUE=on (then QUEUE_CONCURRENCY / QUEUE_MAX_PENDING / QUEUE_MAX_WAIT_MS apply).
   const queue = makeQueue(queueConfig());
   const idem = makeIdempotencyStore();
@@ -731,7 +747,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     // GitHub calls); run.sh waits AUDIT_SHUTDOWN_MS + 5 s for this process before killing it.
     let leaving = null;
     const last = () => leaving || (leaving = Promise.race([
-      Promise.allSettled([h.downloads.drain(),finalLogs(shutdownMs(process.env))]),
+      Promise.allSettled([h.downloads.drain(),rescue?
+        rescue.stop(writer,finalLogs(shutdownMs(process.env)),shutdownMs(process.env)).catch(()=>console.error('Log journal transfer failed')):
+        finalLogs(shutdownMs(process.env))]),
       new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => {
         const pending = h.downloads.pending();
         const remaining=writer.metrics().journal_pending;
