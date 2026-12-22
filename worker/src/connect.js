@@ -9,6 +9,11 @@ export const CONNECT_KV = "connect_app";
 export const CONNECT_STATUS_KV = "connect_app_status";
 const ID_RE = /^\d{1,20}$/;
 const LOGIN_RE = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+export function installation(row) {
+  if (!row || !['number','string'].includes(typeof row.id) || !ID_RE.test(String(row.id)) ||
+      typeof row.account !== 'string' || !LOGIN_RE.test(row.account)) return null;
+  return {id:String(row.id),account:row.account.toLowerCase()};
+}
 const str = (v, n) => (v === null || v === undefined ? null : String(v).slice(0, n));
 
 export async function loadApprovals(env) {
@@ -28,8 +33,8 @@ export async function saveConnectStatus(env, b, now = () => new Date()) {
     if (p && typeof p === "object") for (const [k, v] of Object.entries(p).slice(0, 40)) if (/^[a-z_]{1,40}$/.test(k) && (v === "read" || v === "write" || v === "admin")) o[k] = v;
     return o;
   };
-  const installations = arr.filter((x) => x && ID_RE.test(String(x.id)) && LOGIN_RE.test(String(x.account || ""))).map((x) => ({
-    id: String(x.id), account: String(x.account).toLowerCase(), type: x.type === "Organization" ? "Organization" : "User",
+  const installations = arr.filter(installation).map((x) => ({
+    ...installation(x), type: x.type === "Organization" ? "Organization" : "User",
     repository_selection: x.repository_selection === "all" ? "all" : "selected",
     repos: Number.isFinite(Number(x.repos)) && x.repos !== null ? Math.max(0, Math.round(Number(x.repos))) : null,
     permissions: perms(x.permissions), suspended: !!x.suspended, created_at: str(x.created_at, 40), reason: x.reason == null ? null : scrubEvent(x.reason).slice(0, 200),

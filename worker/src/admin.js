@@ -87,7 +87,7 @@ export function retirementDue(env, now=Date.now()) {
 }
 
 import { BACKSTOPS } from "./schedule-backstop.js";
-import { backupsView, backupsAdmin, storeCatalog, restoreState, applyProfileRows, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
+import { backupsView, backupsAdmin, storeCatalog, restoreState, applyProfileRows, BACKUP_WORKFLOW, validSaveName, presetNameError, checkedPreset } from "./backups.js";
 import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, lastOffer, carryReceipts } from "./admin-events-routes.js";
 import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
 import {inboxOn} from './pc-inbox-client.js';
@@ -1543,21 +1543,16 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/presets" && request.method === "POST") {
     const b = postBody;
     const name = String(b.name || "").trim();
-    if (!/^[A-Za-z0-9 _.()+-]{1,40}$/.test(name)) return j({ error: "preset name: 1-40 letters, digits, spaces or _ . ( ) + -" }, 400);
-    if (name === 'prototype' || Object.hasOwn(Object.prototype, name)) return j({ error: 'reserved preset name' }, 400);
-    if (Object.prototype.hasOwnProperty.call(BUILTIN_PRESETS, name)) return j({ error: `"${name}" is a built-in preset; choose another name` }, 400);
+    const error = presetNameError(name);
+    if (error) return j({error},400);
     const data = (await seedExistingKeys(env, clientKeys(env))).data;
     const all = Object.assign(Object.create(null), data.presets && typeof data.presets === 'object' ? data.presets : {});
     if (b.action === "save") {
       const f = b.fields && typeof b.fields === "object" ? b.fields : {};
-      if (f.tier !== undefined && !TIERS.includes(f.tier)) return j({ error: `tier must be one of ${TIERS.join(", ")}` }, 400);
-      if (parseWorkflowWrites(f.workflow_writes) === undefined) return j({ error: "workflow_writes must be off, on, or a list of owner/repo / !owner/repo" }, 400);
-      if (parseExtraTokens(f.extra_tokens) === undefined) return j({ error: "extra_tokens must be default, all, none, or a list of extra token names" }, 400);
-      if (parseTokenChoice(f.token_choice) === undefined) return j({ error: "token_choice must be auto, user or reserve" }, 400);
-      if (parseTokenAccess(f.token_access) === undefined) return j({ error: "GitHub tokens it may use: default, or a list of main, reserve and extra token names" }, 400);
+      const {fields:n,error} = checkedPreset(f);
+      if (error) return j({error},400);
       if (!Object.hasOwn(all, name) && Object.keys(all).length >= PRESETS_MAX) return j({ error: `at most ${PRESETS_MAX} presets; delete one first` }, 400);
-      const n = normalizeProfile(f, "read-only");
-      all[name] = { fields: presetFields(n), saved_at: new Date().toISOString() };
+      all[name] = { fields:n, saved_at: new Date().toISOString() };
       // B4: Recent admin events shows the line as before; the event files get the tier and a COUNT of the repo patterns, not what was typed
       logEvent(s, `preset "${name}" saved: ${n.tier}${n.repos.length ? `, repos ${n.repos.join(" ")}` : ""}`, `preset "${name}" saved: ${n.tier}, ${n.repos.length} repo pattern(s)`);
     } else if (b.action === "delete") {

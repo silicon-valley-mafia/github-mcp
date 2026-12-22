@@ -34,6 +34,7 @@ test('replace: one token-store write, same identity, policy and routing', async 
   assert.equal(after.version, before.version + 1);
   assert.equal(after.tokens.length, 1);
   const token = after.tokens[0];
+  assert.equal(token.hint,replacement.slice(-4));
   assert.ok(await openToken(env.RUNNER_KEY, token) === replacement);
   for (const field of ['name','added_at','scope','use','prefer']) assert.deepEqual(token[field],before.tokens[0][field]);
   for (const field of ['groups','internal_token','repo_rules','repo_rules_raw','prefer_default']) assert.deepEqual(after[field],before[field]);
