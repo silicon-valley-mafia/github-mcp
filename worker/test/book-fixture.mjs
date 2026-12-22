@@ -4,7 +4,7 @@ import { writerScope } from '../src/policy-writer.js';
 const sqlite = await import('node:sqlite').catch(()=>null);
 export const modes = sqlite ? ['kv','book'] : ['kv'];
 export const bookOptions = {skip:!sqlite && 'requires node:sqlite'};
-export function publisher(t,kv) {
+export function publisher(t,kv,guard) {
   const db=new sqlite.DatabaseSync(':memory:');
   t.after(()=>db.close());
   const storage={sql:{exec(q,...args){
@@ -15,7 +15,7 @@ export function publisher(t,kv) {
     try {const result=fn();db.exec('COMMIT');return result;}
     catch(e){db.exec('ROLLBACK');throw e;}
   }};
-  const reopen=()=>new PolicyPublisher({storage},kv);
+  const reopen=()=>new PolicyPublisher({storage},kv,guard);
   return {db,reopen,book:reopen()};
 }
 // Give each trace a fresh private Book with exactly the same preimage as KV.

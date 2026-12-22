@@ -221,6 +221,7 @@ async function parity(M) {
     const xb = await xr.clone().json().catch(() => ({}));
     await M.idle();
     out.oauth_while_admin_read_hangs = { disable_finished_meanwhile: disableDone, exchange_finished_meanwhile: exchangeDone, admin_reads_waiting: stuck, disable: dr,
+      profile_retirements: w.ops.filter(o=>o==='o profile_retire').length,
       exchange: { status: xr.status, fields: Object.keys(xb).sort(), token: typeof xb.access_token },
       kv_writes: w.ops.filter((o) => /^kv (put|delete) /.test(o)).map((o) => o.replace(/(oauth_grant:|oauth_code:|oauth:|conn:)[A-Za-z0-9_-]+/g, "$1*")), lock_calls: w.ops.filter((o) => o.startsWith("o ")).length }; }
 
@@ -621,6 +622,10 @@ for (const [instant, due] of [
   // Keep the original due snapshot intact. Before 03:30 only the expected
   // housekeeping write differs; never filter it out of the observed operations.
   const expected = structuredClone(MAIN);
+  // #588: the exchange saves a profile. Pin exactly one new pre-put
+  // retirement in addition to the original eight object calls.
+  expected.oauth_while_admin_read_hangs.profile_retirements=1;
+  expected.oauth_while_admin_read_hangs.lock_calls++;
   for (const pause of ["delete", "mark"]) {
     const key = `oauth_while_expiry_${pause}_hangs_cron`;
     const writes = expected[key].kv_writes;
