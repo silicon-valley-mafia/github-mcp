@@ -27,7 +27,8 @@ test("extraAdmin add / prefer / default / remove; the token never comes back", a
   const a = await extraAdmin(env, { action: "add", name: "Friend", token: TOK }, { fetchImpl });
   assert.equal(a.ok, true);
   assert.equal(a.added.account, "friend");
-  assert.equal(a.tokens[0].hint, "ghp_…AAAA");
+  assert.equal(a.tokens[0].hint, "AAAA");
+  assert.equal(publicView({tokens:[{hint:'ghp_…AAAA'}]}).tokens[0].hint,'AAAA');
   assert.ok(!JSON.stringify(a).includes(TOK));
   assert.ok(![...env.STATE.m.values()].join("").includes(TOK), "KV holds no plain token");
   assert.equal((await extraAdmin(env, { action: "add", name: "friend", token: TOK }, { fetchImpl })).status, 409);

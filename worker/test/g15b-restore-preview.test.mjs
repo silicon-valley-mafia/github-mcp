@@ -46,6 +46,7 @@ test("G15b: dry_run restore changes nothing, returns + stores a per-connection d
   await env.STATE.put("profiles", JSON.stringify({ connections: { [id]: { tier: "read-only", label: "live" } }, presets: {} }));
   await env.STATE.put("extra_tokens", JSON.stringify({ version: 1, prefer_default: "mine", tokens: [{ name: "friend", enc: "E", iv: "I", hint: "h", prefer: "default" }] }));
   await env.STATE.put("connect_app", JSON.stringify({ approved: { "1": { account: "old" } } }));
+  await env.STATE.put('connect_app_status',JSON.stringify({installations:[{id:'42',account:'pal'}]}));
   const before = new Map(env.STATE.m);
   const r = await control(env, fullBody(id, true));
   assert.equal(r.r.status, 200, JSON.stringify(r.d));

@@ -9,6 +9,11 @@ W=${W%/}
 OWNER=${GITHUB_REPOSITORY_OWNER:?run inside GitHub Actions or set GITHUB_REPOSITORY_OWNER}
 REPO=${GITHUB_REPOSITORY#*/}
 BR=e2e-test
+if [ -n "${E2E_LEDGER:-}" ]; then
+  coproc LANE { node scripts/e2e-client.mjs smoke; }
+  # Ordinary descriptors survive the $(tool ...) subshells.
+  exec 7>&"${LANE[1]}" 8<&"${LANE[0]}"
+fi
 T0=$(date +%s)
 mkdir -p e2e
 declare -A R
@@ -16,24 +21,38 @@ R[started_utc]=$(date -u +%FT%TZ)
 finish() {
   R[total_seconds]=$(( $(date +%s) - T0 ))
   local args=(); for k in "${!R[@]}"; do args+=(--arg "$k" "${R[$k]}"); done
-  jq -n -S '$ARGS.named' "${args[@]}" > e2e/result.json
+  if [ -n "${E2E_LEDGER:-}" ]; then
+    printf 'stop\n' >&7
+    jq -n -S '$ARGS.named' "${args[@]}" | node scripts/e2e-client.mjs scrub > e2e/result.json
+  else
+    jq -n -S '$ARGS.named' "${args[@]}" > e2e/result.json
+  fi
   cat e2e/result.json
 }
 trap finish EXIT
 ID=0
 # auth header kept in a file (curl -H @file); scheme word passed separately
 : "${MCP_KEY:?MCP_KEY missing}"
-KEY1=$(printf '%s' "$MCP_KEY" | tr ',\r\n\t' '    ' | awk '{print $1}')
-printf 'Authorization: %s %s\n' "Bearer" "$KEY1" > auth.hdr
+if [ -z "${E2E_LEDGER:-}" ]; then
+  KEY1=$(printf '%s' "$MCP_KEY" | tr ',\r\n\t' '    ' | awk '{print $1}')
+  printf 'Authorization: %s %s\n' "Bearer" "$KEY1" > auth.hdr
+fi
 # rpc METHOD PARAMS_JSON -> stdout: response JSON (event-stream data lines unwrapped)
 rpc() { printf '%s' "$2" > params.json; rpcf "$1" params.json; }
 # rpcf METHOD PARAMS_FILE (for big arguments: a shell argument can't hold more than 128 KB)
 rpcf() {
   ID=$((ID+1))
   jq -n --arg m "$1" --slurpfile p "$2" --argjson id "$ID" '{jsonrpc:"2.0", id:$id, method:$m, params:$p[0]}' > req.json
+  if [ -n "${E2E_LEDGER:-}" ]; then
+    : > resp.err
+    : > resp.raw
+    printf 'call\n' >&7 && read -r status <&8 || return 1
+    printf '%s' "$status" > resp.code
+  else
   curl -sS -X POST "$W/mcp" -H @auth.hdr -H 'Content-Type: application/json' \
     -H 'Accept: application/json, text/event-stream' -H 'MCP-Protocol-Version: 2025-06-18' -H 'x-mcp-test: 1' \
     --data-binary @req.json --max-time 150 -o resp.raw -w '%{http_code}' > resp.code 2>resp.err || true
+  fi
   if grep -q '^data:' resp.raw 2>/dev/null; then sed -n 's/^data: //p' resp.raw | tail -1; else cat resp.raw; fi
 }
 tool() { rpc tools/call "$(jq -n --arg n "$1" --argjson a "$2" '{name:$n, arguments:$a}')"; }
@@ -41,8 +60,9 @@ tool_text() { jq -r '.result.content[0].text // .error.message // "no result"'; 
 is_err() { jq -r '(.result.isError // false) or (.error != null)'; }
 
 # 1. public checks
-R[health]=$(curl -sS -m 20 "$W/health" | jq -c '{ok, runner, tools_cached, configured}' 2>/dev/null || echo "unreachable")
-R[unauth_status]=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST "$W/mcp" -H 'Content-Type: application/json' --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
+[ -z "${E2E_LEDGER:-}" ] || printf 'worker\nworker\n' >> "$E2E_LEDGER"
+R[health]=$(curl -s -m 20 "$W/health" | jq -c '{ok, runner, tools_cached, configured}' 2>/dev/null || echo "unreachable")
+R[unauth_status]=$(curl -s -o /dev/null -w '%{http_code}' -m 20 -X POST "$W/mcp" -H 'Content-Type: application/json' -H 'x-mcp-test: 1' --data '{"jsonrpc":"2.0","id":1,"method":"ping"}')
 
 # 2. handshake (answered by the Worker even while the runner sleeps)
 init=$(rpc initialize '{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"e2e","version":"1"}}')
@@ -62,7 +82,8 @@ R[get_me_ok]=$(echo "$out" | is_err | sed 's/false/yes/;s/true/no/')
 R[get_me_login]=$(echo "$out" | tool_text | jq -r '.login // empty' 2>/dev/null | head -c 60)
 R[seconds_until_runner_answered]=$(( $(date +%s) - t ))
 R[tools_after_runner]=$(rpc tools/list '{}' | jq '.result.tools | length' 2>/dev/null || echo "?")
-R[health_after]=$(curl -sS -m 20 "$W/health" | jq -c '{runner, tools_cached}' 2>/dev/null)
+[ -z "${E2E_LEDGER:-}" ] || echo worker >> "$E2E_LEDGER"
+R[health_after]=$(curl -s -m 20 "$W/health" | jq -c '{runner, tools_cached}' 2>/dev/null)
 rpc tools/list '{}' > tools_now.json
 R[hosted_only_present]=$(jq -c '[.result.tools[].name | select(. == "create_pull_request_with_copilot" or . == "get_copilot_space" or . == "list_copilot_spaces" or . == "github_support_docs_search")]' tools_now.json 2>/dev/null)
 out=$(tool github_support_docs_search '{"query":"How do I re-run a failed GitHub Actions workflow?"}')

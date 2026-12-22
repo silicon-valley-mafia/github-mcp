@@ -105,7 +105,7 @@ const groupsText = (g) => Object.entries(g || {}).map(([n, l]) => `${n} = ${l.jo
 // What the admin page sees: never the token.
 export function publicView(d) {
   return { prefer_default: d.prefer_default, max: EXTRA_MAX, groups: d.groups || {}, groups_text: groupsText(d.groups),
-    tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.hint || "", prefer: t.prefer || "default",
+    tokens: d.tokens.map((t) => ({ name: t.name, account: t.account || null, hint: t.kind === 'app' ? t.hint || '' : String(t.hint || '').slice(-4), prefer: t.prefer || "default",
       use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [],
       expires: t.expires || null, added_at: t.added_at || null,
       ...(t.kind === "app" ? { kind: "app", app_id: t.app_id, app_owner: t.app_owner || null, installations: t.installations || [], installs: t.installs || 0,
@@ -171,7 +171,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
       if (scope.error) return { status: 400, error: scope.error };
       const sealed = await sealToken(env.RUNNER_KEY, token);
       const record = { ...current, ...sealed, account: c.account, expires: c.expires,
-        hint: `${token.slice(0, 4)}…${token.slice(-4)}` };
+        hint: token.slice(-4) };
       d.tokens[d.tokens.indexOf(current)] = record;
       await saveExtra(env, d);
       return { ok: true, replaced: { name, account: c.account, expires: c.expires } };
@@ -181,7 +181,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const sc = parseScope(b.scope);
     if (sc.error) return { status: 400, error: sc.error };
     const s = await sealToken(env.RUNNER_KEY, token);
-    d.tokens.push({ name, ...s, hint: `${token.slice(0, 4)}…${token.slice(-4)}`, prefer: p, account: c.account, expires: c.expires, added_at: now().toISOString(), use: u, scope: sc.scope });
+    d.tokens.push({ name, ...s, hint: token.slice(-4), prefer: p, account: c.account, expires: c.expires, added_at: now().toISOString(), use: u, scope: sc.scope });
     await saveExtra(env, d);
     return { ok: true, added: { name, account: c.account, expires: c.expires }, ...publicView(d) };
   }

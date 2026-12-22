@@ -63,6 +63,22 @@ function frontFor(over = {}) {
 }
 const call = async (front, ...a) => { const res = fakeRes(); await front(fakeReq(...a), res); return res; };
 
+test("local HTTP: only the authenticated key selects the fairness bucket", async () => {
+  const cfg = httpConfig({ MCP_HTTP_PORT: "1", MCP_KEY: `${KEY},${KEY2}` });
+  const seen = [];
+  const serve = async (req, res) => {
+    seen.push([req.headers["x-mcp-conn"],req.headers["x-mcp-tokens"]]);
+    res.writeHead(200); res.end(JSON.stringify({jsonrpc:"2.0",id:1,result:{}}));
+  };
+  const front = makeHttpFront({cfg,serve,runnerKey:"rk-inproc"});
+  for (const [key,label] of [[KEY,"first"],[KEY,"second"],[KEY2,"first"]]) {
+    const res = await call(front,"POST","/mcp",{Authorization:`Bearer ${key}`,"X-MCP-Conn":label,"X-MCP-Tokens":"client"},
+      rpc("tools/call",{name:"list_files",arguments:{}}));
+    assert.equal(res.status,200);
+  }
+  assert.deepEqual(seen,[KEY,KEY,KEY2].map(key=>[`http:${keyIdOf(key)}`,undefined]));
+});
+
 test("in-process front: auth, origin, method, size, notifications, audit conn id", async () => {
   const { front, seen } = frontFor({ MCP_MAX_BODY_MB: "1", MCP_ALLOWED_ORIGINS: "https://ok.example" });
   const body = rpc("tools/call", { name: "list_files", arguments: {} });

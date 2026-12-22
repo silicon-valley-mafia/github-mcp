@@ -26,7 +26,7 @@ import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-
 import {readFlights, readOwner, bounded} from './read-flight.js';
 const settingsReads = readFlights(), runnerReads = {a:readFlights(), b:readFlights()};
 import { readRpc } from './rpc-reader.js';
-import { quotaTick, saverOn } from './cf-quota.js';
+import { quotaTick, quotaSlot, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
 import {signingStatus} from './signing-key.js';
 // custom GitHub MCP - front door Worker (fixed address for any MCP client).
@@ -48,7 +48,7 @@ import { flushPolicy, tracking } from './policy-follow.js';
 import { handleAdmin, adminCleanupTick, snapshotTick, recoverStorage, getRepoVariables } from './admin.js';
 import { coordinate,validPlan } from './storage-roles.js';
 import { lateFailure,storageCommand } from './storage-recovery.js';
-import { logLocked as storageEvent, quotaEvent } from './admin.js';
+import { logLocked as storageEvent, quotaEvent, tunnelEvent } from './admin.js';
 import { eventsTick, eventsIdle, cronCalls } from "./admin-events-routes.js"; // weekly admin-event files
 import { housekeepingTick } from "./housekeeping-backstop.js";
 import { scheduleBackstopTick } from "./schedule-backstop.js";
@@ -1665,7 +1665,50 @@ async function runnerSaverOn(env) {
   const hints = runnerBootstrap.get(kv);
   return saverOn(hints ? Object.assign(Object.create(env), hints) : env);
 }
-async function handleHealth(request, env) {
+async function handleHealth(request, env, ctx) {
+  // Only an authenticated E2E job may discover a public Actions runner.
+  // Never attach this information to ordinary health, client or poll replies.
+  const summary=request.headers.get('x-e2e-summary')==='1';
+  if (summary || request.headers.get('x-e2e-discovery') === '1') {
+    const secret=String(env.E2E_TUNNEL_KEY||'');
+    const [valid,key,shared]=await Promise.all([
+      safeEqual(request.headers.get('x-e2e-tunnel-key')||'',secret),
+      clientKeyMatch(request,env),safeEqual(secret,String(env.RUNNER_KEY||''))]);
+    if (!secret || shared || !valid || !key || await safeEqual(key,secret) || request.headers.get('x-mcp-test')!=='1')
+      return json({available:false},401);
+    if(summary){
+      // Permit the final receipt after a stop; never return runner info here.
+      if(request.method!=='POST')return json({ok:false},405);
+      const body=await readBodyCapped(request,8192,true);
+      if(body.tooLarge)return json({ok:false},413);
+      let data;
+      try {data=JSON.parse(body.text)} catch {return json({ok:false},400)}
+      if(typeof data?.run!=='string' || !/^\d{1,20}\.\d{1,6}$/.test(data.run) ||
+        !data.counts || typeof data.counts!=='object' || Array.isArray(data.counts))return json({ok:false},400);
+      const rows=Object.entries(data.counts);
+      if(rows.some(([name,n])=>!(/^[a-z][a-z0-9_]{0,79}$/.test(name)) ||
+         !Number.isSafeInteger(n) || n<1 || n>100000))return json({ok:false},400);
+      const counts=rows.map(([name,n])=>`${name}=${n}`).join(', ') || '0';
+      if(!await tunnelEvent(env,data.run,counts))return json({ok:false},400);
+      ctx?.waitUntil?.(eventsIdle());
+      return json({ok:true});
+    }
+    if(request.method!=='GET')return json({available:false},405);
+    if (env.PC_PROVIDER==='on' || layoutOf(env)!=='single' || profilesUnavailable(env)) return json({available:false});
+    // Never use the per-call policy memo for the stop checkpoint.
+    const data=await loadProfiles(env);
+    if(data.paused)return json({available:false});
+    const p=data.seeded?profileFor(data,await keyId(key),env):
+      (await connectionProfile(env,key))?.profile;
+    if (!p || !p.enabled || p.tier!=='full' || p.expires_at || p.calls_per_minute ||
+        p.token_choice!=='auto' || p.token_access!=='default' ||
+        ['allow_tools','deny_tools','repos','write_branches','deny_paths','api_rules'].some(k=>p[k].length))
+      return json({available:false});
+    const runner=await getRunner(env,true);
+    if (!runner || runner.transport==='vpc' || !TUNNEL_RE.test(runner.url) ||
+        !/^\d{1,20}$/.test(runner.run_id)) return json({available:false});
+    return json({available:true,origin:runner.url,run:String(runner.run_id)});
+  }
   // run.sh only needs its own fresh registration and the saver hint. Do
   // not warm the routing memo here or repair missing records on a poll.
   const slot = request.headers.get('x-runner-poll');
@@ -2028,7 +2071,7 @@ export default {
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;
       }
-      if (path === "/health" || path === "/") return await handleHealth(request, env);
+      if (path === "/health" || path === "/") return await handleHealth(request, env,ctx);
       if (path.startsWith("/.well-known/") || path.startsWith("/oauth/")) {
         const r = await handleOAuth(request, env, path); // null when OAUTH is off -> 404 as before
         if (r) return r;
@@ -2039,7 +2082,7 @@ export default {
         return json({error:'Profile synchronization pending; retry shortly.'},503,retryHeaders(retrySeconds(POLICY_MS)));
       }
       // low list: say what broke (Workers logs / wrangler tail), and answer /mcp in JSON-RPC so clients show it
-      try { console.error("unhandled", request.method, path, (e && e.stack) || String(e)); } catch {}
+      try { console.error("unhandled", scrubEvent(request.method), scrubEvent(path), scrubEvent(e?.stack || e)); } catch {}
       if (path === "/mcp") return json({ jsonrpc: "2.0", id: null, error: { code: -32603, message: "internal error in the Worker (logged)" } }, 500);
       return json({ error: "internal error" }, 500);
     } finally {
@@ -2072,8 +2115,10 @@ export default {
     ctx.waitUntil(scheduleWatchTick(env, undefined, net.fetch).catch(() => {})); // other repos: admin page > Repos > Schedule watch
     ctx.waitUntil(rerunDroppedTick(env, undefined, net.fetch).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
     // Run after existing work and before events so all external calls share the same budget.
-    if (env.CF_ANALYTICS_TOKEN && new Date(event.scheduledTime ?? Date.now()).getUTCMinutes() % 30 === 5) {
-      ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).then(error=>{if(error)quotaEvent(env,error);},()=>quotaEvent(env,'Snapshot storage failed. Check LOG_KEEP_REPO and Contents permissions.')));
+    const scheduledAt=event.scheduledTime ?? Date.now();
+    if (env.CF_ANALYTICS_TOKEN && quotaSlot(scheduledAt)) {
+      net.quotaAt=scheduledAt;
+      ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).then(error=>{if(error)quotaEvent(env,error);},()=>quotaEvent(env,'Snapshot storage failed. Check LOG_KEEP_REPO and Contents permissions.')).catch(()=>{}));
     }
     // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs,
     // with the calls they left. CRON_UNCOUNTED (empty today): jobs that do not take the counting fetch - while
