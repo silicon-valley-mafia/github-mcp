@@ -9,6 +9,7 @@
 import { hasGitMetadata } from './git-path-policy.mjs';
 import { COPILOT_AGENT_WRITERS, effectOf } from '../worker/src/profiles.js';
 import {rememberBody,responseText} from './conditional.mjs';
+import {retryMeta} from '../worker/src/retry.js';
 import { workflowsAllowed, WORKFLOWS_OFF_TEXT, runSigned, guardedCodeDir, guardedText, checkDenyPath, deniedPathOf, uncheckableWriteRefusal, copyWriteRefusal, branchLimited } from "./call-context.mjs";
 import { checkPullMergeWorkflows } from "./workflow-guard.mjs";
 import http from "node:http";
@@ -1525,7 +1526,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
         return { jsonrpc: "2.0", id, result };
       } catch (e0) {
         if(e0?.code==='QUEUE_TIMEOUT' && Number.isSafeInteger(e0.retry_after_s))
-          return {jsonrpc:'2.0',id,result:{isError:true,_meta:{retry_after_s:e0.retry_after_s},content:[{type:'text',text:e0.message}]}};
+          return {jsonrpc:'2.0',id,result:{isError:true,...retryMeta(e0.retry_after_s,{retry_after_s:e0.retry_after_s}),content:[{type:'text',text:e0.message}]}};
         if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:e0.message}]}};
         let e = e0;
         // 404, or GitHub's 422 "No commit found for SHA: x" (wait_for_checks / commit reads on a missing branch)

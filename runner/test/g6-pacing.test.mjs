@@ -147,6 +147,7 @@ test('G6 deadline reaches the MCP user with a retry header and structured hint',
   await withCallContext(handler.http)(req,{writeHead(s,h){headers=h},end(body){result=JSON.parse(body).result}});
   assert.equal(headers['retry-after'],'3');
   assert.equal(result._meta.retry_after_s,3);
+  assert.ok(result._meta.retry_after_ms>=2400 && result._meta.retry_after_ms<=3600);
   assert.match(result.content[0].text,/^QUEUE_TIMEOUT \(retryable\)/);
   assert.deepEqual(f.starts,[]);
 });

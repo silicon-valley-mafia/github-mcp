@@ -442,6 +442,22 @@ test('redirect and throttling fall back without reopening the listener',async()=
     assert.deepEqual(f.log,['worker','discovery','probe','tunnel:get_issue','fallback','worker','worker']);
   }
 });
+test('client queues excess side reads without dropping calls or changing checkpoints',async()=>{
+  let active=0,peak=0,total=0,discoveries=0;
+  const route=harness(config,async url=>{
+    if(url.endsWith('/health')){discoveries++;return Response.json({...registration,side:true})}
+    if(url.endsWith('/status'))return Response.json({run_id:'42'});
+    if(url.startsWith(origin)){
+      total++;peak=Math.max(peak,++active);
+      await new Promise(resolve=>setImmediate(resolve));
+      active--;
+    }
+    return Response.json({id:1,result:{content:[]}});
+  },()=>{});
+  await Promise.all(Array.from({length:111},()=>route(config.WORKER_URL+'/mcp',params('get_issue'))));
+  assert.deepEqual({peak,total,discoveries},{peak:24,total:110,discoveries:3});
+});
+
 test('concurrent reads cannot reserve past the 50-call emergency checkpoint',async()=>{
   const f=simulate({stopAfter:1});
   await Promise.all(Array.from({length:110},()=>f.call('get_issue')));

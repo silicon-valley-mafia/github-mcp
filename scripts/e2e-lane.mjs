@@ -27,6 +27,9 @@ export function harness(env,send,record,mask=()=>{},{
   const auth=credentials(env);
   let resolvedOrigin;
   let seen=0,current,pending,fallback=false;
+  // Leave eight of the listener's 32 connections for probes and turnover.
+  let active=0;
+  const waiting=[];
   function disable(){
     if(!fallback)record('fallback');
     fallback=true;
@@ -133,6 +136,15 @@ export function harness(env,send,record,mask=()=>{},{
        new Headers(init.headers).get('x-mcp-test')!=='1')return worker('protocol');
     const msg=eligible(init.body);
     if(typeof msg==='string')return worker(msg);
+    if(active>=24)await new Promise(resolve=>waiting.push(resolve));
+    else active++;
+    try {return await directRead(msg,init,worker)}
+    finally {
+      if(waiting.length)waiting.shift()();
+      else active--;
+    }
+  };
+  async function directRead(msg,init,worker){
     // Reserve synchronously after each await, including concurrent batches.
     while(!fallback && (!current || current.used>=50))await refresh(current?'checkpoint':'initial');
     if(fallback)return worker('unavailable');

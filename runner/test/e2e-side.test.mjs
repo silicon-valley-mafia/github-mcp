@@ -11,7 +11,7 @@ import {effectOf} from '../../worker/src/profiles.js';
 const key='fixture-side', runnerKey='fixture-primary', runId='42';
 const origin='https://fixture-only.trycloudflare.com';
 const read={'x-mcp-test':'1','x-e2e-tunnel-key':key};
-const control={...read,'x-runner-key':runnerKey,'x-e2e-run':runId};
+const control={...read,'x-runner-key':runnerKey,'x-e2e-run':runId,'x-e2e-connection':'a'.repeat(16)};
 
 async function request(handler,headers,url='/mcp',name='get_issue',args={}) {
   const result={};
@@ -150,6 +150,14 @@ test('one Stop fences both listeners; only a newer authenticated open restores p
   assert.deepEqual((await f.open(h)).data,{run:runId,primary:true});
   assert.equal((await primary()).status,200);
   assert.equal(f.children.length,1);
+});
+
+test('policy close cannot weaken a simultaneous emergency Stop',async()=>{
+  const f=fixture(),at=new Date().toISOString();
+  const h={'x-runner-key':runnerKey,'x-e2e-stop':at};
+  await request(f.side.control,h,'/e2e/close');
+  await request(f.side.control,{...h,'x-e2e-fence':'policy','x-e2e-connections':'a'.repeat(16)},'/e2e/close');
+  assert.equal((await f.open({...control,'x-e2e-policy':at,'x-e2e-primary':'1'})).status,403);
 });
 
 test('emergency close interrupts opening and serving, rejects stale opens; runner stop is permanent',async()=>{

@@ -782,13 +782,23 @@ export async function handleAdmin(request, env, path, deps) {
     const notice={};
     const scope=Object.create(env);
     scope[profileNotice]=notice;
-    const response=await dispatchAdmin(request,scope,path,deps);
+    let closeFailed=false,priorWarning;
+    const response=await dispatchAdmin(request,scope,path,{...deps,async checkE2eSave(...args){
+      try { await deps.checkE2eSave?.(...args); }
+      catch {
+        // Join the existing single-put event path, not a second admin write.
+        closeFailed=true;
+        priorWarning=notice.warning;
+        notice.warning=[priorWarning,'E2E policy saved; listener close not confirmed.'].filter(Boolean).join(' ');
+      }
+    }});
     if(notice.warning && !notice.logged){
       // Some routes (for example first-read seeding) have no admin put.
       const events={};
       logEvent(events,notice.warning);
       queueEvents(scope,events);
     }
+    if(closeFailed)notice.warning=priorWarning;
     if(!notice.warning || !response.headers.get('content-type')?.includes('application/json'))return response;
     const body=await response.json();
     body.warning=body.warning && body.warning!==notice.warning ? `${body.warning}; ${notice.warning}` : notice.warning;
@@ -1418,6 +1428,7 @@ async function handleAdminLocked(request, env, path, deps) {
       data.connections[b.id] = normalizeProfile({ ...before, full_app: pol }, before.tier);
       pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: "before App commands change", stored: wasStored });
       await policyTxn(env, "app", data);
+      await deps.checkE2eSave?.(env,data,[b.id]);
       logEvent(s, `connection ${b.id}: App commands ${policyText(pol)}`);
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: App commands policy");

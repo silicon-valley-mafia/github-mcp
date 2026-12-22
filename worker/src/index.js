@@ -1,4 +1,4 @@
-import { retryHeaders, retrySeconds, retryText, wakeRetry } from './retry.js';
+import { retryHeaders, retrySeconds, retryText, retryMeta, wakeRetry } from './retry.js';
 import { rateDelay } from './profiles.js';
 import { POLICY_MS } from './hot-reads.js';
 import { marchBatch } from './march-batch.js';
@@ -341,7 +341,7 @@ function json(obj, status = 200, extra = {}) {
 }
 const rpcResult = (id, result) => json({ jsonrpc: "2.0", id, result });
 const rpcError = (id, code, message, status = 200, seconds) => json({ jsonrpc: '2.0', id: id ?? null,
-  error: { code, message, ...(seconds ? { data: { retry_after_s: seconds } } : {}) } }, status, retryHeaders(seconds));
+  error: { code, message, ...(seconds ? { data: { retry_after_s: seconds, ...retryMeta(seconds) } } : {}) } }, status, retryHeaders(seconds));
 const toolText = (id, text, isError) => rpcResult(id, { content: [{ type: "text", text }], isError: !!isError });
 
 async function getRunner(env, fresh = false, role = "a") {
@@ -858,11 +858,13 @@ async function shed(request) {
   const got = await readBodyCapped(request, PEEK_BYTES, true);
   const seconds = busyDelay(), protocol = request.headers.get('mcp-protocol-version');
   const text = 'QUEUE_FULL (retryable): queue full. Nothing was read or changed. Wait a few seconds and repeat the same call.';
-  const hint = () => ({retry_after_ms:Math.round(seconds*(800+400*Math.random()))});
-  const unavailable = id => json({jsonrpc:'2.0',id,error:{code:-32000,message:text,
-    data:{retry_after_s:seconds,...hint()}}},503,retryHeaders(seconds));
+  const unavailable = id => {
+    const hint=retryMeta(seconds);
+    return json({jsonrpc:'2.0',id,error:{code:-32000,message:text,
+      data:{retry_after_s:seconds,...hint._meta,...hint}}},503,retryHeaders(seconds));
+  };
   const refuse = msg => {
-    const result = {content:[{type:'text',text:retryText(text,seconds)}],isError:true,_meta:hint()};
+    const result = {content:[{type:'text',text:retryText(text,seconds)}],isError:true,...retryMeta(seconds)};
     return {jsonrpc:'2.0',id:msg.id,result:eraOf(msg,protocol,PROTOCOLS)==='modern'
       ? modernResult(result,SERVER_INFO) : result};
   };
@@ -995,9 +997,9 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   // completion/complete (src/completions.js) may run as a github_api tools/call; any refusal or failure on that path
   // answers an empty suggestion list (a convenience must never show an error to the person typing).
   let completion = null;
-  const tt = (text, isError, seconds) => hinted(completion ? reply(EMPTY_COMPLETION)
+  const tt = (text, isError, seconds) => hinted(completion ? reply({...EMPTY_COMPLETION,...retryMeta(seconds)})
     : resourceUri ? rpcError(id, -32603, text, 200, seconds)
-    : reply({ content: [{ type: 'text', text: retryText(text, seconds) }], isError: !!isError }), seconds);
+    : reply({ content: [{ type: 'text', text: retryText(text, seconds) }], isError: !!isError, ...retryMeta(seconds) }), seconds);
   const refusal = (text, seconds) => method === 'tools/call' ? tt(text, true, seconds) : rpcError(id, -32603, text, 200, seconds);
   // A repo name is suggested only if this connection could read that repo (same check as a real read).
   const readable = (c) => (c ? (o, r) => checkCall(c.profile, "list_files", { owner: o, repo: r }).ok : () => true);
@@ -1510,7 +1512,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   const retry = retryHeaders(delay > 0 ? retrySeconds(delay * 1000) : undefined);
   // No decoding or copying for classic file reads. Keep validation for
   // mutations, where a cut or mismatched 200 reply changes retry safety.
-  if(!modern && !completion && !resourceUri && !writing && res.ok){
+  if(!modern && !completion && !resourceUri && !writing && res.ok && !(delay>0)){
     return new Response(res.body,{status:res.status,headers:{
       ...retry,
       'content-type':res.headers.get('content-type')||'application/json','cache-control':'no-store'
@@ -1524,6 +1526,15 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);
   }
   if (entry) await entry.settle(matched.result,matched.error);
+  // Older runners send seconds only. Ordinary classic reads still stream.
+  if (delay>0) {
+    const result=matched.result;
+    if(result?.isError)Object.assign(result,retryMeta(result._meta?.retry_after_s || delay,result._meta));
+    if(matched.error) {
+      const data=matched.error.data??={};
+      if(typeof data==='object')Object.assign(data,retryMeta(data.retry_after_s || delay,data._meta));
+    }
+  }
   if (completion) {
     const m = matched;
     const list = m && !m.error ? parseList(m.result) : null;
@@ -1534,9 +1545,10 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   if (resourceUri) {
     const m = matched;
     if (!m) return rpcError(id, -32603, `Runner answered ${res.status} without a JSON-RPC reply for this request.`);
-    if (m.error) return json({ jsonrpc: "2.0", id, error: m.error });
+    if (m.error) return json({ jsonrpc: "2.0", id, error: m.error },200,retry);
     const r = resourceResult(resourceUri, m.result);
-    return r.error ? json({ jsonrpc: "2.0", id, error: r.error }) : reply(r.result);
+    if(r.error && delay>0)r.error.data={...r.error.data,...retryMeta(delay,m.result?._meta)};
+    return r.error ? json({ jsonrpc: "2.0", id, error: r.error },200,retry) : reply(r.result);
   }
   if (modern) {
     const m = matched;
@@ -1841,8 +1853,10 @@ async function runnerSaverOn(env, source) {
 }
 // A retiring runner can still have an active side session. Contact both
 // private bindings directly without waking a runner or trusting cached KV.
-async function closeE2e(env, at) {
+async function closeE2e(env, at, ids) {
   if (!env.RUNNER_KEY) return;
+  const scope=ids?{'x-e2e-fence':'policy','x-e2e-connections':ids.join(',')}:{};
+  let failed=false;
   await Promise.all(['','h','quick'].map(async slot=>{
     try {
       let runner={transport:'vpc',slot};
@@ -1852,10 +1866,12 @@ async function closeE2e(env, at) {
       }else if (!(slot ? env.RUNNER_VPC_H : env.RUNNER_VPC)) return;
       const r=await runnerFetch(env,runner,'/e2e/close',{
         method:'POST',redirect:'manual',signal:AbortSignal.timeout(2000),
-        headers:{'x-runner-key':env.RUNNER_KEY,'x-e2e-stop':at}});
+        headers:{'x-runner-key':env.RUNNER_KEY,'x-e2e-stop':at,...scope}});
+      if(!r.ok)failed=true;
       await r.body?.cancel();
-    } catch { /* an empty handover slot is normal; never undo Stop */ }
+    } catch { failed=true; }
   }));
+  if(ids && failed)throw Error('E2E close not confirmed');
 }
 
 function restrictedE2e(p){
@@ -1865,11 +1881,12 @@ function restrictedE2e(p){
 }
 async function checkE2eSave(env,data,ids){
   if(!env.E2E_TUNNEL_KEY)return;
-  const changed=new Set(ids);
+  const changed=new Set(ids), restricted=[];
   for(const key of clientKeys(env)){
     const id=await keyId(key);
-    if(changed.has(id) && restrictedE2e(profileFor(data,id,env)))return closeE2e(env,data.updated_at);
+    if(changed.has(id) && restrictedE2e(profileFor(data,id,env)))restricted.push(id);
   }
+  if(restricted.length)await closeE2e(env,data.updated_at,restricted);
 }
 
 async function handleHealth(request, env, ctx) {
@@ -1906,7 +1923,8 @@ async function handleHealth(request, env, ctx) {
     // Never use the per-call policy memo for the stop checkpoint.
     const data=await loadProfiles(env);
     if(data.paused)return json({available:false});
-    const p=data.seeded?profileFor(data,await keyId(key),env):
+    const opener=await keyId(key);
+    const p=data.seeded?profileFor(data,opener,env):
       (await connectionProfile(env,key))?.profile;
     if (restrictedE2e(p))return json({available:false});
     const runner=await getRunner(env,true);
@@ -1918,7 +1936,7 @@ async function handleHealth(request, env, ctx) {
         const run=String(runner.run_id);
         const r=await runnerFetch(env,runner,'/e2e/open',{method:'POST',redirect:'manual',
           signal:AbortSignal.timeout(35000),headers:{'x-runner-key':env.RUNNER_KEY,...(quick?{'x-e2e-primary':'1'}:{}),
-            'x-e2e-tunnel-key':secret,'x-e2e-run':run,'x-mcp-test':'1','x-e2e-policy':data.updated_at || ''}});
+            'x-e2e-connection':opener,'x-e2e-tunnel-key':secret,'x-e2e-run':run,'x-mcp-test':'1','x-e2e-policy':data.updated_at || ''}});
         const side=r.ok && await r.json();
         if(quick)return json(side?.primary===true && side.run===run
           ? {available:true,origin:runner.url,run} : {available:false});
