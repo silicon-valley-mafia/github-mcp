@@ -718,6 +718,22 @@ export function quotaEvent(env,reason){
   logEvent(s,'Cloudflare quota: '+reason);
   queueEvents(env,s);
 }
+// One receipt per Actions run attempt. Preserve the archive offer even
+// when the interactive admin page is off, without enabling it.
+export async function tunnelEvent(env,run,counts){
+  const prefix=`E2E reads ${run}: `;
+  const text=prefix+counts;
+  if(text.length>2000)return false;
+  await withStateLock(env,async e=>{
+    const state=await e.STATE.get('admin','json');
+    const s=state?.enabled ? state : {log:[]};
+    if(s.log?.some(event=>event.what?.startsWith(prefix)))return;
+    logEvent(s,text);
+    if(state?.enabled)await saveState(e,s);
+    else queueEvents(e,s);
+  });
+  return true;
+}
 export async function logLocked(env, text) {
   await withStateLock(env, async (e) => {
     const s2 = await e.STATE.get("admin", "json");

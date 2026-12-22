@@ -2,12 +2,12 @@
 import fs from 'node:fs';
 import {createInterface} from 'node:readline';
 import {format} from 'node:util';
-import {harness,totals} from './e2e-lane.mjs';
+import {auditRun,harness,totals} from './e2e-lane.mjs';
 
 const env=process.env;
 const ledger=env.E2E_LEDGER;
-const record=label=>fs.appendFileSync(ledger,label+'\n',{mode:0o600});
-const sensitive=[env.RUNNER_KEY,env.MCP_KEY,env.ADMIN_MASTER_PASSWORD,env.WORKER_URL,
+const record=(label,name)=>fs.appendFileSync(ledger,(name?label+':'+name:label)+'\n',{mode:0o600});
+const sensitive=[env.E2E_TUNNEL_KEY,env.RUNNER_KEY,env.MCP_KEY,env.ADMIN_MASTER_PASSWORD,env.WORKER_URL,
   env.WORKER_URL?.split('/')[2],
   ...(env.MCP_KEY||'').split(/[,\s]+/)].filter(Boolean);
 function scrub(text){
@@ -17,6 +17,8 @@ function scrub(text){
 const command=process.argv[2];
 if(command==='report'){
   const lines=fs.existsSync(ledger)?fs.readFileSync(ledger,'utf8').trim().split('\n'):[];
+  try {await auditRun(env,lines,fetch)}
+  catch {console.error('E2E run audit not confirmed');process.exitCode=1}
   const result=totals(lines,Number(env.E2E_WORKER_BUDGET||150));
   console.log(result.text);
   if(env.GITHUB_STEP_SUMMARY) fs.appendFileSync(env.GITHUB_STEP_SUMMARY,result.text+'\n');
@@ -24,7 +26,10 @@ if(command==='report'){
 }else if(command==='scrub'){
   process.stdout.write(scrub(fs.readFileSync(0,'utf8')));
 }else{
-  const route=harness(env,globalThis.fetch,record);
+  // stderr is an Actions command channel even when smoke uses stdout for IPC.
+  const route=harness(env,globalThis.fetch,record,value=>{
+    if(env.GITHUB_ACTIONS==='true')process.stderr.write(`::add-mask::${value}\n`);
+  });
   if(command==='smoke'){
     // One long-lived client: share discovery across shell command substitutions.
     for await(const line of createInterface({input:process.stdin})){
@@ -43,16 +48,7 @@ if(command==='report'){
       }
     }
   }else{
-    globalThis.fetch=async (url,init)=>{
-      try { return await route(url,init); }
-      catch(error){
-        // Load tests retry network exceptions. An uncertain tunnel write is
-        // instead a terminal RPC error, not a new attempt on the Worker.
-        if(!error.message?.startsWith('Tunnel outcome unknown'))throw error;
-        return Response.json({jsonrpc:'2.0',id:JSON.parse(init.body).id,
-          error:{code:-32603,message:'OUTCOME_UNKNOWN: check the destination before retrying'}});
-      }
-    };
+    globalThis.fetch=route;
     for(const level of ['log','warn','error']){
       const output=console[level];
       console[level]=(...args)=>output(scrub(format(...args)));

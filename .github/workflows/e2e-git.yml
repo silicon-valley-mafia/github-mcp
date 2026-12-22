@@ -53,7 +53,7 @@ jobs:
       - name: "Run the git sessions test"
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
-          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          E2E_TUNNEL_KEY: ${{ secrets.E2E_TUNNEL_KEY }}
           E2E_REPO: ${{ inputs.repo }}
         run: node --import ./scripts/e2e-client.mjs runner/e2e-git.mjs
       - name: "Summary"
@@ -62,4 +62,7 @@ jobs:
           [ -f e2e/git-result.md ] && cat e2e/git-result.md >> "$GITHUB_STEP_SUMMARY" || true
       - name: "Report E2E lanes and enforce Worker budget"
         if: always()
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          E2E_TUNNEL_KEY: ${{ secrets.E2E_TUNNEL_KEY }}
         run: node scripts/e2e-client.mjs report

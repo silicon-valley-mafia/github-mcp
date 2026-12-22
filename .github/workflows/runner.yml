@@ -148,6 +148,7 @@ jobs:
       - name: "Serve"
         env:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          E2E_TUNNEL_KEY: ${{ secrets.E2E_TUNNEL_KEY }}
           # Runner B may use its own token (optional secret MCP_GH_PAT_B), else the shared one.
           MCP_GH_PAT: ${{ inputs.role == 'b' && secrets.MCP_GH_PAT_B || secrets.MCP_GH_PAT }}
           # Reserve token (#103). The other PAT is tried as reserve but refused at start when it belongs to the same

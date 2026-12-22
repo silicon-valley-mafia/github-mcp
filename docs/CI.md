@@ -4,16 +4,16 @@
 
 Choose **hybrid** (default), **worker** (original full Worker path) or **tunnel** (maximum eligible direct calls, never removes mandatory Worker checks) when dispatching smoke, tools, safety, Git, gh or load. Scheduled smoke and its schedule backstop always use **worker**; the usual 7-day health gate is unchanged. Protocol, OAuth and layout including admin/control always use the Worker.
 
-The table counts outbound requests, not KV or Durable Object operations. These are offline traffic rehearsals, **not live results**. Baseline is Worker-only. Each hybrid Worker column includes one discovery; each tunnel column excludes one authenticated status probe. Counts assume one warm runner, no retries, default sizes, no stale branches and no missing catalogue batches. The fake replies exercise transport, not GitHub semantics. In particular the matrix stub lacks real catalogue and repository data and does not complete all success branches.
+The table counts outbound requests, not KV or Durable Object operations. These are offline traffic rehearsals, **not live results**. Baseline is Worker-only. Hybrid Worker totals include discovery (twice for tools, once for each other selectable suite) and one audit request. Tunnel MCP totals exclude the matching status probes. Counts assume one warm runner, no retries, default sizes, no stale branches and no missing catalogue batches. The fake replies exercise transport, not GitHub semantics. In particular the matrix stub lacks real catalogue and repository data and does not complete all success branches.
 
 | Suite | Baseline Worker | Hybrid Worker | Tunnel MCP | Worker budget |
 |---|---:|---:|---:|---:|
-| Smoke | 27 | 19 | 9 | 150 |
-| Tools (fixture) | 193 | 53 | 144 | 400 |
-| Safety | 14 | 12 | 3 | 150 |
-| Git | 77 | 27 | 51 | 150 |
-| gh | 23 | 19 | 5 | 150 |
-| Load | 67 | 14 | 54 | 150 |
+| Smoke | 27 | 28 | 1 | 150 |
+| Tools (fixture) | 193 | 110 | 89 | 400 |
+| Safety | 14 | 13 | 3 | 150 |
+| Git | 77 | 70 | 9 | 150 |
+| gh | 23 | 20 | 5 | 150 |
+| Load | 67 | 67 | 2 | 150 |
 | Protocol | P | P | 0 | 150 |
 | OAuth | 17–22 | 17–22 | 0 | 150 |
 | Layout | 104 + P + 2B | 104 + P + 2B | 0 | 350 |
@@ -25,11 +25,19 @@ Baseline formulas for a completed run (add retries and polls):
 - Load is 7 + (big MB + 2 if enabled) + (parallel uploads × pieces + 2 if enabled), plus stale branch deletes. Defaults: 24 MB, 8 × 4 pieces.
 - P varies: 79 protocol request sites counting each optional path once, including 1 server-info attempt (up to 8), 1 task poll (up to 40), and 1 resource per advertised skill. Subtract absent capabilities and add repeated calls. OAuth is 16 + 1–6 revocation checks.
 
-Set `E2E_WORKER_SAMPLE` to a comma-separated list of extra tool names or a fraction of eligible requests (default `0.1`, deterministic). The first eligible read, write and destructive action stay on the Worker, as do the prefix, guard, large-reply, identity, wake and protocol probes. The matrix also runs isolated Worker policy, audit and 429 retry tests: no live permission changes or forced overload. No suite is filtered by the lane selector.
+Set `E2E_WORKER_SAMPLE` to a comma-separated list of extra tool names or a fraction of eligible requests (default `0.1`, deterministic). **All non-reads** stay on the Worker, including uploads. The first eligible read and the prefix, guard, large-reply, identity, wake and protocol probes do too. This is why small or write-heavy runs may not save requests. The matrix also runs isolated Worker policy, audit and 429 retry tests: no live permission changes or forced overload. No suite is filtered by the lane selector.
 
-Discovery uses the existing health endpoint with both credentials, only for an unrestricted Actions connection and a registered Quick Tunnel. The harness verifies the serving run via authenticated status, never forwards client authorization to the tunnel, and uses existing runner authentication and test marking. No discovery for full Worker runs. Missing credentials, local, private, split or unavailable runners and auth refusals select Worker fallback for the rest of the run. An uncertain write is reported, not silently replayed.
+Discovery requires both the separate `E2E_TUNNEL_KEY` and a static client credential. It refuses during emergency stop, with restricted profiles, or without a public Actions runner. The harness masks each discovered address, checks the serving run, and repeats discovery before exceeding 50 direct calls and after each refusal. A stop sends remaining requests to Worker policy. This is a checkpoint, not instant revocation of in-flight reads. Missing credentials or an unavailable tunnel select Worker fallback. No discovery for full Worker runs.
 
-Each job reports actual lane counts, Worker requests, probes and fallback even on failure. `E2E_WORKER_BUDGET` overrides the table. The check fails **after** the suite so cleanup and coverage are not cut short; it is not a hard traffic cap. Counters do not include GitHub API calls made by the runner. Run `node --test worker/test/e2e-lane.test.mjs` offline.
+The runner independently requires `x-mcp-test: 1` and a read classification. It rebuilds requests without caller-supplied policy, workflow, code-guard or dispatch headers. Only a minimal run ID is available from the status probe. No new E2E job receives `RUNNER_KEY`. The reporting step for provisioned hybrid/tunnel jobs sends one Worker receipt with tool counts and the run attempt, never arguments or addresses. Look for **E2E reads** in admin events.
+
+Each job reports actual lane counts, Worker requests, probes and fallback even on failure. `E2E_WORKER_BUDGET` overrides the table. The check fails **after** the suite so cleanup and coverage are not cut short; it is not a hard traffic cap. Counters do not include GitHub API calls made by the runner. Run `node --test worker/test/e2e-lane.test.mjs runner/test/e2e-read.test.mjs` offline.
+
+### One-time provisioning after merge
+
+1. On `main`, run `gh workflow run e2e-tunnel-key.yml --ref main` in the repository. This uses the existing App signer (`GH_APP_ID`, `GH_APP_PRIVATE_KEY`, optional `GH_APP_INSTALLATION_ID`). The installation must have repository **Secrets: write**. The workflow requests that permission for this repo only, checks for an existing secret, and otherwise generates 32 random bytes. It does not deploy.
+2. If the App lacks permission, a repository administrator can instead create the missing secret directly: `openssl rand -hex 32 | gh secret set E2E_TUNNEL_KEY --repo silicon-valley-mafia/github-mcp`. Do not run that command over an existing secret.
+3. After provisioning succeeds, run `gh workflow run deploy.yml --ref main` and wait for secret sync. Let a fresh runner start from `main` before testing. No manual copying of the value is required. Until both ends are configured, use the Worker fallback.
 
 ## Baseline — 2026-12-21 UTC, through 20:55:03
 
