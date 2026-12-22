@@ -134,7 +134,7 @@ async function checkWithGitHub(token, fetchImpl) {
 }
 
 // Admin API body { action: add | replace | remove | prefer | default, ... } -> { ok, ...publicView } or { error, status }.
-export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = null, now = () => new Date(), origin = "" } = {}) {
+export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = null, prepare = false, verified = null, now = () => new Date(), origin = "" } = {}) {
   const d = await loadExtra(env);
   const action = String((b && b.action) || "");
   const name = String((b && b.name) || "").trim().toLowerCase();
@@ -154,14 +154,15 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (env.MCP_GH_PAT && token === env.MCP_GH_PAT) return { status: 400, error: "this is the main token itself" };
     const p = pref(current ? current.prefer : b.prefer);
     if (!p) return { status: 400, error: "prefer: default, mine or this" };
-    const c = await checkWithGitHub(token, fetchImpl).catch(error => {
+    const c = verified ?? await checkWithGitHub(token, fetchImpl).catch(error => {
       if (!current) throw error;
       return { error: "GitHub token validation unavailable; try again" };
     });
     if (c.error) return { status: 400, error: c.error };
-    if (!primaryLogin && env.MCP_GH_PAT) { try { primaryLogin = (await checkWithGitHub(env.MCP_GH_PAT, fetchImpl)).account || null; } catch {} }
+    if (!verified && !primaryLogin && env.MCP_GH_PAT) { try { primaryLogin = (await checkWithGitHub(env.MCP_GH_PAT, fetchImpl)).account || null; } catch {} }
     if (primaryLogin && c.account && c.account.toLowerCase() === String(primaryLogin).toLowerCase())
       return { status: 400, error: `this token belongs to ${c.account}, the main account: it reaches nothing new` };
+    if (prepare) return {verified:c};
     if (current) {
       // Rotation never accepts new policy fields, even from a hand-written request.
       if (!current.account || !c.account || c.account.toLowerCase() !== String(current.account).toLowerCase())
@@ -202,7 +203,8 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!USES.includes(u)) return { status: 400, error: "class: full, read or off" };
     const sc = parseScope(b.scope);
     if (sc.error) return { status: 400, error: sc.error };
-    const c = await checkApp(appId, k.pem, fetchImpl);
+    const c = verified ?? await checkApp(appId, k.pem, fetchImpl);
+    if (prepare && !c.error) return {verified:c};
     if (c.error) return { status: 400, error: c.error };
     const s = await sealToken(env.RUNNER_KEY, k.pem);
     d.tokens.push({ use: u, scope: sc.scope, name, kind: "app", app_id: appId, ...s, hint: `App ${c.slug || appId}`, prefer: p, account: c.slug ? `${c.slug}[bot]` : null,

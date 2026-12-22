@@ -546,6 +546,7 @@ test('F2 marker limit permits saves, stale comparison cannot clear, confirmed cl
   await book.seed(current);const proof=await status();assert.equal(proof.outstanding_markers,32);
   assert.equal((await post('clear',{...clear(proof),confirm:''})).s,409);
   const r=await post('clear',clear(proof));assert.equal(r.s,200);assert.equal(r.d.cleared,32);
+  assert.equal(JSON.parse(env.STATE.m.get('admin')).log[0].what,`policy clear revision ${proof.revision}`);
   assert.equal((await status()).oldest_marker_age_ms,null);
   assert.equal((await status()).outstanding_markers,0);assert.equal(env.STATE.m.get('profiles'),current);
   assert.ok((await book.setMode('book',proof.digest)).ok);

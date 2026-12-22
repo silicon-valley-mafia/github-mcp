@@ -44,11 +44,13 @@ export function contextFromHeaders(headers = {}) {
   const c = String(headers[TOKEN_CHOICE_HEADER] || "").trim().toLowerCase();
   const cg = headers[CODE_GUARD_HEADER];
   return { workflows: String(headers["x-mcp-workflows"] || "") === "1", ...(typeof cg === "string" ? { codeGuard: parseCodeGuard(cg) } : {}), tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
-    connectionId,
+    connectionId, infoOwner: !!connectionId && headers['x-mcp-info-owner'] === '1',
     ...(headers['x-mcp-branch-limited'] !== undefined ? { branchLimited:true } : {}),
     access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]), denyPaths: parseDenyPaths(headers[DENY_PATHS_HEADER]),
     readOnly: String(headers["x-mcp-read-only"] || "") === "1", copyGuard: String(headers["x-mcp-copy-guard"] || "") === "1", fullApp: parseFullAppHeader(headers["x-mcp-full-app"]) };
 }
+
+export const infoOwner = () => als.getStore()?.infoOwner === true;
 
 // Only direct, in-process calls have this private identity. Every transport
 // context explicitly carries either a validated identity or null (fail closed).

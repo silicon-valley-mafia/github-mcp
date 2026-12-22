@@ -13,7 +13,7 @@ import {signingStatus} from './signing-key.js';
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
 import { guard, clientIp, withStateLock, withNamedLock } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, replayPolicy, publishing, bookBase } from './policy-writer.js';
-import { policyOn, followOn, policyPath, policyResponse, policyArchive, policyControl, policyPanel, writerControls, policyScript } from './policy-copy.js';
+import { policyOn, followOn, policyPath, policyResponse, policyArchive, policyControl, policyRevision, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
 import { graphqlIsWrite } from "./profiles.js";
 import { TIERS, normalizeProfile, keyId, loadProfiles, loadForWrite, policyTxn, profileFor, seedExistingKeys, parseIdleDays, OAUTH_IDLE_DAYS_MAX, parseWorkflowWrites, parseExtraTokens, parseTokenChoice, parseTokenAccess, tokenAccessProblem, checkCall, codeGuardOf, normCodeGuardSpec, defaultCodeGuardSpec } from "./profiles.js";
@@ -108,8 +108,21 @@ function j(obj, status = 200, extra = {}) {
 }
 const notFound = () => j({ error: "not found" }, 404);
 
+// Use the latest session for preflight without acquiring a write lease.
+// As in the locked STATE view, a cold or unavailable guard falls back to KV.
+async function tokenSession(env) {
+  const guard = env.AUTH_GUARD;
+  if (guard) try {
+    const r = await guard.get(guard.idFromName("auth")).fetch("https://auth-guard/", {
+      method:"POST",body:JSON.stringify({op:"doc_get",name:"admin"})
+    });
+    const d = r.ok && await r.json();
+    if (d.has) return d.gone ? null : JSON.parse(d.text);
+  } catch {}
+  return env.STATE.get("admin","json");
+}
 async function loadState(env) {
-  const s = await env.STATE.get("admin", "json");
+  const s = env.__tokenPreflight ? await tokenSession(env) : await env.STATE.get("admin", "json");
   if (!s || !s.enabled) return null;
   if (s.expires_at && Date.parse(s.expires_at) <= Date.now()) {
     await expireAdmin(env, s);
@@ -786,6 +799,14 @@ async function adminAttempt(request, env, path, deps) {
   if (path === '/admin/next-data/agent-review' && request.method === 'POST') return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
+  // Check login and the capped body before any external validation. Replay the
+  // same request under lock for a fresh login, name, class and account check.
+  if (path === '/admin/api/tokens' && request.method === 'POST') {
+    const scope = Object.assign(Object.create(env),{__tokenPreflight:true});
+    const prepared = await handleAdminLocked(request.clone(), scope, path, {...deps, prepareToken:true});
+    if (prepared instanceof Response) return prepared;
+    deps = {...deps, verifiedToken:prepared.verified};
+  }
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
@@ -975,6 +996,7 @@ async function handleAdminLocked(request, env, path, deps) {
     if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear','reconcile'].includes(action)) {
       try {
         const result=await policyControl(env,action,postBody,clientKeys);
+        if (result.ok) await logLocked(env, `policy ${action} revision ${result.revision ?? await policyRevision(env)}`).catch(() => {});
         return j(result,result.ok?200:409);
       } catch { return j({error:'Policy store unavailable. Compare copies again.'},503); }
     }
@@ -996,9 +1018,9 @@ async function handleAdminLocked(request, env, path, deps) {
   if (timedAdminOn(env) && path === TIMED_STATUS_PATH && request.method === "GET") return timedStatus(env);
   if (timedAdminOn(env) && path === TIMED_PREVIEW_PATH && request.method === "POST") return timedPreview(env, postBody);
   // 3e-2: shadow-only grant commands (start / extend / end). Answered after the object committed; classic is not touched.
-  if (timedAdminOn(env) && path === TIMED_GRANTS_PATH && request.method === "POST") return timedGrants(env, postBody);
+  if (timedAdminOn(env) && path === TIMED_GRANTS_PATH && request.method === "POST") return timedGrants(env, postBody, logLocked);
   // 3e-3: the shadow's own feature switch (default off). Shadow only: no classic right is touched.
-  if (timedAdminOn(env) && path === TIMED_FEATURE_PATH && request.method === "POST") return timedFeature(env, postBody);
+  if (timedAdminOn(env) && path === TIMED_FEATURE_PATH && request.method === "POST") return timedFeature(env, postBody, logLocked);
 
   if (path === "/admin/api/connection" && request.method === "GET") {
     const query = new URL(request.url).searchParams;
@@ -1399,7 +1421,9 @@ async function handleAdminLocked(request, env, path, deps) {
   if (path === "/admin/api/tokens" && request.method === "GET") return j({ ...publicView(await loadExtra(env)), runner: await loadRunnerStatus(env) });
   if (path === "/admin/api/tokens" && request.method === "POST") {
     const b = postBody;
-    const r = await extraAdmin(env, b, { origin: new URL(request.url).origin });
+    if (deps.prepareToken && !['add','replace','add_app'].includes(String(b.action))) return {};
+    const r = await extraAdmin(env, b, { origin: new URL(request.url).origin, prepare:deps.prepareToken, verified:deps.verifiedToken });
+    if (deps.prepareToken && r.verified) return r;
     if (r.error) return j({ error: r.error, ...(r.confirm ? { confirm: true } : {}) }, r.status || 400);
     if (b.action === "device_poll" && r.pending) return j(r); // still waiting for the user: nothing to log
     if (b.action === "device_start") { logEvent(s, `App "${String(b.name)}": user sign-in started`); await saveState(env, s); return j(r); } // Phase 1 D8: the pairing code is shown only in the sign-in step, never logged

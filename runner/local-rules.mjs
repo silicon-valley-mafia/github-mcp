@@ -52,6 +52,7 @@ export function decide(doc,conn,msg,env={},now=Date.now()) {
   if(!rateOk(id,p.calls_per_minute,now))return {code:'rate_limited'};
   const headers={'x-mcp-conn':id,'x-mcp-code-guard':cg.spec||'off','x-mcp-tokens':extraTokensHeader(p),
     'x-mcp-token-pin':tokenPinHeader(p),'x-mcp-token-access':tokenAccessHeader(p)};
+  if(p.tier==='full' && name==='server_info')headers['x-mcp-info-owner']='1';
   if(v.workflows)headers['x-mcp-workflows']='1';
   if(readOnlyHeader(p))headers['x-mcp-read-only']='1';
   const deny=denyPathsHeader(p),copy=copyGuardHeader(p,cg.lock);

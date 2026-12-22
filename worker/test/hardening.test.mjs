@@ -171,13 +171,15 @@ test("tools/list is sorted by name", async () => {
   assert.deepEqual(j.result.tools.map((t) => t.name), ["alpha", "wake_runner", "zeta"]);
 });
 
-test("/health: anonymous gets only runner state; keys get configuration", async () => {
+test("/health: anonymous and clients get runner state; runner gets configuration", async () => {
   const { env, ctx } = setup();
   let j = await (await worker.fetch(new Request("https://w.example.workers.dev/health"), env, ctx)).json();
   // runner_b (#95): run.sh of a layer-B runner checks it before starting; it is only up / starting / sleeping.
   assert.deepEqual(Object.keys(j).sort(), ["name", "ok", "runner", "runner_b", "version"]);
   j = await (await worker.fetch(new Request("https://w.example.workers.dev/health", { headers: { "x-runner-key": RUNNER_KEY } }), env, ctx)).json();
   assert.equal(j.configured.kv, true);
+  const basic = await (await worker.fetch(new Request("https://w.example.workers.dev/health", {headers:{authorization:`Bearer ${MCP_KEY}`}}),env,ctx)).json();
+  assert.deepEqual(Object.keys(basic).sort(), ["name","ok","runner","runner_b","version"]);
 });
 
 test("import before the first call: unlisted existing keys are seeded once, listed ones keep the imported tier", async () => {

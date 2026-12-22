@@ -21,6 +21,7 @@ export function machineRules(next,env) {
     };
     if(verdict.code)return deny(verdict.code);
     const cap=verdict.headers;
+    if(!cap['x-mcp-info-owner'])delete headers['x-mcp-info-owner'];
     if(!cap['x-mcp-workflows'])delete headers['x-mcp-workflows'];
     for(const k of ['x-mcp-read-only','x-mcp-copy-guard','x-mcp-branch-limited'])if(cap[k])headers[k]='1';
     for(const k of ['x-mcp-tokens','x-mcp-token-access'])headers[k]=intersectNames([headers[k]??'*',cap[k]]);
