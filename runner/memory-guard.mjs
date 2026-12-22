@@ -108,7 +108,7 @@ export function withMemoryGuard(httpHandler, guard) {
     const why = guard.admit(msg.params && msg.params.name);
     if (why) {
       const seconds = guard.retry?.() ?? 5;
-      res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
+      res.writeHead(200, { 'x-mcp-not-admitted':'1', ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: retryText(why, seconds) }] } }));
       return;
     }

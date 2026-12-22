@@ -26,6 +26,7 @@ import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-
 import {readFlights, readOwner, bounded} from './read-flight.js';
 const settingsReads = readFlights(), runnerReads = {a:readFlights(), b:readFlights()};
 import { readRpc } from './rpc-reader.js';
+import { claimWrite, receipt, sweepReceipts } from './write-receipts.js';
 import { quotaTick, quotaSlot, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
 import {signingStatus} from './signing-key.js';
@@ -399,8 +400,10 @@ async function settleFromLock(env, role, mine) {
 //                         has "no runner" cached can't start a spare one; the dead-runner report / its sign-off frees it
 export class WakeLock {
   constructor(state) { this.state = state; }
+  alarm() { return sweepReceipts(this.state.storage); }
   async fetch(request) {
     const u = new URL(request.url);
+    if (u.pathname==='/write') return receipt(this.state.storage,request);
     if (u.pathname==='/storage') return json(await coordinate(this.state.storage,await request.json()));
     const now = Date.now();
     const last = Number((await this.state.storage.get("at")) || 0);
@@ -726,8 +729,8 @@ function tooLargeReply(env, r) {
   return json({ jsonrpc: "2.0", id: p.id, error: { code: -32600, message: text } }, 413);
 }
 
-async function forward(env, runner, bodyText, protocol, extra = {}) {
-  return runnerFetch(env, runner, "/mcp", {
+async function forward(env, runner, bodyText, protocol, extra = {}, replayOnly=false) {
+  return runnerFetch(env, runner, replayOnly ? "/mcp-replay" : "/mcp", {
     method: "POST",
     headers: {
       "content-type": "application/json",
@@ -753,7 +756,7 @@ const INSTRUCTIONS =
   "update_ref {create_if_missing} a branch from the base commit, then patch_text (edits) or commit_files (new files, " +
   "many files, one commit), open the pull request (create_pull_request), wait_for_checks, merge_pull_request with " +
   "expectedHeadSha. (2) Risky writes: dry_run: true first, then repeat with the returned plan; pass an " +
-  "idempotency_key for process-local retries only. Check the destination after timeouts or handover. (3) Reading: read_file_any_size lines + numbered " +
+  "idempotency_key for retries. Hosted write receipts last 15 minutes. Check the destination after timeouts or handover. (3) Reading: read_file_any_size lines + numbered " +
   "before a lines edit; grep_repo searches private repos too; list replies page with next_offset / next_page - " +
   "keep calling until it is null. (4) server_info tells which runner commit is answering. (5) Fallback: if an official tool fails " +
   "(or GitHub's hosted MCP is down), the same action is one github {api:{method, path, body}} or {gh:{args}} call; " +
@@ -1115,6 +1118,26 @@ async function handleMcp(request, env, ctx) {
       bodyOut = JSON.stringify({ ...msg, params });
     }
   }
+  // Only after current policy, rate and confirmation checks. A failed
+  // claim never authorizes a forward, even if the DO lost its response.
+  const reserve=async generation=>{
+    if (!env.WRITE_RECEIPTS || method!=='tools/call' || !params || completion || resourceUri) return;
+    try {
+      if (effectOf(params.name,params.arguments||{})==='read') return;
+      const key=params.arguments?.idempotency_key;
+      if (key!==undefined && !/^[\x21-\x7e]{1,200}$/.test(String(key)))
+        return tt('IDEMPOTENCY_KEY_INVALID: idempotency_key must be 1-200 printable characters without spaces. Nothing was read or changed.',true);
+      const entry=await claimWrite(env,conn?.id || await keyId(clientKey),id,params,generation);
+      if (entry.kind==='conflict') return tt('IDEMPOTENCY_CONFLICT: this key was used with different arguments or another tool. Nothing was read or changed.',true);
+      return entry;
+    } catch {
+      return tt('IDEMPOTENCY_UNAVAILABLE: no write forwarded by this attempt. Retry with the same key and request ID.',true,5);
+    }
+  };
+  const repeated=entry=>entry.result
+    ? reply({content:[{type:'text',text:`Write already completed. Original result SHA-256: ${entry.result}. Verify the destination for details.`}],
+        _meta:{idempotent_replay:true,result_sha256:entry.result}})
+    : tt('IDEMPOTENCY_IN_PROGRESS: the first write is in progress or its outcome is unknown. Check the destination. This attempt did not execute.',true,5);
   // Use only the normalized, authorized inner call. Never forward the
   // original wrapper, headers, an Actions runner session or a wake command.
   if (pc) {
@@ -1123,7 +1146,18 @@ async function handleMcp(request, env, ctx) {
       if (record) await record('PC_OFFLINE','refuse',params);
       return pcError(id);
     }
-    return await pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params },undefined,observe(params));
+    const entry=await reserve();
+    if (entry instanceof Response) return entry;
+    if (entry?.kind==='duplicate') return repeated(entry);
+    let refused=false;
+    const note=observe(params);
+    const response=await pcForward(env, await keyId(clientKey), { jsonrpc:'2.0', id, method, params },undefined,
+      entry ? code=>{refused=code!=='OUTCOME_UNKNOWN';return note?.(code);} : note);
+    if (entry) {
+      if (refused) await entry.settle(null,true);
+      else await response.clone().json().then(m=>entry.settle(m.result)).catch(()=>{});
+    }
+    return response;
   }
   const confirmedNow = userConfirmed && !fileConfirmed; // this request carried the person's yes (F2 form)
   if (method === "tools/call" && params && params.name === WAKE_TOOL.name) {
@@ -1184,6 +1218,12 @@ async function handleMcp(request, env, ctx) {
     // Lock unreachable: the write goes ahead (runner lock still applies) but never silently - KV note for /status,
     // a console warning, and lock: "open" on this call's audit line.
     if (held && held.open) ctx.waitUntil(noteOpen(env, held).catch(() => {}));
+  }
+  const entry=await reserve(runner.gen);
+  const replayOnly=entry?.kind==='duplicate';
+  if (entry instanceof Response || (replayOnly && !entry.local)) {
+    if (held) await releaseBranch(held);
+    return replayOnly ? repeated(entry) : entry;
   }
   let auditExtra = {};
   let sent = [];
@@ -1265,7 +1305,8 @@ async function handleMcp(request, env, ctx) {
   let res, timedOut = false;
   try {
     const startedAt = Date.now();
-    res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra);
+    if (entry) auditExtra['x-mcp-write-attempt']=entry.owner;
+    res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra,replayOnly);
     if (res?.ok && !res.headers.get('retry-after')) serviceMs = 0.8 * serviceMs + 0.2 * Math.max(1, Date.now() - startedAt);
     // Holding a branch: read the (small) write reply fully before the turn ends, so the next write starts only after
     // this one is complete. A reply that breaks off mid-way counts as "outcome unknown" (the write may have happened).
@@ -1281,6 +1322,12 @@ async function handleMcp(request, env, ctx) {
   } finally {
     if (held) await releaseBranch(held);
   }
+  if (replayOnly && (!res?.ok || res.headers.get('x-mcp-cache-miss'))) {
+    res?.body?.cancel().catch(()=>{});
+    return repeated(entry);
+  }
+  if (entry && res && ([429,521,522,523,530].includes(res.status) || res.headers.get('x-mcp-not-admitted')==='1'))
+    await entry.settle(null,true);
   if (taskRec) {
     if (res && res.status === 202) {
       try { await res.body?.cancel(); } catch {}
@@ -1297,7 +1344,7 @@ async function handleMcp(request, env, ctx) {
     try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
     const text = effect === "read"
       ? `TIMEOUT (retryable): ${name} took too long and was stopped. Nothing was changed (it is a read). Repeat the call, or ask for less (smaller range / fewer items).`
-      : `OUTCOME_UNKNOWN (verify before retrying): ${name} took too long; the change MAY OR MAY NOT have been made. Check the current state first (e.g. read the file / branch head). Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
+      : `OUTCOME_UNKNOWN (verify before retrying): ${name} took too long; the change MAY OR MAY NOT have been made. Check the current state first (e.g. read the file / branch head). Use expected_head_sha / expected_blob_sha when possible. Keep the same idempotency_key or request ID. Hosted receipts last 15 minutes; verify before retrying.`;
     return refusal(text, effect === 'read' ? busyDelay() : undefined);
   }
   // #79 part 7 (live 2026-12-02, 300 calls at once): a Cloudflare quick tunnel proxies at most 200 requests in flight
@@ -1325,7 +1372,7 @@ async function handleMcp(request, env, ctx) {
       try { effect = method === "tools/call" ? effectOf(name, (params && params.arguments) || {}) : "read"; } catch { effect = "write"; }
       const text = effect === "read"
         ? `RUNNER_BUSY (retryable): ${name} did not get through to the runner (a short network problem; the runner is up). Nothing was changed (it is a read). Repeat the same call.`
-        : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`;
+        : `OUTCOME_UNKNOWN (verify before retrying): ${name} did not get a reply from the runner (a short network problem; the runner is up); the change MAY OR MAY NOT have been made. Check the current state first. Use expected_head_sha / expected_blob_sha when possible. Keep the same idempotency_key or request ID. Hosted receipts last 15 minutes; verify before retrying.`;
       return refusal(text, effect === 'read' ? busyDelay() : undefined);
     }
 
@@ -1339,7 +1386,7 @@ async function handleMcp(request, env, ctx) {
       try { effect = effectOf(name, params.arguments || {}); } catch { effect = "write"; }
       if (effect !== "read") {
         const start = w.startsWith("error") ? `A new runner could not be started (${w}).` : "A new runner is starting (about 60 s; wake_runner waits for it).";
-        return tt(`OUTCOME_UNKNOWN (verify before retrying): ${name} lost its reply and the runner stopped answering; the change MAY OR MAY NOT have been made. ${start} Then check the current state first (e.g. read the file / branch head). Use expected_head_sha / expected_blob_sha when possible. The same idempotency_key only helps while retained in this runner process; handover loses it.`, true);
+        return tt(`OUTCOME_UNKNOWN (verify before retrying): ${name} lost its reply and the runner stopped answering; the change MAY OR MAY NOT have been made. ${start} Then check the current state first (e.g. read the file / branch head). Use expected_head_sha / expected_blob_sha when possible. Keep the same idempotency_key or request ID. Hosted receipts last 15 minutes; verify before retrying.`, true);
       }
     }
     const text = w.startsWith("error") ? `Runner unreachable and could not be restarted: ${w}` : STARTING_TEXT;
@@ -1379,6 +1426,7 @@ async function handleMcp(request, env, ctx) {
     if (writing) return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
     return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);
   }
+  if (entry) await entry.settle(matched.result);
   if (completion) {
     const m = matched;
     const list = m && !m.error ? parseList(m.result) : null;

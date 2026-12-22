@@ -206,7 +206,7 @@ export function withQueue(httpHandler, queue) {
       if (e.code === "CLIENT_GONE") return; // nobody is listening any more
       if (res.writableEnded || res.destroyed) return;
       const seconds = queue.retry();
-      res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
+      res.writeHead(200, { 'x-mcp-not-admitted':'1', ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
       res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text",
         text: retryText(`${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.`, seconds) }] } }));
     } finally {

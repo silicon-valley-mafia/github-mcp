@@ -18,7 +18,7 @@ export const ARG_SCHEMA = {
   type: "string",
   description:
     "Optional. Any unique string (e.g. a UUID) for this exact write. If you repeat the call with the same key and the " +
-    "same arguments, protection is process-local (default 24 hours, 2,000 entries). Handover, restart, expiry or eviction loses it; check the destination before retrying.",
+    "same arguments, the process-local reply cache defaults to 24 hours and 2,000 entries. Hosted Worker receipts protect retries across handover for 15 minutes. Verify uncertain writes.",
 };
 
 // Canonical JSON (sorted keys) so the same arguments always hash the same.
@@ -66,7 +66,7 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
   return {
     stats: () => ({ entries: done.size, running: running.size, ...stats, ttl_ms: cfg.ttlMs, max: cfg.max }),
     // -> { kind: "replay", body } | { kind: "conflict" } | { kind: "wait", promise } | { kind: "run", finish(body, ok) }
-    begin(key, hash) {
+    begin(key, hash, lookupOnly=false) {
       sweep();
       const d = done.get(key);
       if (d) {
@@ -82,6 +82,7 @@ export function makeIdempotencyStore(cfg = idempotencyConfig(), now = () => Date
         stats.joined++;
         return { kind: "wait", promise: r.promise };
       }
+      if (lookupOnly) return {kind:'miss'};
       if (running.size >= MAX_RUNNING) {
         const age = Math.max(0, now() - running.values().next().value.at);
         return { kind: 'busy', seconds: retrySeconds(meanMs - age) };
@@ -150,8 +151,19 @@ function send(res, status, headers, body) { res.writeHead(status, headers); res.
 
 // http wrapper: (1) tools/list replies get idempotency_key added to write tools, (2) tools/call with a key is
 // de-duplicated; the key is removed before the tool sees the arguments. Calls without a key are untouched.
-export function withIdempotency(httpHandler, store) {
+// A distinct endpoint fails closed even when a tunnel routes to an older
+// runner. Normalize before auth, unwrap and machine policy; never run on miss.
+export function replayRoute(req) {
+  if (req.url==='/mcp-replay') {
+    req.url='/mcp';
+    req.headers['x-mcp-replay-only']='1';
+  }
+}
+export function withIdempotency(next, store) {
   return async (req, res) => {
+    const only=req.headers?.['x-mcp-replay-only']==='1';
+    const miss=()=>send(res,409,{'x-mcp-cache-miss':'1'},'');
+    const httpHandler=only ? miss : next;
     const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
     if (url !== "/mcp" || req.method !== "POST") return httpHandler(req, res);
     const chunks = [];
@@ -172,18 +184,20 @@ export function withIdempotency(httpHandler, store) {
       return cap.finish(() => send(res, out.status, out.headers, out.body));
     }
 
-    const args = msg && msg.method === "tools/call" && msg.params && msg.params.arguments;
-    if (!args || typeof args !== "object" || args[ARG] === undefined) return httpHandler(replay(raw), res);
+    const attempt=req.headers?.['x-mcp-write-attempt'];
+    const args = msg?.method==='tools/call' && (msg.params?.arguments ?? (attempt ? {} : null));
+    if (!args || typeof args !== "object" || (args[ARG] === undefined && !attempt)) return httpHandler(replay(raw), res);
     // #83 item 30: a dry run writes nothing, so it must not take the key (the real call that follows may use it).
     // A folder read has no effect to remember. Never retain its ZIP slice
     // or reserve a key that may subsequently be used for save_to.
     // A profile may have narrowed since an earlier diagnostics call.
-    if (msg.params.name === 'server_info' || args.dry_run === true || (msg.params.name === 'download_folder' && !isWriteTool('download_folder', args))) {
+    if (msg.params.name === 'server_info' || (!attempt && args.dry_run === true) || (msg.params.name === 'download_folder' && !isWriteTool('download_folder', args))) {
       const { [ARG]: _k, ...plain } = args;
       return httpHandler(replay(Buffer.from(JSON.stringify({ ...msg, params: { ...msg.params, arguments: plain } }))), res);
     }
 
-    const key = String(args[ARG]);
+    const implicit=args[ARG]===undefined;
+    const key = String(implicit ? attempt : args[ARG]);
     // low list: per connection (x-mcp-conn from the Worker), so two connections never share a key
     const scope = String(req.headers && req.headers["x-mcp-conn"] || "").slice(0, 100);
     const id = msg.id;
@@ -193,22 +207,27 @@ export function withIdempotency(httpHandler, store) {
 
     const { [ARG]: _drop, ...rest } = args;
     const name = String(msg.params.name || "");
-    const b = store.begin(scope + "\n" + key, argsHash(name, rest));
+    const b = store.begin(scope + (implicit?'\nrequest\n':'\n') + key, argsHash(name, rest),only);
+    if (b.kind==='miss' || (only && b.kind==='unknown')) return miss();
     if (b.kind === "conflict") {
       return toolErr(`IDEMPOTENCY_CONFLICT: ${ARG} "${key}" was already used with different arguments or another tool. Use a new key for a different write. Nothing was read or changed.`);
     }
-    if (b.kind === "busy") return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`, b.seconds);
+    if (b.kind === "busy") {
+      res.setHeader?.('x-mcp-not-admitted','1');
+      return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`, b.seconds);
+    }
     if (b.kind === "unknown") return toolErr(`IDEMPOTENCY_OUTCOME_UNKNOWN: the first call with ${ARG} "${key}" ended without a clear result, so the change MAY have been made. Check the current state; if it is not there, retry with a NEW key. This call did nothing.`);
     // A repeat may inspect the original job, never restart an unconfirmed save.
     if (b.kind === 'poll') {
       const {offset,length,max_inline_bytes,wait_s,owner,repo}=rest;
       const poll={download_id:b.download,offset,length,max_inline_bytes,wait_s,owner,repo};
-      return httpHandler(replay(Buffer.from(JSON.stringify({...msg,params:{...msg.params,arguments:poll}}))),res);
+      return next(replay(Buffer.from(JSON.stringify({...msg,params:{...msg.params,arguments:poll}}))),res);
     }
     if (b.kind === "replay") return send(res, 200, { "content-type": "application/json", "cache-control": "no-store" }, replayBody(b.body, id));
     if (b.kind === "wait") {
       const r = await b.promise;
       if (r.ok) return send(res, 200, { "content-type": "application/json", "cache-control": "no-store" }, replayBody(r.body, id));
+      if (only) return miss();
       if (r.unknown) return toolErr(`IDEMPOTENCY_OUTCOME_UNKNOWN: the first call with ${ARG} "${key}" ended without a clear result, so the change MAY have been made. Check the current state; if it is not there, retry with a NEW key. This call did nothing.`);
       return toolErr(`IDEMPOTENCY_IN_FLIGHT_FAILED: the first call with ${ARG} "${key}" failed, so this repeat did nothing. Repeat the call to try again.`);
     }
