@@ -13,6 +13,7 @@ import { statsError } from './redact.mjs';
 // Plugged in through withConnect(extras, connect): the same resolve / noteReply / owners / secrets hooks the extra
 // tokens (#131) use, so custom tools, official tools, github_api, git sessions and gh_run all route the same way.
 import { appJwt, maskInActions } from "./token-pool.mjs";
+import {countedFetch,rateRow,rateHandle,sampleRate} from './rate.mjs';
 import { allowedExtraTokens, noteExtraTokenUsed } from "./call-context.mjs";
 
 const API = "https://api.github.com";
@@ -51,7 +52,7 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
         const login = String((i.account && i.account.login) || "").toLowerCase();
         const old = insts.get(id);
         const rec = old || { id, token: null, expiresAt: 0, repos: new Map(), reposAt: 0, remaining: null, limit: null, exhaustedUntil: 0, reason: null };
-        Object.assign(rec, { login, type: (i.account && i.account.type) || null, selection: i.repository_selection || null,
+        Object.assign(rec, { login, appName:i.app_slug, type: (i.account && i.account.type) || null, selection: i.repository_selection || null,
           permissions: i.permissions || {}, suspended: !!i.suspended_at, created_at: i.created_at || null });
         insts.set(id, rec);
       }
@@ -111,7 +112,7 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
     const tok = await mint(x);
     const m = new Map();
     for (let page = 1; page <= 20; page++) {
-      const r = await fetchImpl(`${API}/installation/repositories?per_page=100&page=${page}`, { headers: th(tok) });
+      const r = await countedFetch(x,now,fetchImpl,`${API}/installation/repositories?per_page=100&page=${page}`, { headers: th(tok) });
       if (r.status !== 200) throw new Error(`listing ${x.login}'s repositories: HTTP ${r.status}`);
       const d = await r.json();
       const arr = Array.isArray(d && d.repositories) ? d.repositories : [];
@@ -179,6 +180,7 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
   function noteReply(name, status, headers) {
     const x = byName(name);
     if (!x) return false;
+    sampleRate(x,headers,now());
     if (headers && typeof headers.get === "function") {
       const rem = headers.get("x-ratelimit-remaining"), lim = headers.get("x-ratelimit-limit");
       if (rem !== null && rem !== undefined) { x.remaining = Number(rem); if (lim) x.limit = Number(lim); }
@@ -203,6 +205,13 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
     secrets() { return [...insts.values()].map((x) => x.token).filter((t) => typeof t === "string" && t.length >= 4); },
     owners() { return [...insts.values()].filter(isApproved).map((x) => x.login); },
     report,
+    rateTarget(tok){return tok && rateHandle([...insts.values()].find(x=>x.token===tok));},
+    rateRows(){
+      const meta={kind:'connect_app_installation',app_id:appId,app_name:'Connect App'};
+      if(!insts.size)return appId?[rateRow(null,{...meta,name:'connect',state:enabled?'no installations reported':'disabled'},now())]:[];
+      return [...insts.values()].map(x=>rateRow(x,{...meta,name:connectName(x.login),app_name:x.appName||meta.app_name,
+        account:x.login,installation_id:x.id,state:x.suspended?'suspended':isApproved(x)?'approved':'pending'},now()));
+    },
     stats() {
       return { enabled, app_id: enabled ? String(appId) : null, ...stats, used: { ...stats.used },
         installations: report().map((r) => ({ ...r, name: connectName(r.account) })) };
@@ -218,6 +227,8 @@ export function withConnect(extras, connect) {
   return new Proxy(extras, {
     get(t, k) {
       const isApp = (a) => String((a && a.name) || "").toLowerCase().startsWith("app:");
+      if(k==='rateRows')return ()=>[...(t.rateRows?.()||[]),...(connect.rateRows?.()||[])];
+      if(k==='rateTarget')return tok=>connect.rateTarget?.(tok)||t.rateTarget?.(tok);
       if (k === "useNamed") return (a) => (isApp(a) ? connect.useNamed(a) : t.useNamed(a));
       if (!connect.enabled) {
         if (k === "stats") return () => ({ ...t.stats(), connect_app: connect.stats() });

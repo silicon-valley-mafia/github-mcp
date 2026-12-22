@@ -2,6 +2,12 @@
 
 To check which server and version answered, the runner's health (uploads, memory, queue, audit log), the token in use and its remaining rate limit, or the list of this server's own tools. Use it first when several GitHub connectors are attached to one client.
 
+On an owner/full connection, `rate.identities` lists the primary and reserve PATs, the reserve App, Connect installations, extra PATs and Apps (including the App selected for full commands), and signed-in App users. `tokens.sources` and `tokens.extra` remain available. Restricted connections receive the reduced diagnostics without identities.
+
+`limit`, `remaining`, `used_this_hour`, `reset_at` (UTC) and `minutes_to_reset` describe the last observed GitHub REST core window. `runner_calls_last_hour` is a separate rolling 60-minute count of observed requests in this runner process, including retries, upkeep with installation or user credentials, and one call per official MCP tool dispatch. Subrequests inside GitHub's hosted service, git and CLI subprocesses are not visible. A new runner starts its counters at zero. No new GitHub requests are made for these fields.
+
+`rate.totals` sums known values, counting a shared user account or installation only once for quota. Compare `known_remaining` with `buckets` for coverage. `seen: false` means no core quota sample was observed for that identity. Unknown values and expired balances are `null`, not zero. The runner's own count can still be known. Each identity resets independently. App and installation IDs come from existing configuration and discovery responses.
+
 ## Example call
 
 ```json
@@ -29,6 +35,12 @@ Abridged (runner 0.59.0, 2026-12-12; numbers are examples):
   "uploads": { "open": 0, "bytes": 0, "free_mb": 20000, "idle_minutes": 60, "max_open": 50, "max_total_mb": 2000, "min_free_mb": 256, "last_refusal": null },
   "lifecycle": { "max_minutes": 345, "handover_minutes": 15, "slot": "default", "started_by": "manual",
                  "ends_by": "...", "handover_at": "...", "minutes_left": 312 },
+  "rate": { "resource": "core", "identities": [
+    { "name": "primary", "kind": "pat", "account": "example", "seen": true, "limit": 5000,
+      "remaining": 4967, "used_this_hour": 33, "reset_at": "2026-12-12T11:00:00.000Z",
+      "minutes_to_reset": 55, "runner_calls_last_hour": 12 }
+  ], "totals": { "seen": true, "limit": 5000, "remaining": 4967, "used_this_hour": 33,
+    "runner_calls_last_hour": 12, "buckets": 1, "known_remaining": 1 } },
   "tokens": { "active": "primary", "has_reserve": true,
               "commit_signing": { "default": "unsigned (signed: true asks GitHub to sign)" },
               "sources": [ { "name": "primary", "kind": "pat", "enabled": true, "remaining": 4967, "limit": 5000, "reset_at": "..." } ],

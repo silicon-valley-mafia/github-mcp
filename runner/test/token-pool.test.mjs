@@ -12,6 +12,32 @@ const PEM = privateKey.export({ type: "pkcs1", format: "pem" });
 const J = (status, body, headers = {}) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers });
 
 // Fake GitHub: tokens -> account; per-token remaining; app endpoints.
+test('rate: reserve installations and PATs use observed core quotas without fetching on inspection',async()=>{
+  const g=fakeGitHub({accounts:{P:'alice',B:'bob'},installs:[
+    {id:77,account:{login:'alice'},permissions:{contents:'write'},app_slug:'reserve-fixture'},
+    {id:78,account:{login:'other'},permissions:{contents:'read'}}]});
+  const pool=makeTokenPool({primary:'P',reservePat:'B',appId:'999',appKey:PEM,env:{ALLOWED_OWNERS:'alice'},fetchImpl:g.fetchImpl,mask:()=>{}});
+  await pool.init();
+  await pool.fetch('https://api.github.com/repos/alice/r');
+  const before=g.calls.length;
+  const rate=pool.rate();
+  assert.deepEqual(pool.rate(),rate);
+  assert.equal(g.calls.length,before);
+  assert.deepEqual(rate.identities.map(x=>x.account),['alice','bob','alice']);
+  const [main,reserve,app]=rate.identities;
+  assert.equal(main.remaining,4999);
+  assert.equal(main.used_this_hour,1);
+  assert.equal(main.runner_calls_last_hour,3);
+  assert.equal(reserve.runner_calls_last_hour,2);
+  assert.equal(app.app_id,'999');
+  assert.equal(app.installation_id,'77');
+  assert.equal(app.seen,true);
+  assert.equal(rate.totals.remaining,14999);
+  assert.equal(rate.totals.known_remaining,3);
+  assert.equal(pool.stats().sources[0].remaining,main.remaining);
+  assert.ok(!JSON.stringify(rate).includes('APPTOKEN'));
+});
+
 function fakeGitHub({ accounts = { P: "alice", B: "alice" }, remaining = {}, installs = [{ id: 77, account: { login: "alice" } }] } = {}) {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {

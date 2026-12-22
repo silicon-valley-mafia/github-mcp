@@ -132,6 +132,7 @@ import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool, isUserScoped, isRateLimited } from "./token-pool.mjs";
 import { makeExtraTokens } from "./extra-tokens.mjs";
+import {rateSummary,countedFetch} from './rate.mjs';
 import { makeConnectApp, withConnect } from "./connect-app.mjs";
 import { effectOf } from "../worker/src/profiles.js";
 import {createSideTunnel} from './e2e-side.mjs';
@@ -193,7 +194,7 @@ export const INFO_TOOL = {
   description:
     "Identify this MCP server: returns server = \"custom-github-mcp\", runner version, the commit it runs, when it " +
     "started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same " +
-    "tool names. Costs no GitHub API call.",
+    "tool names. Full access also shows rate: GitHub core calls per hour, calls left, reset and this runner's last hour by identity. Costs no GitHub API call.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
 
@@ -274,7 +275,10 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
   if (!pool) return once0;
   // #160: one hosted-server call counted per token source as "<source>/mcp" (its own API calls are not visible).
   const once = (gmsUrl, tok, body) => {
-    if (body && body.method === "tools/call") noteRequest(`${(pool.nameOf && pool.nameOf(tok)) || "unknown"}/mcp`);
+    if (body && body.method === "tools/call") {
+      noteRequest(`${(pool.nameOf && pool.nameOf(tok)) || "unknown"}/mcp`);
+      pool.noteDispatch?.(tok);
+    }
     return once0(gmsUrl, tok, body);
   };
   return async (gmsUrl, token, body) => {
@@ -371,7 +375,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const urlT = makeUrlTools({ gh, liveStorage, hooks: memory });
   Object.assign(tools, urlT.tools);
   // full_app (owner 2026-12-15): any REST command of the full-permission App (admin page -> App commands).
-  const faT = makeFullAppTool({ appTokens, allowedOwners: fullAppOwners || '' });
+  const appFetch=(url,init)=>countedFetch(appTokens?.rateTarget?.(String(new Headers(init.headers).get('authorization')||'').replace(/^Bearer /i,'')),Date.now,fetch,url,init);
+  const faT = makeFullAppTool({ appTokens, allowedOwners: fullAppOwners || '',fetchImpl:appFetch,ghFor:tok=>makeGh(tok,appFetch) });
   Object.assign(tools, faT.tools);
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
   // #164: its polls are internal area "polling" (default: the reserve App), keeping the caller's token limits.
@@ -402,20 +407,21 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
   // #131: git sessions / gh CLI on a repository an extra token serves use that token.
   const tokenFor = pool && pool.extraFor ? async (owner, repo, write) => { const ex = await pool.extraFor({ owner, repo, write }); return ex ? ex.token : null; } : null;
+  const sourceOf=pool?.nameOf ? tok=>pool.noteDispatch ? pool.noteDispatch(tok) : pool.nameOf(tok) : null;
   const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null,
     // Keep the pool entry name and current secret together; gh CLI still takes a bare token.
-    tokenFor: pool?.extraFor ? (owner, repo, write) => pool.extraFor({ owner, repo, write }) : null, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
+    tokenFor: pool?.extraFor ? (owner, repo, write) => pool.extraFor({ owner, repo, write }) : null, sourceOf });
   Object.assign(tools, gitS.tools);
   // wiki (research #83 item 18): a repository's wiki through its own git sessions on <repo>.wiki.git.
   // TODO 376b step 2: with git as a separate user its sessions live in the shared folder (git-user.mjs)
   const gitUser = gitRunAs();
   const wikiRoot = path.join(gitUser ? gitUser.root : scratchRoot(), "wiki-sessions");
   const wikiG = wikiGit || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, root: wikiRoot,
-    remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git`, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
+    remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git`, sourceOf });
   const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot, gh });
   Object.assign(tools, wikiT.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
-  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null,
+  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf,
     guard: (call, args) => checkGhWorkflows(gh, call, args) });
   Object.assign(tools, ghC.tools);
   for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
@@ -445,6 +451,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   };
   const ownerInfo = () => ({
     ...identity(),
+    rate:pool?.rate?.()??rateSummary([]),
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }) => ({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }))(audit.stats()) : { enabled: false, sink: "off" }),
       ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
@@ -576,7 +583,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const gh = makeGh(token, (url, init) => pool.fetch(url, init), { credentialKind: pool.credentialKind });
   // Files GitHub's REST blob API refuses as too large (>= ~30 MB) are pushed with git instead (big-blobs.mjs).
   setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
-  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow, sourceName: credential => pool.nameOf(credential) });
+  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow, sourceName: pool.noteDispatch });
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   // #157: without it the log writes are internal area "audit" (INTERNAL_TOKEN), in a clean context (no caller limits).

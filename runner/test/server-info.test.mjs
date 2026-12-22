@@ -27,7 +27,7 @@ test("server_info checks trusted tier on every call, even on a reused key", asyn
     const info = await local();
     assert.equal(info.server, "custom-github-mcp");
     assert.ok(info.uploads.max_open);
-    for (const field of ["storage", "tokens", "git_sessions", "future"])
+    for (const field of ["storage", "tokens", "rate", "git_sessions", "future"])
       assert.equal(field in info, tier === "full", field);
   }
   for (const tier of ["full", "read-write"]) {
