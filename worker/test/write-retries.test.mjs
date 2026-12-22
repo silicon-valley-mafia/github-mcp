@@ -92,6 +92,71 @@ async function fixture(t,maxPending=200) {
 }
 
 const keyedArgs={idempotency_key:'fixture-write'};
+for(const size of [16384,16385])test(`handover size measured in UTF-8 bytes: ${size}`,async t=>{
+  const f=await fixture(t);
+  const result={content:[{type:'text',text:'雪'}],structuredContent:{n:7},_meta:{custom:'retained'}};
+  result.content[0].text+='a'.repeat(size-Buffer.byteLength(JSON.stringify(result)));
+  assert.equal(Buffer.byteLength(JSON.stringify(result)),size);
+  f.fail({result});
+  const first=await f.call(1,keyedArgs);
+  const row=[...f.rows.values()][0];
+  assert.equal(row.sealed?.byteLength,size===16384?size+28:undefined);
+  if(row.sealed)assert.ok(!Buffer.from(row.sealed).includes(Buffer.from('a'.repeat(100))));
+  f.restart(true);
+  const replay=await f.call(2,keyedArgs);
+  if(size===16384)assert.equal(JSON.stringify(replay.result),JSON.stringify(first.result));
+  else assert.match(replay.result._meta.result_sha256,/^[a-f0-9]{64}$/);
+  assert.equal(f.counts.executions,1);
+  assert.equal(f.counts.do,3);
+  assert.equal(f.counts.put,0);
+});
+
+test('sensitive replies retain only the digest, including explicit credential output',async t=>{
+  const f=await fixture(t);
+  for(const [i,text] of [f.env.RUNNER_KEY,f.env.MCP_KEY,'Bearer synthetic','ghp_'+'a'.repeat(36),
+    '{"access_token":"sensitive"}','private input'].entries()){
+    const args={idempotency_key:`sensitive-${i}`,...(i===5?{show_tokens:true}:{})};
+    f.fail({result:{content:[{type:'text',text}]}});
+    await f.call(1,args);
+    assert.ok([...f.rows.values()].every(row=>row.result && !row.sealed));
+    f.restart(true);
+    assert.ok((await f.call(2,args)).result._meta.result_sha256);
+  }
+  assert.equal(f.counts.executions,6);
+});
+
+test('key rotation and swapped encrypted bodies fall back to digest, never re-execute',async t=>{
+  const f=await fixture(t);
+  const other={idempotency_key:'fixture-second'};
+  await f.call(1,keyedArgs);await f.call(2,other);
+  const [a,b]=[...f.rows.values()];
+  assert.ok(a.sealed && b.sealed);
+  a.sealed=b.sealed;
+  f.restart(true);
+  assert.equal((await f.call(3,keyedArgs)).result._meta.result_sha256,a.result);
+  f.env.RUNNER_KEY='rotated-fixture-key';
+  assert.equal((await f.call(4,other)).result._meta.result_sha256,b.result);
+  assert.equal(f.counts.executions,2);
+});
+
+test('slice 9: handover returns the original small result using the same receipt row',async t=>{
+  const f=await fixture(t);
+  const original=await f.call(1,keyedArgs);
+  const bytes=()=>{
+    const [key,{sealed,...meta}]=[...f.rows][0];
+    return Buffer.byteLength(JSON.stringify([key,meta]))+(sealed?.byteLength||0);
+  };
+  const storedBytes=bytes();
+  f.restart(true);
+  const replay=await f.call(2,keyedArgs);
+  t.diagnostic(JSON.stringify({storedBytes,exact:JSON.stringify(replay.result)===JSON.stringify(original.result),...f.counts}));
+  assert.equal(f.rows.size,1);
+  assert.equal(f.counts.executions,1);
+  assert.equal(f.counts.do,3);
+  assert.equal(f.counts.put,0);
+  assert.doesNotMatch(JSON.stringify([...f.rows]),/private|fixture/);
+  assert.equal(JSON.stringify(replay.result),JSON.stringify(original.result));
+});
 for(const handover of [false,true])for(const keyed of [false,true]){
   test(`bulk retries: ${handover?'runner handover':'isolate restart'} / ${keyed?'explicit key':'request ID'}`,async t=>{
     const f=await fixture(t), n=50;
@@ -139,7 +204,8 @@ for(const handover of [false,true])for(const keyed of [false,true]){
     }
     assert.equal(f.counts.put,0);
     assert.doesNotMatch(JSON.stringify([...f.rows]),/private|fixture|create_issue/);
-    if(keyed)for(const {result,delay} of repeats)assert.ok(result._meta?.idempotent_replay || (result.isError && Number(delay)>0));
+    if(keyed && handover)assert.deepEqual(repeats.map(r=>r.result),first.map(r=>r.result));
+    else if(keyed)for(const {result,delay} of repeats)assert.ok(result._meta?.idempotent_replay || (result.isError && Number(delay)>0));
   });
 }
 
@@ -353,7 +419,7 @@ test('abandoned claim expires at three minutes; success lives 15 minutes from fi
   await ready;now+=5000;release();await retry;
   assert.equal(f.counts.executions,2);
   f.restart(true);now+=899999;
-  assert.ok((await f.call(4,keyedArgs)).result._meta.idempotent_replay);
+  assert.deepEqual((await f.call(4,keyedArgs)).result,{content:[{type:'text',text:'private result'}]});
   now++;await f.call(5,keyedArgs);
   assert.equal(f.counts.executions,3);
 });

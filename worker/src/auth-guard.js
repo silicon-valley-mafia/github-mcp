@@ -356,7 +356,14 @@ export class AuthGuard {
       await this.state.blockConcurrencyWhile(async () => { out = await revokeKV(this.env, b, this.store); });
       return Response.json(out);
     }
-    if (b.op === "lock") return Response.json(await this.locks.acquire(String(b.name || ""), Math.min(Number(b.ttl_ms) || LOCK_TTL_MS, 60000), Math.min(Number(b.wait_ms) || LOCK_WAIT_MS, 25000)));
+    if (b.op === "lock") {
+      const name=String(b.name || "");
+      const result=await this.locks.acquire(name, Math.min(Number(b.ttl_ms) || LOCK_TTL_MS, 60000), Math.min(Number(b.wait_ms) || LOCK_WAIT_MS, 25000));
+      // A classic writer may commit KV and then lose its doc_put. Retire
+      // the previous proof before granting access to the state writer.
+      if (name==='state' && result.token) this.profileProof=null;
+      return Response.json(result);
+    }
     if (b.op === "unlock") return Response.json({ ok: this.locks.release(String(b.name || ""), b.token) });
     if (b.op === "doc_get" && DOC_KEYS.includes(b.name)) {
       const d = await this.state.storage.get(`doc:${b.name}`);
@@ -364,14 +371,30 @@ export class AuthGuard {
       // locked writer must still use KV when a full copy would not fit.
       if (b.name === 'profiles' && d && now - d.at < DOC_FRESH_MS) {
         if (d.required) return Response.json(b.hot ? {has:false,required:d.required} : {has:false});
-        if (b.hot && typeof d.text === 'string') return new Response(d.text,{headers:{'x-profile-text':'1'}});
+        if (b.hot && typeof d.text === 'string') {
+          // A proof is minted for one full publication, not just its clock
+          // timestamp (two writes can share a millisecond). Object restart,
+          // another writer, expiry and oversized markers all fail closed.
+          const proof=now>=d.at && d.proof===this.profileProof ? d.proof : null;
+          if (proof && b.ifProfile===proof)
+            return new Response(null,{status:204,headers:{'x-profile-proof':proof}});
+          return new Response(d.text,{headers:{'x-profile-text':'1',...(proof?{'x-profile-proof':proof}:{})}});
+        }
       }
       return Response.json(d && now - d.at < DOC_FRESH_MS ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
     }
     if (b.op === "doc_put" && DOC_KEYS.includes(b.name)) {
+      const proof=b.name==='profiles'?crypto.randomUUID():null;
+      if(proof)this.profileProof=null;
       if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
       else if (typeof b.text === "string" && b.text.length <= DOC_MAX &&
-          (b.name !== 'profiles' || b.text.length <= 500000 || new TextEncoder().encode(b.text).length <= DOC_MAX)) await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now });
+          (b.name !== 'profiles' || b.text.length <= 500000 || new TextEncoder().encode(b.text).length <= DOC_MAX)) {
+        await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now, ...(proof?{proof}:{}) });
+        if(proof){
+          this.profileProof=proof;
+          return Response.json({ok:true,proof});
+        }
+      }
       else if (b.name === 'profiles' && typeof b.text === 'string') {
         // Stop/disable must not silently fall back to an older edge copy.
         const required = JSON.parse(b.text)?.updated_at;
@@ -521,7 +544,7 @@ function view(env, raw, locked) {
         await t.put(k, v, o);
         if (DOC_KEYS.includes(k)) {
           const receipt = await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
-          if (k === 'profiles') return {guardSaved:receipt?.ok === true};
+          if (k === 'profiles') return {guardSaved:receipt?.ok === true,proof:receipt?.ok===true ? receipt.proof : undefined};
         }
       };
       if (p === "delete") return async (k) => {

@@ -970,7 +970,9 @@ export async function policyTxn(env, kind, data) {
   if (hasWriter(env)) await guardedPut(data,text,put,kind);
   else {
     const receipt = await put(text);
-    if (env.AUTH_GUARD) policyChanged(env.__rawState || env.STATE, data);
+    // Bind a proof only to the exact serialized value acknowledged by the
+    // guard, never a caller-owned object that may have changed during put.
+    if (env.AUTH_GUARD) policyChanged(env.__rawState || env.STATE, receipt?.proof ? JSON.parse(text) : data, receipt?.proof);
     // KV may already be committed. Do not report a confirmed emergency
     // change if other isolates cannot yet see its guard revision.
     if (receipt?.guardSaved === false && (kind === 'stop' || kind === 'connection')) {

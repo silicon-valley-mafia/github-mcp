@@ -1,9 +1,48 @@
 // One private WakeLock object per principal, distinct from wake and storage
-// coordinators. No request, key, credential or result bytes reach storage.
+// coordinators. No raw request, key, credential or plaintext result in storage.
+import {signingRoot} from './signing-key.js';
+import {PATTERNS} from './secret-patterns.js';
 const CLAIM = 3 * 60_000;
 const TTL = 15 * 60_000;
 const hex = /^[a-f0-9]{64}$/;
 const encoder = new TextEncoder();
+const MAX_REPLY=16*1024;
+const patterns=PATTERNS.map(([,re])=>new RegExp(re.source,re.flags.replace('g','')));
+const sensitive=/authorization|bearer\s|(?:access|refresh|installation|session|api|private|signing)[_ -]?(?:token|key)|password|secret|credential|(?:^|[^a-z])token(?:s)?\b|set-cookie|-----BEGIN |[?&](?:sig|signature|code)=/i;
+const b64=bytes=>btoa(String.fromCharCode(...new Uint8Array(bytes)));
+const unb64=text=>Uint8Array.from(atob(text),c=>c.charCodeAt(0));
+
+// Opaque tool replies may include user text. Reject credential-shaped
+// replies before sealing and never send a plaintext body to the DO.
+function eligible(env,name,args,text) {
+  if(args?.show_tokens || /token|secret|credential|password|private_key/.test(name) ||
+     ['full_app','github_api','gh_run','git_run'].includes(name))return false;
+  if(sensitive.test(text) || patterns.some(re=>re.test(text)))return false;
+  const secrets=[env.RUNNER_KEY,env.MCP_SIGNING_KEY,env.MCP_GH_PAT,env.ADMIN_MASTER_PASSWORD,
+    env.E2E_TUNNEL_KEY,env.RESERVE_PAT,args?.idempotency_key,...String(env.MCP_KEY||'').split(/[\s,]+/)];
+  return !secrets.some(s=>typeof s==='string' && s.length>=8 && text.includes(s));
+}
+async function replyKey(env) {
+  const root=signingRoot(env);
+  if(typeof root!=='string' || root.length<16)throw Error('Missing receipt key');
+  const key=await crypto.subtle.importKey('raw',encoder.encode(root),'HKDF',false,['deriveKey']);
+  return crypto.subtle.deriveKey({name:'HKDF',hash:'SHA-256',salt:encoder.encode('github-mcp/write-receipt/v1'),
+    info:encoder.encode('result')},key,{name:'AES-GCM',length:256},false,['encrypt','decrypt']);
+}
+async function seal(env,bytes,aad) {
+  const iv=crypto.getRandomValues(new Uint8Array(12));
+  const data=await crypto.subtle.encrypt({name:'AES-GCM',iv,additionalData:aad},await replyKey(env),bytes);
+  const packed=new Uint8Array(iv.length+data.byteLength);
+  packed.set(iv);packed.set(new Uint8Array(data),iv.length);
+  return b64(packed);
+}
+async function open(env,packed,aad) {
+  const blob=unb64(packed);
+  const bytes=await crypto.subtle.decrypt({name:'AES-GCM',iv:blob.subarray(0,12),additionalData:aad},
+    await replyKey(env),blob.subarray(12));
+  if(bytes.byteLength>MAX_REPLY)throw Error('Receipt too large');
+  return new TextDecoder().decode(bytes);
+}
 async function hash(value) {
   const bytes=await crypto.subtle.digest('SHA-256',encoder.encode(value));
   return Array.from(new Uint8Array(bytes),b=>b.toString(16).padStart(2,'0')).join('');
@@ -14,10 +53,17 @@ function canonical(_,value) {
 }
 
 export async function receipt(storage,request) {
-  const {key,fingerprint,owner,op,result,route}=await request.json();
+  const {key,fingerprint,owner,op,result,route,packed}=await request.json();
   if (!hex.test(key) ||
       !hex.test(fingerprint) || !hex.test(owner) || !hex.test(route) || !['claim','finish','release'].includes(op) ||
       (op==='finish' && !hex.test(result))) return Response.json({error:'invalid'}, {status:400});
+  let sealed;
+  if(op==='finish' && typeof packed==='string' && packed.length<=4*Math.ceil((MAX_REPLY+28)/3)){
+    try {
+      const bytes=unb64(packed);
+      if(bytes.length>28 && bytes.length<=MAX_REPLY+28)sealed=bytes.buffer;
+    } catch { /* malformed attachment: finish with digest only */ }
+  }
   const answer=await storage.transaction(async tx=>{
     const now=Date.now();
     const name='w:'+key;
@@ -25,7 +71,9 @@ export async function receipt(storage,request) {
     if (op==='claim') {
       if (row && row.until>now) {
         if (row.fingerprint!==fingerprint) return {kind:'conflict'};
-        return {kind:'duplicate',owner:row.owner,result:row.result,local:row.route===route};
+        const local=row.route===route;
+        return {kind:'duplicate',owner:row.owner,result:row.result,local,
+          ...(!local && row.sealed ? {packed:b64(row.sealed)} : {})};
       }
       await tx.put(name,{owner,fingerprint,route,until:now+CLAIM});
       if (await storage.getAlarm()===null) await storage.setAlarm(now+CLAIM);
@@ -34,7 +82,7 @@ export async function receipt(storage,request) {
     // Neither a late acknowledgement nor a release can replace a new claim.
     if (row?.owner===owner && !row.result && row.until>now) {
       if (op==='release') await tx.delete(name);
-      else await tx.put(name,{...row,result,until:now+TTL});
+      else await tx.put(name,{...row,result,until:now+TTL,...(sealed?{sealed}:{})});
     }
     return {kind:'ok'};
   });
@@ -68,9 +116,10 @@ export async function claimWrite(env,principal,{name,arguments:args},generation)
   const owner=await hash(crypto.randomUUID()),route=await hash(generation || 'unregistered');
   const ns=env.WRITE_RECEIPTS;
   const object=ns.idFromName('write:'+principal);
-  const send=async(op,result)=>{
+  const aad=(attempt,digest)=>encoder.encode(JSON.stringify([identity,fingerprint,attempt,digest]));
+  const send=async(op,result,packed)=>{
     const r=await ns.get(object).fetch('https://receipts/write',{
-      method:'POST',body:JSON.stringify({key:identity,fingerprint,owner,op,result,route}),
+      method:'POST',body:JSON.stringify({key:identity,fingerprint,owner,op,result,route,packed}),
       signal:AbortSignal.timeout(5000)
     });
     if (!r.ok) throw Error('Receipt unavailable');
@@ -81,14 +130,31 @@ export async function claimWrite(env,principal,{name,arguments:args},generation)
   if (!hex.test(claim.owner) || (claim.result!==undefined && !hex.test(claim.result)) ||
       !(claim.kind==='duplicate' || (claim.kind==='run' && claim.owner===owner)))
     throw Error('Invalid receipt');
-  return {...claim, async settle(result,error=null) {
+  let replay;
+  if(claim.kind==='duplicate' && !claim.local && claim.result && claim.packed){
+    try {
+      const text=await open(env,claim.packed,aad(claim.owner,claim.result));
+      if(await hash(text)===claim.result && eligible(env,name,args,text))replay=JSON.parse(text);
+    } catch { /* rotated key or damaged ciphertext: never execute again */ }
+  }
+  return {...claim,replay, async settle(result,error=null) {
     if (claim.kind!=='run') return;
     try {
       // Unknown is not a refusal. Leave the original three-minute deadline intact.
       const message=error?.message ?? result?.content?.[0]?.text;
       if ((error || result?.isError) && /^(?:IDEMPOTENCY_)?OUTCOME_UNKNOWN\b/.test(message)) return;
       if (error || result?.isError) await send('release');
-      else if (result && !result.isError) await send('finish',await hash(JSON.stringify(result)));
+      else if (result && !result.isError) {
+        const text=JSON.stringify(result), digest=await hash(text);
+        let packed;
+        try {
+          if(generation && text.length<=MAX_REPLY && eligible(env,name,args,text)){
+            const bytes=encoder.encode(text);
+            if(bytes.length<=MAX_REPLY)packed=await seal(env,bytes,aad(owner,digest));
+          }
+        } catch { /* sealing is optional; the durable completion is not */ }
+        await send('finish',digest,packed);
+      }
     } catch { /* The original durable claim remains authoritative. */ }
   }};
 }

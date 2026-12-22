@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {setTimeout as delay} from 'node:timers/promises';
-import worker,{_resetMemory,WakeLock} from '../src/index.js';
+import worker,{_resetMemory,WakeLock,AuthGuard} from '../src/index.js';
 import {keyId,_resetRate} from '../src/profiles.js';
 import {makeQueue,queueConfig,withQueue} from '../../runner/queue.mjs';
 import {meter,aggregate,publish} from './g6-meter.mjs';
@@ -96,9 +96,46 @@ async function fixture(t,{cold=false,rate=null}={}) {
     return Response.json({jsonrpc:'2.0',id:JSON.parse(init.body).id,result:{content:[]}});
   }));
   const ctx={waitUntil:p=>pending.push(p)};
-  return {cpu,counts,ops,audit,route:fn=>{route=fn},send:req=>worker.fetch(req,env,ctx),
+  return {cpu,counts,ops,audit,env,db,route:fn=>{route=fn},send:req=>worker.fetch(req,env,ctx),
     async drain(){while(pending.length)await Promise.all(pending.splice(0))}};
 }
+
+test('G6 slice 9: twenty expired known-ID reads with the same live AuthGuard revision',async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t);
+  const storage=new Map();
+  const guard=new AuthGuard({storage:{get:k=>storage.get(k),put:(k,v)=>storage.set(k,v)}},{});
+  const stub={fetch:(u,init)=>guard.fetch(new Request(u,init))};
+  const text=f.db.get('profiles');
+  await stub.fetch('https://guard.invalid/',{method:'POST',body:JSON.stringify({op:'doc_put',name:'profiles',text})});
+  let reads=0,checks=0;
+  const get=f.env.STATE.get;
+  f.env.STATE.get=async(k,o)=>{if(k==='profiles')reads++;return get(k,o)};
+  f.env.AUTH_GUARD.get=()=>({fetch:(u,init)=>{
+    if(JSON.parse(init.body).op==='doc_get')checks++;
+    f.ops.doRequests++;
+    return stub.fetch(u,init);
+  }});
+  async function send(i){
+    const r=await f.send(request(JSON.stringify(call(i))));
+    assert.equal(r.status,200);
+    assert.equal((await r.json()).id,i);
+    await f.drain();
+  }
+  await send(0);
+  assert.equal(reads,1);
+  reads=checks=0;
+  const before={...f.ops};
+  for(let i=1;i<=20;i++){now+=5000;await send(i)}
+  const result={calls:20,profileReads:reads,checks,allReads:f.ops.kvReads-before.kvReads,
+    writes:f.ops.kvWrites-before.kvWrites,doRequests:f.ops.doRequests-before.doRequests};
+  t.diagnostic(JSON.stringify(result));
+  assert.equal(f.counts.forwarded,21);
+  assert.equal(checks,20);
+  assert.equal(result.writes,0);
+  assert.equal(reads,0);
+});
 
 function retry(response,msg,code) {
   const text=msg.result?.content?.[0]?.text;

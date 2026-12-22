@@ -18,30 +18,34 @@ function project(data) {
   const {seeded, connections, code_guard, updated_at, version} = data;
   return {seeded, connections, code_guard, updated_at, version, paused:!!data.paused};
 }
-export function policyChanged(raw, data) {
+export function policyChanged(raw, data, proof) {
   profileReads.invalidate(raw);
   observe(raw, data?.updated_at);
   policies.delete(raw);
   const value = project(data);
-  if (value) policies.set(raw, {at: Date.now(), value:structuredClone(value), saved:true});
+  if (value) policies.set(raw, {at: Date.now(), value:structuredClone(value), saved:true,proof});
 }
 // Reuse the existing 120 s guard copy. One doc_get on a policy miss;
 // no new receipt. An unavailable guard cannot extend the lifetime of a hit.
-async function recentProfile(env) {
+async function recentProfile(env, proof) {
   // Bound even a stub or response body that ignores cancellation.
   const signal = AbortSignal.timeout(1500);
-  return Promise.race([fetchProfile(env, signal), new Promise(resolve =>
+  return Promise.race([fetchProfile(env, signal, proof), new Promise(resolve =>
     signal.addEventListener('abort', () => resolve(null), {once:true}))]);
 }
-async function fetchProfile(env, signal) {
+async function fetchProfile(env, signal, proof) {
   try {
     const ns = env.AUTH_GUARD;
     const stub = ns.get(ns.idFromName('auth'));
     const r = await stub.fetch('https://auth-guard/', {method:'POST',
-      signal,body:JSON.stringify({op:'doc_get',name:'profiles',hot:true})});
+      signal,body:JSON.stringify({op:'doc_get',name:'profiles',hot:true,ifProfile:proof})});
     if (!r.ok) return null;
-    if (r.headers.get('x-profile-text') === '1') return {has:true,text:await r.text()};
-    return await r.json();
+    const tag=r.headers.get('x-profile-proof');
+    if(r.status===204)return proof && tag===proof ? {matched:true} : {};
+    if (r.headers.get('x-profile-text') === '1') return {has:true,text:await r.text(),proof:tag};
+    // Neither legacy JSON nor a required-revision marker is a proof.
+    const d=await r.json();
+    return {has:d?.has,text:d?.text,required:d?.required,gone:d?.gone};
   } catch { return null; }
 }
 export async function callPolicy(env, id, load) {
@@ -51,8 +55,19 @@ export async function callPolicy(env, id, load) {
   const usable = slot => fresh(slot, POLICY_MS) && (id == null || Object.hasOwn(slot.value.connections,id))
     && (!revisions.has(raw) || slot.value.updated_at >= revisions.get(raw));
   if (usable(old)) return old.value;
+  const known=id!=null && old && Object.hasOwn(old.value.connections,id);
+  const proof=known && old.value.updated_at && old.value.updated_at===revisions.get(raw) &&
+    Date.now()>=old.at ? old.proof : undefined;
   try {
-    return await profileReads.read(env, POLICY_MS, async seal => {
+    const answer=await profileReads.read(env, POLICY_MS, async seal => {
+      if (proof) {
+        const doc=await recentProfile(env,proof);
+        if(doc?.matched)return {doc};
+        // Close admission before starting an outage read: no waiter may
+        // receive a fallback KV snapshot started before it arrived.
+        if(!doc)seal();
+        return {snapshot:await checkedSnapshot(raw,doc,load),doc};
+      }
       // Observe rejection immediately even if the guard hangs. A solo read
       // started after its caller arrived; a joined outage needs a new get
       // after closing admission so every waiter has a fresh snapshot.
@@ -60,17 +75,42 @@ export async function callPolicy(env, id, load) {
       const doc = await recentProfile(env);
       if (!doc && seal()) return {snapshot:await load(), doc};
       const result = await first;
-      if ('error' in result) throw result.error;
+      if ('error' in result) {
+        rememberRequired(raw,doc);
+        throw result.error;
+      }
       return {snapshot:result.snapshot, doc};
     }, ({snapshot,doc},at) => resolvePolicy(raw,old,snapshot,doc,at),
     () => callPolicy(env,id,load), revisions.get(raw),
     ({snapshot,doc},at) => resolvePolicy(raw,old,snapshot,doc,at,false));
+    // A missing-ID follower may have joined a known-ID validation. Force
+    // its original fresh path rather than applying a default to absence.
+    if(!known && answer===old?.value)return callPolicy(env,id,load);
+    return answer;
   } catch (error) {
     if (error instanceof ProfilePending) throw error;
     throw new ProfilePending();
   }
+  // A newer guard reply is still a revision floor if KV fails. The next
+  // refresh must not accept an older KV document during a guard outage.
+  function rememberRequired(raw,doc) {
+    if(doc?.required)observe(raw,doc.required);
+    if(doc?.has && typeof doc.text==='string'){
+      try { observe(raw,JSON.parse(doc.text)?.updated_at); } catch { /* fail below */ }
+    }
+  }
+  async function checkedSnapshot(raw,doc,load) {
+    try { return await load(); }
+    catch(error) { rememberRequired(raw,doc); throw error; }
+  }
 }
 function resolvePolicy(raw, old, snapshot, doc, at, cache = true) {
+  if(doc?.matched){
+    if(!old?.proof || policies.get(raw)!==old || old.value.updated_at!==revisions.get(raw) ||
+       Date.now()<at || Date.now()-at>=POLICY_MS)throw new ProfilePending();
+    if(cache)policies.set(raw,{...old,at});
+    return old.value;
+  }
   let value = project(snapshot.data), saved;
   if (!doc) {
     const now = Date.now();
@@ -95,7 +135,10 @@ function resolvePolicy(raw, old, snapshot, doc, at, cache = true) {
   if (floor && (!value?.updated_at || value.updated_at < floor)) throw new ProfilePending('Profile synchronization pending');
   observe(raw, value?.updated_at);
   if (cache && doc && value) {
-    policies.set(raw, saved ? {value,at,guardText:doc.text,guardValue:saved} : {value,at});
+    const slot=saved ? {value,at,guardText:doc.text,guardValue:saved} : {value,at};
+    if(doc.has && doc.proof && typeof value.updated_at==='string' &&
+       (value===saved || doc.text===snapshot.text))slot.proof=doc.proof;
+    policies.set(raw,slot);
   }
   return value || snapshot.data;
 }
