@@ -1,4 +1,4 @@
-import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
+import { retryHeaders, retrySeconds, retryText, retryMeta } from '../worker/src/retry.js';
 // custom GitHub MCP - memory watchdog (TODO-6 #79 parts 2 + 6).
 // Big files are held in memory by some tools (concat_parts, copy_path across repos, grep_repo archives: up to
 // 100-300 MB each). Several at once could push Node to its heap limit or the VM out of RAM, and then the runner dies
@@ -109,7 +109,7 @@ export function withMemoryGuard(httpHandler, guard) {
     if (why) {
       const seconds = guard.retry?.() ?? 5;
       res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text", text: retryText(why, seconds) }] } }));
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, ...retryMeta(seconds), content: [{ type: "text", text: retryText(why, seconds) }] } }));
       return;
     }
     guard.enter();

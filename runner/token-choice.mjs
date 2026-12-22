@@ -1,4 +1,4 @@
-import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
+import { retryHeaders, retrySeconds, retryText, retryMeta } from '../worker/src/retry.js';
 // custom GitHub MCP - per-call token choice (TODO #152).
 // Every tool that talks to GitHub accepts an optional `token` argument:
 //   auto    (default) the server picks: the main token (MCP_GH_PAT) until it runs low, then the reserve (#103).
@@ -115,7 +115,7 @@ export function withTokenChoice(httpHandler, pool = null, stats = { user: 0, res
     const toolErr = (text, seconds) => {
       stats.refused++;
       res.writeHead(200, { 'content-type': 'application/json', 'cache-control': 'no-store', ...retryHeaders(seconds) });
-      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id ?? null, result: { isError: true, content: [{ type: 'text', text: retryText(text, seconds) }] } }));
+      res.end(JSON.stringify({ jsonrpc: '2.0', id: msg.id ?? null, result: { isError: true, ...retryMeta(seconds), content: [{ type: 'text', text: retryText(text, seconds) }] } }));
     };
     const r = resolveChoice(given, pin);
     if (r.error) return toolErr(`${tool}: ${r.error}. Nothing was read or changed.`);

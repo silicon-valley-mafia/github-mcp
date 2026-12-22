@@ -17,7 +17,7 @@
 import { makeTurns } from './fair-queue.mjs';
 import { createHmac, randomBytes } from 'node:crypto';
 import { runnerMcpMaxBytes } from './aggregator.mjs';
-import { retryHeaders, retrySeconds, retryText } from '../worker/src/retry.js';
+import { retryHeaders, retrySeconds, retryText, retryMeta } from '../worker/src/retry.js';
 import { lockKeyFor } from "../worker/src/branch-lock.js";
 
 export function queueConfig(env = process.env) {
@@ -209,7 +209,7 @@ export function withQueue(httpHandler, queue) {
       if (res.writableEnded || res.destroyed) return;
       const seconds = queue.retry();
       res.writeHead(200, { ...retryHeaders(seconds), "content-type": "application/json", "cache-control": "no-store" });
-      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, content: [{ type: "text",
+      res.end(JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { isError: true, ...retryMeta(seconds), content: [{ type: "text",
         text: retryText(`${e.code} (retryable): ${e.message} Nothing was read or changed. Wait a few seconds and repeat the same call.`, seconds) }] } }));
     } finally {
       if (ev) res.off("close", onClose);

@@ -8,6 +8,7 @@
 // Every message goes through the runner's normal HTTP chain (audit -> idempotency -> queue -> tool) in-process, with a
 // fake request / response, so local and hosted behave alike (same errors, same idempotency_key handling).
 
+import {retryMeta} from '../worker/src/retry.js';
 // First set variable wins. MCP_GH_PAT is ours; the others are the names other GitHub MCP setups already use.
 export const TOKEN_VARS = ["MCP_GH_PAT", "GITHUB_PERSONAL_ACCESS_TOKEN", "GITHUB_TOKEN", "GH_TOKEN"];
 // Resolves once everything written to the stream so far has been handed to the OS
@@ -91,7 +92,7 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
       if (ev) await serve.localRules.record({ ...ev, decision: rate ? 'rate' : 'deny', code: policy.code, outcome: 'error' });
       if (msg.id == null) return null;
       const text = `${rate ? 'RATE_LIMITED' : 'PERMISSION_DENIED'} (${policy.code}): ${policy.source ? 'refused by rules source: ' + policy.source : 'local rules file'}. Nothing was read or changed.`;
-      return { jsonrpc: '2.0', id: msg.id, result: { isError: true, content: [{ type: 'text', text }] } };
+      return { jsonrpc: '2.0', id: msg.id, result: { isError: true, ...retryMeta(rate?60:0), content: [{ type: 'text', text }] } };
     }
     if (policy?.headers) Object.assign(headers, policy.headers);
     // Even with rules and audit off, bind Git sessions to the authenticated
