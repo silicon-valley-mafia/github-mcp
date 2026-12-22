@@ -16,6 +16,24 @@ const request=body=>new Request('https://worker.invalid/mcp',{method:'POST',
   headers:{authorization:`Bearer ${key}`,'content-type':'application/json','content-length':String(Buffer.byteLength(body))},body});
 const ms=since=>Math.ceil(performance.now()-since);
 
+function limitsFor(platform) {
+  const limits={...budget.limits};
+  // Hosted Windows CPU deltas jump in coarse ticks (job 157415090686).
+  // Only Linux has a calibrated timing baseline. Counts always gate.
+  if(platform==='linux'){
+    for(const [field,factor] of Object.entries(budget.multipliers))
+      limits[field]=budget.measured[field].map(value=>factor*value);
+  }
+  return limits;
+}
+
+test('G6: Ubuntu timing guards never apply to Windows; storage budgets stay strict',()=>{
+  assert.deepEqual(limitsFor('win32'),budget.limits);
+  assert.deepEqual(limitsFor('darwin'),budget.limits);
+  assert.deepEqual(limitsFor('linux'),{...budget.limits,cpuUs:[3985,14065,81790],
+    queueMs:[1353,2715,2862],elapsedMs:[4836,6246,6399]});
+});
+
 async function fixture(t,{cold=false,rate=null}={}) {
   _resetMemory(); _resetRate();
   const cpu=meter(), pending=[],storage=new Map(),db=new Map(),audit=[];
@@ -172,10 +190,9 @@ test('G6: one cold 200-call burst, late registration, deep queue and exact outco
       const last=current[r.id];
       return r.executions+(last===r?0:last.executions)>1 || r.forwarded>1 || last.forwarded>1;
     }).length};
-  const summary=aggregate(rows),limits={...budget.limits},violations=[];
-  for(const [field,factor] of Object.entries(budget.multipliers))
-    limits[field]=budget.measured[field].map(value=>factor*value);
-  for(const [field,values] of Object.entries(summary)){
+  const summary=aggregate(rows),limits=limitsFor(process.platform),violations=[];
+  for(const field of Object.keys(limits)){
+    const values=summary[field];
     for(const [i,p] of ['p50','p95','max'].entries())
       if(values[p]>limits[field][i])violations.push(`${field}.${p} ${values[p]} > ${limits[field][i]}`);
   }
@@ -191,7 +208,7 @@ test('G6: one cold 200-call burst, late registration, deep queue and exact outco
      [...rows,...retries].some(r=>r.forwarded!==1 || r.executions!==Number(r.outcome==='completed') ||
        r.queueMs===null || r.slices<2 || !Number.isFinite(r.cpuUs) || r.cpuUs<0))
     violations.push('execution, measurement or cold-start invariant failed');
-  publish({schema:2,baseline:budget.base,cpuSource:f.cpu.source,node:process.version,
+  publish({schema:2,baseline:budget.base,cpuSource:f.cpu.source,node:process.version,platform:process.platform,
     scenario:{calls:N,pollMs:POLL_MS,slots:SLOTS,serviceMs:SERVICE_MS,maxPending:WAITING},
     counts,summary,limits,totals:f.ops,totalLimits:budget.totals,violations,rows,retries});
   assert.equal(counts.lost,0);
