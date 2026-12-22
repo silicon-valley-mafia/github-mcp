@@ -115,6 +115,14 @@ Admissions release on completion or observable request abort. Each gauge sample 
 
 The test counts SHA-256 operations for bearer matching separately from deriving the connection ID. With K configured keys, expect K+1 on a cold lookup or revision change, then 1 per check. All configured digests are compared. A `full_app` call uses one snapshot unless it waits for wake. After wake it reloads the configuration and refuses Off before dispatch.
 
+## Bulk catalogue, token pacing and uploads (G6 slice 8)
+
+`worker/test/g6-evidence.test.mjs` compares 100 identical list replies in one window and another 100 across 30-second windows. The Worker sorts unfiltered tools including `wake_runner` once per catalogue hash per binding, then filters against current permissions. Unversioned lists are sorted afresh.
+
+`runner/test/g6-pacing.test.mjs` checks 30 writes with a virtual clock. Each pool serializes requests by actual credential, one active write and at least 1,000 ms between starts. GET, HEAD, OPTIONS and GraphQL queries bypass the FIFO. For rate-limited 403/429 replies, queued writes wait for Retry-After, an explicit text delay, a future x-ratelimit-reset, or a 60-second fallback. Other credentials proceed independently. This controls pool traffic, not independent processes, CLI calls or external clients. Queuing does not extend caller deadlines or retry uncertain writes.
+
+`runner/e2e-load.mjs` prefers the files extension for BIG: discover, request an upload, stream one PUT, verify size and SHA-256, then commit with the single-use request state. Without support it uses 1 MiB chunks. It never switches to a second write after attempting the upload. PARALLEL still stress-tests `upload_chunk` and `commit_files`; the report identifies the BIG transport.
+
 ## Merge safety
 
 On 2026-12-21 main was unprotected: required checks off, no contexts or checks, no applicable branch rules and no repository or inherited rulesets. No protection was changed. Each triggered workflow has a distinct `always()` summary. Classifier failure, cancellation, unexpected skips and failed selected legs do not pass. Intentional matrix omissions create no required leg; the admin summary checks both classification outputs. The deploy test summary covers the test job, not deployment. A workflow excluded by top-level paths cannot emit a summary. Do not require a filtered workflow or individual leg globally; move filtering inside an unfiltered required workflow first if protection changes.

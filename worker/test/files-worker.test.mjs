@@ -72,6 +72,26 @@ async function modern(env, method, params = {}, caps = {}, key = KEY) {
   return { status: r.status, body: await r.json() };
 }
 const ARGS = { owner: "o", repo: "r", path: "a.bin", branch: "b", message: "m" };
+
+test('G6 load: discover, one PUT and one commit; no chunk fallback after dispatch',async()=>{
+  const {streamUpload}=await import('../../runner/load-stream.mjs');
+  const run=async env=>{
+    let id=0;
+    return streamUpload('https://w.example/mcp',KEY,()=>++id,{...ARGS,expected_sha256:HEX},Buffer.from('test'),
+      (url,init)=>worker.fetch(new Request(url,init),env,ctx));
+  };
+  calls=[];
+  assert.equal(await run(setup({FILES:'off'})),null);
+  assert.equal(await run(setup({},['unwrap'])),null);
+  const commit=await run(setup());
+  const result=await commit();
+  assert.equal(result.arguments.expected_sha256,HEX);
+  assert.ok(result.arguments.upload_id);
+  assert.equal(calls.filter(c=>c.method==='PUT').length,1);
+  assert.equal(calls.filter(c=>c.url.endsWith('/mcp')).length,1);
+  await assert.rejects(commit);
+  assert.equal(calls.filter(c=>c.url.endsWith('/mcp')).length,1);
+});
 const lastMcp = () => JSON.parse(calls.filter((c) => c.url.endsWith("/mcp")).pop().body).params;
 
 test("discover advertises the files extension; FILES=off removes it", async () => {

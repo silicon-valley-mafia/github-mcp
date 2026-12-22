@@ -13,6 +13,8 @@
 // than 10 minutes are left (background refresh, so current() never waits).
 import crypto from "node:crypto";
 import {conditionalRest} from './conditional.mjs';
+import {setTimeout as delay} from 'node:timers/promises';
+import {graphqlIsWrite} from '../worker/src/profiles.js';
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
 import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea, noteRequest } from "./call-context.mjs";
@@ -133,8 +135,64 @@ export function maskInActions(token, env = process.env, write = (s) => process.s
   return true;
 }
 
+// One FIFO per actual credential, not per alias. Serialize writes and space
+// starts, not completions. Never retain the bearer in the idle lane key.
+function paceWrites(send,now,sleep) {
+  const lanes=new Map();
+  return async (url,init)=>{
+    const method=(init.method||'GET').toUpperCase();
+    let write=!['GET','HEAD','OPTIONS'].includes(method);
+    if(method==='POST' && url===API+'/graphql'){
+      let query;
+      try {query=JSON.parse(init.body).query} catch {}
+      if(typeof query==='string' && !graphqlIsWrite(query))write=false;
+    }
+    const key=()=>crypto.createHash('sha256').update(init.headers.authorization).digest('hex');
+    const laneFor=()=>{
+      const id=key();
+      let lane=lanes.get(id);
+      if(!lane)lanes.set(id,lane={next:0,pending:0});
+      return lane;
+    };
+    const run=async lane=>{
+      if(lane){
+        while(lane.next>now()){
+          init.signal?.throwIfAborted();
+          await sleep(Math.min(2147483647,lane.next-now()),undefined,{signal:init.signal});
+        }
+        init.signal?.throwIfAborted();
+        lane.next=now()+1000;
+      }
+      const r=await send(url,init);
+      if(r.status===403 || r.status===429){
+        const text=await r.clone().text().catch(()=>'');
+        if(r.status===429 || isRateLimited(r.status,r.headers,text)){
+          const ra=headerOf(r.headers,'retry-after'),at=now();
+          const retry=Number(ra)>0 ? at+Number(ra)*1000 : Date.parse(ra);
+          const reset=Number(headerOf(r.headers,'x-ratelimit-reset'))*1000;
+          const until=Number.isFinite(retry)&&retry>at ? retry :
+            /retry after\s*\d/i.test(text) ? at+secondaryRetrySeconds(text)*1000 :
+            Number.isFinite(reset)&&reset>at ? reset : at+secondaryRetrySeconds(text)*1000;
+          const target=lane||laneFor();
+          target.next=Math.max(target.next,until);
+        }
+      }
+      return r;
+    };
+    if(!write)return run(null);
+    for(const [id,l] of lanes)if(!l.pending && l.next<=now())lanes.delete(id);
+    const lane=laneFor();
+    lane.pending++;
+    const task=(lane.tail||Promise.resolve()).then(()=>run(lane));
+    lane.tail=task.then(()=>{},()=>{}).finally(()=>{
+      if (--lane.pending===0) delete lane.tail;
+    });
+    return task;
+  };
+}
+
 export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "", appInstallationId = "", env = process.env,
-  fetchImpl = fetch, now = () => Date.now(), log = () => {}, extras = null, mask = maskInActions } = {}) {
+  fetchImpl = fetch, now = () => Date.now(), sleep = delay, log = () => {}, extras = null, mask = maskInActions } = {}) {
   // #131 extras (runner/extra-tokens.mjs): PATs of other accounts, chosen per repository before the reserve logic.
   const src = (name, kind, token) => ({ name, kind, token, enabled: !!token, reason: token ? null : "not configured",
     login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0, patExpiry: null });
@@ -143,8 +201,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   // use a different credential from the initial choice. Never expose tokens.
   const responseKinds = new WeakMap();
   const rest=conditionalRest(fetchImpl);
+  const dispatch=paceWrites(rest.request,now,sleep);
   async function fetchWithKind(url, init, kind) {
-    const response = await rest.request(url, init);
+    const response = await dispatch(url, init);
     responseKinds.set(response, kind);
     return response;
   }

@@ -48,7 +48,7 @@ function hinted(response, seconds) {
   if (seconds) response.headers.set('retry-after', String(seconds));
   return response;
 }
-import {resetBursts, waitShared, claimOnce, incident, listSlot, listResponse} from './burst.js';
+import {resetBursts, waitShared, claimOnce, incident, listSlot, listResponse, orderedTools} from './burst.js';
 import {recentSettings, runnerQuotaSettings} from './cron-state.js';
 import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-reads.js';
 import {readFlights, readOwner, bounded} from './read-flight.js';
@@ -1103,9 +1103,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
         listingMode(env,conn.profile),env.LISTED_TOOLS,modern,origin,env.ICONS,filesOn(env),
         modern && clientFiles(msg.params?._meta?.[META_CAPS]).declared]) : null;
     if (memo?.text) return listResponse(id,memo.text);
-    const tools = (cached && Array.isArray(cached.tools)) ? cached.tools.slice() : [];
-    if (!tools.some((t) => t.name === WAKE_TOOL.name)) tools.push(WAKE_TOOL);
-    tools.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+    const tools = orderedTools(env,cached,WAKE_TOOL);
     if (!cached) ctx.waitUntil((async () => { if (!(await getRunner(env))) await wake(env); })().catch(() => {})); // G7
     let visible = conn ? filterTools(conn.profile, tools, listAt) : tools;
     // full_app: hidden while switched off for the server or for this connection

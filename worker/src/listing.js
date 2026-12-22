@@ -141,7 +141,9 @@ export function compactList(visible, core = DEFAULT_CORE) {
   const hidden = visible.filter((t) => !want.has(t.name) && !DISPATCHERS.has(t.name));
   const out = listed.slice(0, COMPACT_MAX - 2);
   if (hidden.length || listed.length > out.length) {
-    const rest = [...listed.slice(out.length), ...hidden].map((t) => t.name).sort();
+    // Keep overflow and hidden tools interleaved in catalogue order.
+    const shown = new Set(out);
+    const rest = visible.filter(t=>!shown.has(t) && !DISPATCHERS.has(t.name)).map(t=>t.name);
     out.push(GITHUB_TOOLS_TOOL, {
       ...GITHUB_CALL_TOOL,
       description: `${GITHUB_CALL_TOOL.description} Not listed (${rest.length}): ${rest.join(", ")}.`,
@@ -155,7 +157,7 @@ export function prefixList(visible, core = PREFIX_CORE) {
   const listed = visible.filter((t) => want.has(t.name) && !DISPATCHERS.has(t.name));
   const hidden = visible.filter((t) => !want.has(t.name) && !DISPATCHERS.has(t.name));
   if (!hidden.length) return listed;
-  const rest = hidden.map((t) => t.name).sort();
+  const rest = hidden.map((t) => t.name);
   return [...listed, { ...GITHUB_TOOL, description: `${GITHUB_TOOL.description} Reachable tools (${rest.length}): ${rest.join(", ")}.` }];
 }
 
