@@ -144,6 +144,9 @@ export const SQL = Object.freeze({
   nextRelease: "SELECT id FROM releases ORDER BY id LIMIT 1",
   enqueueRelease: "INSERT INTO releases (id) VALUES (?) ON CONFLICT(id) DO NOTHING",
   deleteRelease: "DELETE FROM releases WHERE id = ?",
+  // 2 = quarantined. Neither age nor release queries select it. Preserve
+  // the original bytes and ID for inspection and strict direct lookups.
+  quarantineReceipt: "UPDATE receipts SET protected=2 WHERE id=?",
   protectedOf: "SELECT id, at_ms, grant_id, body FROM receipts WHERE grant_id = ? AND protected = 1 LIMIT ?",
   gate: "SELECT id, body FROM epochs",
   byId: (t) => `SELECT id, body FROM ${t} WHERE id = ?`,
@@ -183,7 +186,7 @@ export const ALL_STATEMENTS = Object.freeze([
   SQL.byId("seeds"), SQL.anyRow("seeds"), SQL.createSeeds, SQL.indexSeeds, SQL.upsertSeed, SQL.expiredSeeds, SQL.oldSeedTombstones, SQL.deleteSeed, SQL.createGrants, SQL.createReceipts, SQL.indexActive, SQL.indexConn,
   SQL.indexReceipts, SQL.indexReceiptGrant, SQL.gate, ...["rows", "receipts"].map(SQL.byId), ...["rows", "grants", "receipts", "events", "releases"].map(SQL.anyRow),
   SQL.grantById, SQL.grantsActive, SQL.grantsActiveFor, SQL.expiredReceipts, ...["rows", "epochs"].map(SQL.upsertKV),
-  SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf,
+  SQL.createReleases, SQL.nextRelease, SQL.enqueueRelease, SQL.deleteRelease, SQL.protectedOf, SQL.quarantineReceipt,
   SQL.upsertGrant, SQL.upsertReceipt, SQL.insertEvent, SQL.countRows,
   SQL.trimEvents, SQL.legacyEnded, SQL.oldEnded, SQL.dateEnded, SQL.dropEnded,
   SQL.createKV(OBSERVE_TABLE), SQL.byId(OBSERVE_TABLE), SQL.upsertKV(OBSERVE_TABLE), // 3f-1
@@ -369,23 +372,47 @@ export class TimedShadowCore {
   // Each receipt is re-derived from its body and its grant's CURRENT state: still active -> stays protected; otherwise
   // unprotected - and if it is already expired (body time < horizon <= now) it becomes a tombstone right here (the
   // flag never retains an expired receipt). A queue entry is removed once its grant has no protected receipt left.
+  #skipped(n = 0) {
+    const body = this.#rows(SQL.byId("sync"), "maintenance_skipped")[0]?.body;
+    const prior = Number(body);
+    const total = Math.min(Number.MAX_SAFE_INTEGER, (Number.isSafeInteger(prior) && prior >= 0 ? prior : 0) + n);
+    if (n) this.sql.exec(SQL.upsertKV("sync"), "maintenance_skipped", String(total));
+    return total;
+  }
+
+  // Only for background maintenance. Direct #load still refuses corruption.
+  #maintenanceReceipt(r) {
+    let rec;
+    try { rec = JSON.parse(r.body); } catch { /* malformed historical data */ }
+    // Maintenance needs the envelope and grant link, not an action-specific
+    // replay. Preserve legacy receipts whose readable link has gone stale.
+    if (isObj(rec) && ISO(rec.at) && typeof rec.fp === "string" && /^(?:[0-9a-f]{32}|h1:[0-9a-f]{64})$/.test(rec.fp)) {
+      const keys = Object.keys(rec).sort().join(",");
+      if (rec.tombstone === true && keys === "at,fp,tombstone") return rec;
+      if (keys === "at,fp,receipt" && isObj(rec.receipt) && rec.receipt.request_id === r.id &&
+          rec.receipt.at === rec.at && typeof rec.receipt.ok === "boolean" &&
+          (!own(rec.receipt,"grant_id") || typeof rec.receipt.grant_id === "string")) return rec;
+    }
+    this.sql.exec(SQL.quarantineReceipt, r.id);
+    return null;
+  }
+
   #release(state, now) {
     if (!validClock(now)) return 0;
     const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
-    let budget = RELEASE_BATCH, n = 0;
+    let budget = RELEASE_BATCH, n = 0, skipped = 0;
     for (let i = 0; i < RELEASE_BATCH && budget > 0; i++) {
       const q = this.#rows(SQL.nextRelease);
       if (q.length === 0) break;
       const gid = q[0].id;
-      if (parseGrantId(gid) === null) throw new Corrupt("bad_release");
+      if (parseGrantId(gid) === null) { this.sql.exec(SQL.deleteRelease, gid); skipped++; continue; }
       if (this.#grantActive(gid, state)) { this.sql.exec(SQL.deleteRelease, gid); continue; } // damaged queue entry
       const take = budget;
       const rs = this.#rows(SQL.protectedOf, gid, take);
       for (const r of rs) {
-        const rec = this.#parse(r.body);
-        if (!isObj(rec) || typeof rec.fp !== "string" || typeof rec.at !== "string") throw new Corrupt("bad_receipt");
+        const rec = this.#maintenanceReceipt(r);
+        if (!rec) { skipped++; continue; }
         const born = Date.parse(rec.at);
-        if (!Number.isFinite(born)) throw new Corrupt("bad_receipt");
         if (!this.#grantActive(this.#linkOf(rec), state) && born < horizon && born <= now) {
           this.#putReceipt(r.id, { fp: rec.fp, at: rec.at, tombstone: true }, state); n += 1;
         } else this.#putReceipt(r.id, rec, state); // flag re-derived (0 unless its body's grant is active)
@@ -393,6 +420,7 @@ export class TimedShadowCore {
       budget -= rs.length;
       if (rs.length < take) this.sql.exec(SQL.deleteRelease, gid); // none left for this grant
     }
+    if (skipped) this.#skipped(skipped);
     return n;
   }
 
@@ -403,12 +431,13 @@ export class TimedShadowCore {
     // Reuse (state,due_ms) for ended rows. Backfill old NULLs incrementally.
     const cutoff = now - this.#historyDays * DAY_MS;
     const tombCutoff = cutoff - resolveLimits(this.limits).receipt_days * DAY_MS;
+    let skipped = 0;
     for (const r of this.#rows(SQL.oldTombstones,tombCutoff,COMPACT_BATCH)) {
-      let rec;
-      try { rec=JSON.parse(r.body); } catch { continue; }
-      if (rec?.tombstone!==true || !ISO(rec.at) || Date.parse(rec.at)!==r.at_ms ||
-          r.at_ms>=tombCutoff || !/^(?:[0-9a-f]{32}|h1:[0-9a-f]{64})$/.test(rec.fp) ||
-          Object.keys(rec).sort().join(",")!=="at,fp,tombstone") continue;
+      const rec = this.#maintenanceReceipt(r);
+      if (!rec) { skipped++; continue; }
+      if (rec.tombstone !== true || Date.parse(rec.at) !== r.at_ms) {
+        this.#putReceipt(r.id,rec,state); skipped++; continue;
+      }
       this.sql.exec(SQL.markSpent,r.id);
       this.sql.exec(SQL.dropReceipt,r.id);
     }
@@ -416,27 +445,30 @@ export class TimedShadowCore {
     if (batch.length < COMPACT_BATCH) batch.push(...this.#rows(SQL.oldEnded, cutoff, COMPACT_BATCH - batch.length));
     const active = new Set(state.active_ids);
     for (const {id, body} of batch) {
-      if (active.has(id)) continue;
       // Bad historical bytes must not disable live commands or be deleted.
       let grant;
-      try { grant = JSON.parse(body); } catch { continue; }
-      if (grant?.state !== "ended" || grant.grant_id !== id || !ISO(grant.recorded_at) || !ISO(grant.ended_at)) continue;
+      try { grant = JSON.parse(body); } catch { /* quarantine below */ }
+      if (active.has(id) || grant?.state !== "ended" || grant.grant_id !== id || !ISO(grant.recorded_at) || !ISO(grant.ended_at)) {
+        this.sql.exec(SQL.dateEnded, Number.MAX_SAFE_INTEGER, id);
+        skipped++;
+        continue;
+      }
       const at = Math.max(Date.parse(grant.recorded_at), Date.parse(grant.ended_at));
       if (at < cutoff) this.sql.exec(SQL.dropEnded, id);
       else this.sql.exec(SQL.dateEnded, at, id);
     }
+    return skipped;
   }
 
   #compact(state, now) {
     if (!validClock(now)) return 0;
-    this.#trimHistory(state, now);
+    let skipped = this.#trimHistory(state, now);
     const horizon = now - resolveLimits(this.limits).receipt_days * 86400000;
     let n = 0;
     for (const r of this.#rows(SQL.expiredReceipts, horizon, COMPACT_BATCH)) {
-      const rec = this.#parse(r.body);
-      if (!isObj(rec) || typeof rec.fp !== "string" || typeof rec.at !== "string") throw new Corrupt("bad_receipt");
+      const rec = this.#maintenanceReceipt(r);
+      if (!rec) { skipped++; continue; }
       const born = Date.parse(rec.at);
-      if (!Number.isFinite(born)) throw new Corrupt("bad_receipt");
       const gid = this.#linkOf(rec);
       if (born !== r.at_ms || rec.tombstone === true || gid !== (r.grant_id ?? null)) { this.#putReceipt(r.id, rec, state); continue; } // stale index: repair
       if (!(born < horizon) || born > now) continue;
@@ -444,6 +476,7 @@ export class TimedShadowCore {
       this.#putReceipt(r.id, { fp: rec.fp, at: rec.at, tombstone: true }, state);
       n += 1;
     }
+    if (skipped) this.#skipped(skipped);
     return n;
   }
 
@@ -561,7 +594,7 @@ export class TimedShadowCore {
         if (Object.keys(a).length !== 1) return { ok: false, shadow_only: true, receipt: { ok: false, code: "bad_request" } };
         const L = this.#load({ rowIds: [], grants: "all" });
         const bulk_rows = resolveLimits(this.limits).bulk_rows;
-        if (L.fresh) return { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows, gate: null, last_reconcile: null, observe: this.#observeView() };
+        if (L.fresh) return { ok: true, shadow_only: true, seeded: false, rows: 0, live_grants: 0, connections_with_grant: 0, bulk_rows, gate: null, last_reconcile: null, maintenance_skipped: 0, observe: this.#observeView() };
         if (!loadState(L.raw).ok) return unavailable("corrupt_state");
         const gm = this.#syncMark(STOP_MARK);
         const seenMs = Math.max(gm ? Date.parse(own(gm, "seen") ? gm.seen : gm.stop_at) : -Infinity, this.#snapMs());
@@ -569,7 +602,7 @@ export class TimedShadowCore {
           state: gm ? (gm.pend === true ? "gap" : gm.state) : null, stop_at: gm ? gm.stop_at : null, seen: Number.isFinite(seenMs) ? new Date(seenMs).toISOString() : null };
         const last = this.#lastReconcile();
         const n = this.#rows(SQL.countRows);
-        return { ok: true, shadow_only: true, seeded: this.#seeded(), rows: Number(n.length ? n[0].n : 0), live_grants: L.raw.active_ids.length,
+        return { ok: true, shadow_only: true, seeded: this.#seeded(), maintenance_skipped: this.#skipped(), rows: Number(n.length ? n[0].n : 0), live_grants: L.raw.active_ids.length,
           connections_with_grant: new Set(L.raw.active_ids.map((gid) => L.raw.grants[gid].connection_id)).size, bulk_rows, gate, last_reconcile: last, observe: this.#observeView() };
       } catch (e) { return unavailable(e instanceof Corrupt ? e.message : "read_error"); }
     }
@@ -595,12 +628,12 @@ export class TimedShadowCore {
             const born = isObj(rec) ? Date.parse(rec.at) : NaN;
             if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
             else if (!isObj(rec.receipt) || rec.receipt.action !== type ||
-                ((this.#sign || rec.fp.startsWith("h1:")) && rec.fp!==fingerprint(a,this.#sign,"feature"))) out = no("request_id_reused");
+                rec.fp!==fingerprint(a,this.#sign,"feature")) out = no("request_id_reused");
             else out = { ok: rec.receipt.ok === true, shadow_only: true, replay: true, receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
             return;
           }
           const r = applyTimed(L.raw, a.enabled ? { type, request_id: a.request_id, expected_epoch: L.raw.stop_epoch, actor_ref: "admin" } : { type, request_id: a.request_id, actor_ref: "admin" }, { now, limits: this.limits, sign:this.#sign, indexedHistory:true });
-          if(this.#sign && r.state.receipts[a.request_id])r.state.receipts[a.request_id].fp=fingerprint(a,this.#sign,"feature");
+          if(r.state.receipts[a.request_id])r.state.receipts[a.request_id].fp=fingerprint(a,this.#sign,"feature");
           if (r.receipt && r.receipt.code === "corrupt_state") throw new Corrupt("corrupt_state");
           if (!loadState(r.state).ok) throw new Corrupt("feature_integrity");
           let compacted = this.#release(r.state, now);

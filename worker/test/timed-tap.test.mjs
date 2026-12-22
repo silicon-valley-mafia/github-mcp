@@ -35,6 +35,22 @@ process.on("unhandledRejection", (e) => unhandled.push(e));
 Math.random = () => 0;
 test.beforeEach(() => _resetTapBudget());
 
+test("6f tap cache follows raw settings across request envs and never caches binding availability",()=>{
+  const env=envOf(binding(),{TIMED_SHADOW_COHORT:ID,TIMED_SHADOW_SAMPLE:"0.001"});
+  const first=tapConfig(env);
+  assert.equal(tapConfig({...env}),first);
+  assert.equal(first.cohort.has(ID),true);
+  assert.equal(first.cohort.add,undefined);
+  assert.equal(tapConfig({...env,TIMED_SHADOW:null}).on,false);
+  assert.equal(tapConfig({...env,TIMED_SHADOW_MIRROR:"off"}).on,false);
+  env.TIMED_SHADOW_SAMPLE="0.002";
+  assert.equal(tapConfig(env).rate,0.002);
+  env.TIMED_SHADOW_COHORT=ID2;
+  assert.deepEqual([...tapConfig(env).cohort],[ID2]);
+  env.TIMED_SHADOW_COHORT="invalid";
+  assert.equal(tapConfig(env).on,false);
+});
+
 test("3f-1 config: off unless TIMED_SHADOW_MIRROR is exactly 'on' AND the binding is present AND TIMED_SHADOW_SAMPLE is a rate in (0, 1]; invalid = off", () => {
   const b = binding();
   const base = { TIMED_SHADOW: b.ns, TIMED_SHADOW_MIRROR: "on", TIMED_SHADOW_SAMPLE: "0.25" };

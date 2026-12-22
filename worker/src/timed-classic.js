@@ -1,4 +1,4 @@
-// Timed access, step 3a: classic -> model TRANSLATION (pure; not imported by the Worker, no binding, no hook).
+// Timed access, step 3a: classic -> model translation (pure; imported by the shadow object, no binding or hook).
 // Plan: agent-webchat-logs handoff/agents/gaOA01/2026-12-17-timed-step3-plan.md sections 2 and 6.
 // Classic alone decides. These functions read a COPY of classic data and return the pure model's shapes:
 //   translateExpiry(v)            raw expires_at -> { kind: "absent" | "none" | "at", value } or uncomparable

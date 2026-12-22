@@ -120,7 +120,7 @@ export async function timedStatus(env, now = Date.now()) {
   const r = a.r;
   if (r.ok !== true) { out.shadow = { available: false, reason: code(r.reason, "unavailable"), detail: code(r.detail !== undefined ? r.detail : r.receipt && r.receipt.code) }; return J(out); }
   const gate = gateView(r.gate);
-  out.shadow = { available: true, seeded: bool(r.seeded), rows: count(r.rows), live_grants: count(r.live_grants), connections_with_grant: count(r.connections_with_grant), bulk_rows: count(r.bulk_rows), gate };
+  out.shadow = { available: true, seeded: bool(r.seeded), rows: count(r.rows), live_grants: count(r.live_grants), connections_with_grant: count(r.connections_with_grant), bulk_rows: count(r.bulk_rows), maintenance_skipped: count(r.maintenance_skipped), gate };
   out.mode.feature = gate ? (gate.feature_enabled ? "on" : "off") : "off"; // an unseeded shadow has no gate yet: off
   out.last_reconcile = reconView(r.last_reconcile);
   out.observations = observeView(r.observe);
