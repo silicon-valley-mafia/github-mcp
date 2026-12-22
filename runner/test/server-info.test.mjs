@@ -47,12 +47,64 @@ test("server_info checks trusted tier on every call, even on a reused key", asyn
   }
 });
 
-test("server_info is listed once, with a strict empty schema", () => {
+const views=['summary','rate','apps','tokens','health','logs','usage','tools','full'];
+test("server_info is listed once, with a strict string or list schema", () => {
   addExtraTools(); addExtraTools();
   const hits = CUSTOM_TOOLS.filter((t) => t.name === "server_info");
   assert.equal(hits.length, 1);
-  assert.deepEqual(INFO_TOOL.inputSchema, { type: "object", properties: {}, additionalProperties: false });
+  const {properties,additionalProperties}=INFO_TOOL.inputSchema;
+  assert.equal(additionalProperties,false);
+  assert.deepEqual(Object.keys(properties),['view']);
+  assert.deepEqual(properties.view.oneOf[0].enum,views);
+  assert.deepEqual(properties.view.oneOf[1].items.enum,views);
+  for(const v of views)assert.ok(properties.view.description.includes(v));
   assert.match(SERVER_VERSION, /^\d+\.\d+\.\d+$/);
+});
+
+test('server_info projects and merges the cached diagnostics, including strict and unknown arguments',async t=>{
+  const runnerKey='view-fixture';
+  const h=buildHandler({runnerKey,token:'fixture-token',remote:null,
+    audit:{stats:()=>({enabled:true,failures:2})},queue:{stats:()=>({waiting:3,refused_full:4})},
+    memory:{stats:()=>({peak_pct:71,refused:1})}});
+  t.after(()=>h.downloads.close());
+  h.state.officialTools=[{name:'get_me'},{name:'get_file_contents'}];
+  const serve=withCallContext(h.http);
+  async function get(args,owner=true){
+    const x=fakeExchange(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'server_info',arguments:args}}),
+      {'x-runner-key':runnerKey,'x-mcp-conn':'test',...(owner?{'x-mcp-info-owner':'1'}:{})});
+    await serve(x.req,x.res);
+    const {result}=JSON.parse((await x.result()).body);
+    if(args.typo)return result.isError;
+    assert.ok(!result.isError);
+    return JSON.parse(result.content[0].text);
+  }
+  assert.equal(await get({typo:true}),true);
+  for(const view of ['invalid',['health','bad'],[],null,42])assert.deepEqual(await get({view}),{views});
+  for(const owner of [true,false]){
+    const {views:hint,...legacy}=await get({},owner);
+    assert.deepEqual(hint,views);
+    const full=await get({view:'full'},owner);
+    assert.deepEqual(Object.keys(full).sort(),Object.keys(legacy).sort());
+    const parts={};
+    for(const view of views)parts[view]=await get({view},owner);
+    assert.deepEqual(parts.rate,{rate:legacy.rate});
+    assert.deepEqual(parts.apps,{apps:[]});
+    assert.ok(parts.tokens.tokens);
+    assert.ok(parts.health.uploads && parts.usage.gh_cli);
+    assert.ok(Buffer.byteLength(JSON.stringify(parts.summary))<2048);
+    assert.equal(parts.summary.health.audit_failures,owner?2:null);
+    assert.equal(parts.summary.health.queue_waiting,owner?3:null);
+    assert.equal(parts.summary.health.memory_refused,1);
+    assert.equal(parts.summary.lowest_remaining,null);
+    assert.deepEqual(parts.logs,owner?{audit_log:legacy.audit_log}:{});
+    assert.deepEqual(parts.tools.official_tools,owner?['get_me','get_file_contents']:undefined);
+    const merged=await get({view:['tools','rate','tools','apps']},owner);
+    assert.deepEqual(merged,{...parts.tools,...parts.rate,...parts.apps});
+    if(owner){
+      for(const k of ['lifecycle','git_sessions','official_write_guard','gh_read_retry'])assert.ok(k in parts.health);
+      for(const k of ['github_api','full_app','download_folder','fetch_url'])assert.ok(k in parts.usage);
+    }else assert.doesNotMatch(JSON.stringify(parts),/scratch_dir|audit_log|git_sessions|official_tools|allowed_owners/);
+  }
 });
 
 test("append_text results gain git_blob_sha + bytes; failures of the extra read never break the append", async () => {

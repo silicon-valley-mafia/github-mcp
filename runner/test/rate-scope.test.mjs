@@ -43,12 +43,12 @@ test('server_info owner, full, read-write, read-only, scoped PAT, App and Connec
   const h=buildHandler({runnerKey,token:'fixture-token',pool,remote:null});
   t.after(()=>h.downloads.close());
   const serve=withCallContext(h.http);
-  const read=async(profile,all)=>{
+  const read=async(profile,all,view)=>{
     if(profile)serve.localRules={decide:(id,m)=>decide({connections:{[id]:normalizeProfile(profile)},default_tier:'read-only',all},id,m)};
     else delete serve.localRules;
     let reply;
     await makeLineHandler({serve,runnerKey,conn:'local',write:r=>{reply=r;}})(JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',
-      params:{name:'server_info',arguments:{},_meta:{'x-mcp-info-owner':'1','x-mcp-rate-scope':'*'}}}));
+      params:{name:'server_info',arguments:{view},_meta:{'x-mcp-info-owner':'1','x-mcp-rate-scope':'*'}}}));
     return JSON.parse(reply.result.content[0].text);
   };
   for(const p of [null,{tier:'full',repos:['di-kun/visible'],token_access:['main']}]){
@@ -62,8 +62,19 @@ test('server_info owner, full, read-write, read-only, scoped PAT, App and Connec
     const result=await read(p,all);
     assert.deepEqual(result.rate.identities.map(x=>x.name),names);
     assert.equal(result.rate.totals.remaining,remaining);
+    const selected=await read(p,all,['summary','rate','apps','tokens','logs','health','usage','tools']);
+    assert.deepEqual(selected.rate,result.rate);
+    assert.equal(selected.rate_totals.remaining,remaining);
+    assert.deepEqual(selected.apps,result.rate.identities.filter(x=>x.kind!=='pat'));
+    assert.deepEqual([...selected.tokens.sources,...selected.tokens.extra.tokens],result.rate.identities);
+    assert.equal(selected.lowest_remaining?.remaining??null,names.length?Math.min(...result.rate.identities.map(x=>x.remaining)):null);
+    assert.doesNotMatch(JSON.stringify(selected),/90001|80001|installation_id|permissions|secret-900|private|audit_log|runner_calls_last_hour/);
     assert.doesNotMatch(JSON.stringify(result),/installation_id|90001|80001|private|secret-900|runner_calls_last_hour|allowed_owners|silicon-valley-mafia/);
   };
+  const {apps}=await read(null,null,'apps');
+  assert.equal(apps.length,5);
+  assert.equal(apps.find(x=>x.app_id==='6220612').permissions.issues,'write');
+  assert.doesNotMatch(JSON.stringify(apps),/installation_id|secret-900/);
   await check({tier:'read-only',repos:['di-kun/*']},['primary'],500);
   await check({tier:'read-only',repos:['unrelated/repo']},[],null);
   await check({tier:'read-write',repos:['di-kun/visible']},['primary','app:di-kun'],800);

@@ -189,13 +189,25 @@ export function withLifecycleWarning(fn, env = process.env, now = () => Date.now
 }
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
+const infoViews = ['summary','rate','apps','tokens','health','logs','usage','tools','full'];
+const infoChoice = {type:'string',enum:infoViews};
+const infoSections = {
+  health: ['memory','queue','uploads','git_sessions','lifecycle','idempotency','strict_args','ref_retry',
+    'gh_read_retry','official_write_guard','workflow_merge_guard','redaction','ifc_labels'],
+  usage: ['github_api','gh_cli','download_folder','fetch_url','full_app','wait_for_checks','read_pull_requests',
+    'repo_overview','upload_release_asset','issue_tools','research_tools','wiki','undo_commit','output_budget','auto_paging','verbosity'],
+  logs: ['audit_log'],
+};
 export const INFO_TOOL = {
   name: "server_info",
   description:
     "Identify this MCP server: returns server = \"custom-github-mcp\", runner version, the commit it runs, when it " +
     "started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same " +
     "tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.",
-  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+  inputSchema: { type: "object", properties: {
+    view: {description:`Choose one or merge an array: ${infoViews.join(', ')}. Omit for full plus views. Use summary for a short health and quota check.`,
+      oneOf:[infoChoice,{type:'array',items:infoChoice,minItems:1}]}
+  }, additionalProperties: false },
 };
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
@@ -437,7 +449,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
   });
-  tools.server_info = async () => {
+  const diagnostics = () => {
     // Allowlist public fields before consulting extensible diagnostics providers.
     if (!infoOwner()) {
       const { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused } = uploadStats(UPLOADS_ROOT);
@@ -451,10 +463,11 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     }
     return ownerInfo();
   };
-  const ownerRate = () => {
-    const report=pool?.rate?.()??rateSummary([]);
+  const ownerRate = (inventory=false) => {
+    const report=pool?.rate?.({inventory})??rateSummary([]);
     // Installation administration belongs on the authenticated admin page.
-    return {...report,identities:report.identities.map(({installation_id,permissions,...row})=>row)};
+    return {...report,identities:report.identities.map(({installation_id,permissions,...row})=>
+      inventory ? {...row,permissions} : row)};
   };
   const ownerTokens=()=>{
     const tokens=pool?pool.stats():{reserve:'not set up'};
@@ -510,6 +523,48 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     ifc_labels: ifcL.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
+  tools.server_info = async ({view}) => {
+    if(view===undefined)return {...diagnostics(),views:infoViews};
+    const wanted=new Set(Array.isArray(view)?view:[view]);
+    if(!wanted.size || [...wanted].some(v=>!infoViews.includes(v)))return {views:infoViews};
+
+    // Project from the existing tier-specific response. Never merge a private
+    // block into a restricted response merely because a section was requested.
+    const data=diagnostics(), out=wanted.has('full')?{...data}:{};
+    const pick=keys=>{for(const key of keys)if(Object.hasOwn(data,key))out[key]=data[key];};
+    for(const [section,keys] of Object.entries(infoSections))if(wanted.has(section))pick(keys);
+    if(wanted.has('usage'))pick(extras.map(x=>x?.tool?.name).filter(Boolean));
+    if(wanted.has('rate'))out.rate=data.rate;
+    if(wanted.has('summary')){
+      const {runner_version,commit,memory:m,queue:q,audit_log:a,rate}=data;
+      const lowest=rate.identities.reduce((low,row)=>Number.isFinite(row.remaining)&&
+        (!low||row.remaining<low.remaining)?row:low,null);
+      Object.assign(out,{runner_version,commit,slot:data.lifecycle?.slot??null,minutes_left:data.lifecycle?.minutes_left??null,
+        health:{audit_failures:a?a.failures??0:null,memory_refused:m?.refused??null,peak_pct:m?.peak_pct??null,
+          queue_waiting:q?.waiting??null,queue_refused:q?.refused_full??null,queue_timeouts:q?.timed_out??null},
+        rate_totals:rate.totals,lowest_remaining:lowest});
+    }
+    if(wanted.has('apps')){
+      // One row per installation (by account), without private installation IDs.
+      const rows=infoOwner()?ownerRate(true).identities:data.rate.identities;
+      out.apps=rows.filter(x=>x.kind!=='pat');
+    }
+    if(wanted.has('tokens')){
+      const sources=[],tokens=[];
+      if(data.tokens)out.tokens=data.tokens;
+      else {
+        for(const row of data.rate.identities)
+          (['primary','reserve_pat','app'].includes(row.name)?sources:tokens).push(row);
+        out.tokens={sources,extra:{tokens}};
+      }
+    }
+    if(wanted.has('tools')){
+      out.own_tools=data.own_tools;
+      // Never initiate discovery on a diagnostic read.
+      if(infoOwner())out.official_tools=h.state.officialTools?.map(t=>t.name)??[];
+    }
+    return out;
+  };
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
   // Auto-paging (pager.mjs) sits INSIDE the budget: it adds whole pages only while they fit, so the shaper rarely cuts.
   // Detail levels (verbosity.mjs) sit outside the pager (slim the merged pages) and inside the budget.

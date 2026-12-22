@@ -700,7 +700,9 @@ Search the WHOLE log of one GitHub Actions job on the server and return only the
 
 Identify this MCP server: returns server = "custom-github-mcp", runner version, the commit it runs, when it started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.
 
-_No arguments._
+| argument | type | required | meaning |
+|---|---|---|---|
+| `view` | string \| array |  | Choose one or merge an array: summary, rate, apps, tokens, health, logs, usage, tools, full. Omit for full plus views. Use summary for a short health and quota check. |
 
 ### `sub_issues`
 
