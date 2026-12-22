@@ -4,10 +4,37 @@ import { POLICY_MS } from './hot-reads.js';
 import { marchBatch } from './march-batch.js';
 
 // Includes calls waiting for wake, branch admission or a runner slot.
-let inFlight = 0, serviceMs = 1000;
+let serviceMs = 1000;
+// Only timing data lives across invocations. Cancellation can skip finally.
+const admissions = new Set();
+function inFlight() {
+  if (!admissions.size) return 0;
+  const now = Date.now();
+  for (const a of admissions) if (now - a.start >= a.ttl) admissions.delete(a);
+  return admissions.size;
+}
+function admit(env, signal) {
+  const duration = (v, fallback) => Number.isFinite(Number(v)) && Number(v) >= 0 ? Number(v) : fallback;
+  // Default 300 s: forward 110 + wake 40 + 150 (branch wait up to 105 + recovery).
+  const ttl = duration(env.FORWARD_TIMEOUT_MS ?? 110000,110000) +
+    duration(env.WAKE_WAIT_MS ?? 40000,40000) + 150000;
+  const entry = {start:Date.now(),ttl};
+  const release = () => admissions.delete(entry);
+  if (!signal?.aborted) {
+    signal?.addEventListener?.('abort',release,{once:true});
+    admissions.add(entry);
+  }
+  return () => {
+    release();
+    signal?.removeEventListener?.('abort',release);
+  };
+}
 // Cloudflare Quick Tunnels reject requests above 200 concurrent forwards (#79).
 const QUICK_TUNNEL_CONCURRENCY = 200;
-const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight / QUICK_TUNNEL_CONCURRENCY)));
+// Admission snapshot, not a reservation: leave headroom for traffic already
+// past ingress. Never cancel admitted calls or throttle runner control routes.
+const SHED_AT = 150;
+const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight() / QUICK_TUNNEL_CONCURRENCY)));
 let wakeSamples = {};
 function observeWake(role, registeredAt) {
   const mark = wakeMem[role];
@@ -150,14 +177,34 @@ export async function clientKeyOk(request, env) {
 export function clientKeys(env) {
   return String(env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16);
 }
+// One configured key set per isolate. Never memoize the presented bearer
+// or an authorization decision. Replace before awaiting, including on rotation.
+let keyMemo;
 // Returns the matching client key (to derive the connection id) or null.
 export async function clientKeyMatch(request, env) {
   const h = request.headers.get("authorization") || "";
   const m = /^Bearer\s+(.+)$/i.exec(h.trim());
   if (!m) return null;
+  const raw = String(env.MCP_KEY || ''), kv = env.__rawState || env.STATE;
+  const revision = knownSettings.get(kv)?.updated_at;
+  if (!keyMemo || keyMemo.raw !== raw || keyMemo.kv !== kv ||
+      keyMemo.revision !== revision || keyMemo.scope !== knownSettings) {
+    const keys = clientKeys(env);
+    const entry = {raw, kv, revision, scope:knownSettings, keys, hashes:Promise.all(keys.map(digest))};
+    keyMemo = entry;
+    entry.hashes.catch(() => { if (keyMemo === entry) keyMemo = undefined; });
+  }
+  const entry = keyMemo;
+  if (!entry.keys.length) return null;
+  const [presented, hashes] = await Promise.all([digest(m[1].trim()), entry.hashes]);
   let hit = null;
-  for (const k of clientKeys(env)) if (await safeEqual(m[1].trim(), k)) hit = k; // check all keys (constant work)
-  return hit;
+  for (let i=0; i<hashes.length; i++) {
+    let diff = 0;
+    for (let j=0; j<presented.length; j++) diff |= presented[j] ^ hashes[i][j];
+    if (!diff) hit = entry.keys[i];
+  }
+  // A rotation while WebCrypto was pending must not accept a removed key.
+  return String(env.MCP_KEY || '') === raw ? hit : null;
 }
 
 // Permission profile of the calling connection (TODO #76 Part B). Rollback is only for owner keys.
@@ -804,6 +851,36 @@ export function originAllowed(request, env) {
   return list.includes(origin);
 }
 
+// Bound unauthenticated work. Preserve IDs for small calls and standard
+// large envelopes; never read an entire upload just to refuse it.
+async function shed(request) {
+  const got = await readBodyCapped(request, PEEK_BYTES, true);
+  const seconds = busyDelay(), protocol = request.headers.get('mcp-protocol-version');
+  const text = 'QUEUE_FULL (retryable): queue full. Nothing was read or changed. Wait a few seconds and repeat the same call.';
+  const hint = () => ({retry_after_ms:Math.round(seconds*(800+400*Math.random()))});
+  const unavailable = id => json({jsonrpc:'2.0',id,error:{code:-32000,message:text,
+    data:{retry_after_s:seconds,...hint()}}},503,retryHeaders(seconds));
+  const refuse = msg => {
+    const result = {content:[{type:'text',text:retryText(text,seconds)}],isError:true,_meta:hint()};
+    return {jsonrpc:'2.0',id:msg.id,result:eraOf(msg,protocol,PROTOCOLS)==='modern'
+      ? modernResult(result,SERVER_INFO) : result};
+  };
+  let msg;
+  if (got.head) msg = peekCall(got.head);
+  else try {msg=JSON.parse(got.text)} catch {}
+  if (msg?.method === 'tools/call' && (typeof msg.id === 'string' || typeof msg.id === 'number'))
+    return json(refuse(msg),200,retryHeaders(seconds));
+  if (Array.isArray(msg) && protocol==='2025-03-26' && got.text.length<=16384 &&
+      msg.some(m=>m?.method==='tools/call')) {
+    const replies=await marchBatch(msg,m=>m.method==='ping'
+      ? unavailable(m.id) : json(refuse(m)));
+    if (replies) return json(replies,200,retryHeaders(seconds));
+  }
+  if (got.head) return unavailable(msg?.id ?? null);
+  // Non-tool MCP messages still undergo normal authentication and checks.
+  return new Request(request.url,{method:'POST',headers:request.headers,body:got.text,signal:request.signal});
+}
+
 async function handleMcp(request, env, ctx) {
   if (!originAllowed(request, env)) {
     return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Forbidden: this Origin is not allowed (owner: add it to the variable MCP_ALLOWED_ORIGINS and redeploy)" } }, 403);
@@ -900,7 +977,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
   // Replies built here: modern results also carry resultType + serverInfo (+ ttlMs / cacheScope for lists).
   const counted = method === 'tools/call';
-  if (counted) inFlight++;
+  const finishAdmission = counted ? admit(env,request.signal) : null;
   try {
   const reply = (r, cache) => rpcResult(id, modern ? modernResult(r, SERVER_INFO, cache) : r);
   // F4 skills (src/skills.js): answered here for both eras, same for every connection, no runner and no GitHub call.
@@ -1058,6 +1135,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
 
   let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
+  let appConfig; // snapshot for this call only, never shared across batch members
   const trace = method === "tools/call"
     ? traceIdOf(metaTrace(msg && msg.params), metaTrace(params), request.headers.get("traceparent")) : undefined;
   if (method === "tools/call" && conn) {
@@ -1069,7 +1147,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, callAt, {
       // Only our own object, never an equivalent caller-supplied tools/call.
       completionList: !!completion && params === LIST_CALL, codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
-      fullApp: name === "full_app" ? await loadFullAppCfg(env) : null });
+      fullApp: name === "full_app" ? (appConfig = await loadFullAppCfg(env)) : null });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
       if (pc) return record?.(code,code === 'rate_limited' ? 'rate' : 'deny',params,conn.id);
@@ -1196,6 +1274,11 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     if (w.startsWith("error")) return method === "tools/call" ? tt(`Could not start the runner: ${w}`, true) : rpcError(id, -32603, w);
     runner = await waitForRunner(env, role);
     if (!runner) return refusal(STARTING_TEXT, wakeDelay(role));
+    // A wake can outlast an admin change. Recheck before any lock or receipt.
+    if (method === 'tools/call' && params?.name === 'full_app') {
+      appConfig = await loadFullAppCfg(env);
+      if (!appConfig.on) return tt('PERMISSION_DENIED (full_app_off): full_app is switched OFF for the whole server (admin page -> App commands -> on/off). Nothing was read or changed.',true);
+    }
   }
   // F3 files extension (src/files.js): a `file` argument becomes the tool's own content_base64 (inline) or upload_id
   // (out of band: upload_required first, then the retry with requestState, consumed once).
@@ -1252,7 +1335,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     if (trace) ev.trace = trace;
     const queue = bufferFor(env).queue;
     // Only the runner-bound audit summary carries load. The PC inbox has a closed projection.
-    ev.in_flight = inFlight;
+    ev.in_flight = inFlight();
     const header = auditHeader([...queue.slice(0,39),ev]);
     sent = header.sent;
     // auditHeader reduces to a suffix. Remove only that exact range, never
@@ -1287,7 +1370,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   // 2026-12-15 full_app: the switch, App and this connection's policy for the runner's own second check (no header =
   // the runner refuses). Built here only; a client's own x-mcp-* headers are never forwarded.
   if (method === "tools/call" && params && params.name === "full_app") {
-    const fa = await loadFullAppCfg(env);
+    const fa = appConfig ?? await loadFullAppCfg(env);
     const allowed = appOwners;
     const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"), conn ? ownersOfRepos(conn.profile.repos) : null, allowed);
     if (h) auditExtra = { ...auditExtra, "x-mcp-full-app": h };
@@ -1474,7 +1557,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
   return json(matched, res.status, retry);
   } finally {
-    if (counted) inFlight--;
+    finishAdmission?.();
   }
 }
 
@@ -1964,7 +2047,7 @@ async function healthBody(env, detailed) {
     // Times the cross-runner branch lock could not be reached and a write went ahead without it (null = never).
     branch_lock_open: blo || null,
     // #194: the last wake decision per role (started on which slot / waited for which run / force-cancelled runs).
-    in_flight: inFlight,
+    in_flight: inFlight(),
     last_wake: await wakeEvidence(env,'a'),
     last_wake_b: await wakeEvidence(env,'b'),
   };
@@ -1982,6 +2065,7 @@ let settingsMem = { v: undefined, at: 0 };
 let knownSettings = new WeakMap();
 export function _resetSettings() { settingsReads.reset(); hintPairs = new WeakMap(); knownSettings = new WeakMap(); settingsMem = { v: undefined, at: 0 }; }
 export function _primeSettings(v, kv = settingsMem.kv) {
+  keyMemo = undefined;
   if (kv) {
     settingsReads.invalidate(kv);
     hintPairs.delete(kv);
@@ -2073,6 +2157,13 @@ export async function scheduledOAuthSweep(env) {
 }
 export default {
   async fetch(request, rawEnv, ctx) {
+    if (request.method === 'POST' && /^\/mcp\/*$/.test(new URL(request.url).pathname) && inFlight() >= SHED_AT) {
+      try {
+        const admission = await shed(request);
+        if (admission instanceof Response) return admission;
+        request = admission;
+      } catch { return rpcError(null,-32700,'Parse error',400); }
+    }
     if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') {
       const response = await pcConnect(request,rawEnv);
       if (inboxOn(rawEnv) && [401,403].includes(response.status)) await unauthenticated(rawEnv,request,ctx,'pc_connect');

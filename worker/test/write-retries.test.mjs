@@ -7,7 +7,7 @@ import {makeQueue,queueConfig,withQueue} from '../../runner/queue.mjs';
 
 async function fixture(t,maxPending=200) {
   _resetMemory();
-  const counts={executions:0,do:0,get:0,put:0}, waits=[], rows=new Map();
+  const counts={executions:0,do:0,get:0,put:0}, waits=[], rows=new Map(), hooks={};
   let generation=1, serve, object, lose=false, refuse=false, alarm=null, hold, arrived, expected, failure;
   const storage={
     async get(k){return Array.isArray(k)?new Map(k.filter(x=>rows.has(x)).map(x=>[x,rows.get(x)])):rows.get(k);},
@@ -61,6 +61,7 @@ async function fixture(t,maxPending=200) {
   t.mock.method(globalThis,'fetch',async(url,init)=>{
     const path=new URL(url).pathname;
     if(path==='/status')return Response.json({ok:true});
+    hooks.forward?.();
     const req={method:'POST',url:path,headers:Object.fromEntries(new Headers(init.headers)),
       async *[Symbol.asyncIterator](){yield Buffer.from(init.body);}};
     if(refuse){refuse=false;return new Response(null,{status:429});}
@@ -79,7 +80,7 @@ async function fixture(t,maxPending=200) {
     assert.equal(m.id,id,JSON.stringify(m));
     return {result:m.result,error:m.error,delay:res.headers.get('retry-after')};
   }
-  return {call,restart,counts,env,rows,drain:()=>Promise.all(waits),evict:()=>{serve=null;restart();},
+  return {call,restart,counts,env,rows,hooks,drain:()=>Promise.all(waits),evict:()=>{serve=null;restart();},
     stats:()=>serve.stats(),fail:reply=>{failure=reply;},
     pause:n=>{
       expected=n;
@@ -94,8 +95,32 @@ const keyedArgs={idempotency_key:'fixture-write'};
 for(const handover of [false,true])for(const keyed of [false,true]){
   test(`bulk retries: ${handover?'runner handover':'isolate restart'} / ${keyed?'explicit key':'request ID'}`,async t=>{
     const f=await fixture(t), n=50;
-    const burst=retry=>Promise.all(Array.from({length:n},(_,i)=>f.call(i+(retry&&keyed?n:0),
-      keyed?{idempotency_key:'private-key-'+i}:{})));
+    // No AUTH_GUARD here: reads are request-local, not #564 single-flight.
+    // Start all 50 cold settings reads, but let one caller publish the runner
+    // memo before its peers proceed. A handover receipt can answer locally
+    // without forwarding, so completion must also open the barrier.
+    const get=f.env.STATE.get;
+    const burst=async retry=>{
+      let settings=0, runners=0, release;
+      const published=new Promise(resolve=>{release=resolve});
+      f.hooks.forward=release;
+      f.env.STATE.get=async(k,...args)=>{
+        const value=await get(k,...args);
+        if(k==='settings' && ++settings>1)await published;
+        if(k==='runner')runners++;
+        return value;
+      };
+      try {
+        const results=await Promise.all(Array.from({length:n},(_,i)=>f.call(i+(retry&&keyed?n:0),
+          keyed?{idempotency_key:'private-key-'+i}:{}).finally(release)));
+        assert.deepEqual({settings,runners},{settings:n,runners:1});
+        return results;
+      } finally {
+        release();
+        delete f.hooks.forward;
+        f.env.STATE.get=get;
+      }
+    };
     const first=await burst(false);await f.drain();
     const before={...f.counts};
     assert.equal(before.executions,n,JSON.stringify(first[0]));
