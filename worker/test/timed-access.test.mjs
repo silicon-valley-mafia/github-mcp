@@ -63,6 +63,18 @@ test("limits (owner Q1/Q6): defaults, configurable, no duration ceiling, high na
   assert.deepEqual(TERMINAL_REASONS, ["expired", "owner_ended", "permanent_edit", "reset", "deleted", "revoked", "emergency_stop", "feature_disabled"]);
 });
 
+for(const field of ['repos','deny_tools'])test(`S5e-04 ${field} bounds raw entries before deduplication`,()=>{
+  const deny=field==='deny_tools';
+  const base=deny?normalizeProfile({deny_tools:['a','b']}):BASE;
+  const room=1000+(deny?2:1);
+  const list=Array(room*2).fill(deny?'a':'team/docs');
+  if(!deny)list[0]='team/new';
+  const check=()=>validatePatch({[field]:list},base,{now:T0});
+  assert.equal(check().ok,true);
+  list.push(list[0]);
+  assert.equal(check().code,'bad_value');
+});
+
 // ---------- validatePatch ----------
 test("validatePatch: step-2 shorthands (tier, add_repos, App risk) still behave; the old V1-only refusals are now per-field raise rules", () => {
   const open = normalizeProfile({ tier: "read-only" });

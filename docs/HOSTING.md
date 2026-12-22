@@ -377,7 +377,7 @@ All rows allow 0 KV lists. `worker/test/bulk-budget.json` also caps elapsed time
 
 ## Hosted write receipts
 
-`WRITE_RECEIPTS` reuses SQLite-backed WakeLock with separate `write:` objects per connection. Only explicit `idempotency_key` writes participate. The Worker issues no MCP session ID. Request IDs and client-supplied session headers are never deduplication keys. Policy, confirmation and full_app owner checks precede admission. Claims expire after 3 minutes; success starts a fresh 15-minute window. Tool and JSON-RPC errors release the claim. A bound but unavailable store fails closed. Without the binding only the runner cache applies.
+`WRITE_RECEIPTS` reuses SQLite-backed WakeLock with separate `write:` objects per connection. Only explicit `idempotency_key` writes participate. The Worker issues no MCP session ID. Request IDs and client-supplied session headers are never deduplication keys. Policy, confirmation and full_app owner checks precede admission. Claims expire after 3 minutes; success starts a fresh 15-minute window. Tool and JSON-RPC errors release the claim unless they start with `OUTCOME_UNKNOWN` or `IDEMPOTENCY_OUTCOME_UNKNOWN`. A bound but unavailable store fails closed. Without the binding only the runner cache applies.
 
 The object stores only digests, a random attempt identifier, expiry and completion state. The original response stays in the runner cache. Same-generation retries use a lookup-only endpoint; a cache miss, lost acknowledgement or different generation never authorizes another execution. PC calls use the same receipt without forwarding replay requests. An expired receipt is not evidence that a write failed. This is bounded duplicate suppression, not an atomic transaction with GitHub.
 

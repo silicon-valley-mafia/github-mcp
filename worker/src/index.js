@@ -1155,7 +1155,7 @@ async function handleMcp(request, env, ctx) {
       entry ? code=>{refused=code!=='OUTCOME_UNKNOWN';return note?.(code);} : note);
     if (entry) {
       if (refused) await entry.settle(null,true);
-      else await response.clone().json().then(m=>entry.settle(m.result,!!m.error)).catch(()=>{});
+      else await response.clone().json().then(m=>entry.settle(m.result,m.error)).catch(()=>{});
     }
     return response;
   }
@@ -1428,7 +1428,7 @@ async function handleMcp(request, env, ctx) {
     if (writing) return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
     return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);
   }
-  if (entry) await entry.settle(matched.result,!!matched.error);
+  if (entry) await entry.settle(matched.result,matched.error);
   if (completion) {
     const m = matched;
     const list = m && !m.error ? parseList(m.result) : null;

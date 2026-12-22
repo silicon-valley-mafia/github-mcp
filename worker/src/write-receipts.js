@@ -81,10 +81,13 @@ export async function claimWrite(env,principal,{name,arguments:args},generation)
   if (!hex.test(claim.owner) || (claim.result!==undefined && !hex.test(claim.result)) ||
       !(claim.kind==='duplicate' || (claim.kind==='run' && claim.owner===owner)))
     throw Error('Invalid receipt');
-  return {...claim, async settle(result,refused=false) {
+  return {...claim, async settle(result,error=null) {
     if (claim.kind!=='run') return;
     try {
-      if (refused || result?.isError) await send('release');
+      // Unknown is not a refusal. Leave the original three-minute deadline intact.
+      const message=error?.message ?? result?.content?.[0]?.text;
+      if ((error || result?.isError) && /^(?:IDEMPOTENCY_)?OUTCOME_UNKNOWN\b/.test(message)) return;
+      if (error || result?.isError) await send('release');
       else if (result && !result.isError) await send('finish',await hash(JSON.stringify(result)));
     } catch { /* The original durable claim remains authoritative. */ }
   }};

@@ -291,6 +291,23 @@ for(const [kind,reply] of [['tool',{result:{isError:true,content:[]}}],['JSON-RP
   });
 }
 
+for(const prefix of ['OUTCOME_UNKNOWN','IDEMPOTENCY_OUTCOME_UNKNOWN']) {
+  for(const kind of ['tool','JSON-RPC']) test(`${kind} ${prefix} keeps the claim across handover`,async t=>{
+    const f=await fixture(t), message=prefix+': verify before retrying';
+    f.fail(kind==='tool'
+      ? {result:{isError:true,content:[{type:'text',text:message}]}}
+      : {error:{code:-32603,message}});
+    const first=await f.call(1,keyedArgs);
+    assert.equal(first.error?.message ?? first.result.content[0].text,message);
+    assert.equal(f.rows.size,1);
+    f.restart(true);
+    const retry=await f.call(2,keyedArgs);
+    assert.match(retry.result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+    assert.equal(retry.delay,'5');
+    assert.equal(f.counts.executions,1);
+  });
+}
+
 test('full_app owner refusal precedes the claim',async t=>{
   const f=await fixture(t);
   const r=await f.call(1,{...keyedArgs,account:'outside',command:'create-an-issue'},'full_app');

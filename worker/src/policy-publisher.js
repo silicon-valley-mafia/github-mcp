@@ -1,5 +1,7 @@
 import { PolicyBookCore, PART_BYTES } from './policy-book.js';
 
+const PREPARING_MS = 60_000;
+
 // A single private RPC queue covers the asynchronous KV boundary as well as
 // SQLite. A failed operation does not poison the next request. The outbox is
 // a pointer to the current durable head, never a second copy of policy text.
@@ -49,6 +51,20 @@ export class PolicyPublisher {
   #storage;
   #sql;
   #kv;
+  #writing = false;
+  // KV has no cancellation primitive. A late read has no effects; a late put
+  // must settle before another operation may write, even after its RPC failed.
+  async #bounded(operation, write=false) {
+    let timer;
+    if (write) this.#writing=true;
+    const pending=Promise.resolve(operation).finally(()=>{if(write)this.#writing=false;});
+    try {
+      return await Promise.race([pending,new Promise((_,reject)=>{
+        timer=setTimeout(()=>reject(new Error('Policy KV timeout')),10000);
+      })]);
+    } finally { clearTimeout(timer); }
+  }
+  #live() { return this.#bounded(this.#kv.get('profiles','text')); }
   #tail = Promise.resolve();
   constructor(ctx, kv) {
     this.#core = new PolicyBookCore(ctx);
@@ -59,12 +75,37 @@ export class PolicyPublisher {
     // separate rows so a missing finish never disables ordinary KV saves.
     this.#sql.exec('CREATE TABLE IF NOT EXISTS classic_overflow (token TEXT PRIMARY KEY)');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_reviews (revision INTEGER, live_digest TEXT, pending_digest TEXT, side TEXT, seq INTEGER, body BLOB NOT NULL, PRIMARY KEY(revision,live_digest,pending_digest,side,seq))');
+    this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_stop_guard (id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL)');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_writer (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)');
   }
   #run(fn) {
-    const result = this.#tail.then(fn);
+    const result = this.#tail.then(()=>{
+      if (this.#writing) throw new Error('Policy KV write unresolved');
+      return fn();
+    });
     this.#tail = result.then(()=>{},()=>{});
     return result;
+  }
+  #stop() {
+    const stamp=this.#sql.exec('SELECT stamp FROM policy_stop_guard WHERE id=1').toArray()[0]?.stamp;
+    // Give an old, undated intent one bounded lease on first observation.
+    if (stamp==='preparing') { this.#prepareStop(); return stamp; }
+    const lease=/^preparing:(\d+)$/.exec(stamp);
+    if (!lease) return stamp;
+    // Ignore expired intent without deleting anything. A completed Stop has
+    // an ISO stamp, never a lease, and survives any previous deadline.
+    return Date.now()<Number(lease[1]) ? 'preparing' : undefined;
+  }
+  #prepareStop() {
+    this.#sql.exec('INSERT OR REPLACE INTO policy_stop_guard VALUES (1,?)','preparing:'+(Date.now()+PREPARING_MS));
+  }
+  #clearStop() { this.#sql.exec('DELETE FROM policy_stop_guard'); }
+  markStop(stamp) {
+    if (typeof stamp!=='string' || !Number.isFinite(Date.parse(stamp))) throw new Error('Bad Stop stamp');
+    // Independent row: a suspended publisher cannot lose this flag by saving
+    // its older writer snapshot. Drain any already-issued put before fallback.
+    if (this.#state().mode==='book') this.#sql.exec('INSERT OR REPLACE INTO policy_stop_guard VALUES (1,?)',stamp);
+    return this.#tail.then(()=>!this.#writing);
   }
   #state() {
     const row = this.#sql.exec('SELECT body FROM policy_writer WHERE id=1').toArray()[0];
@@ -88,7 +129,7 @@ export class PolicyPublisher {
       if (!cleared || state.mode==='book' || state.pending!==null || state.fenced ||
           generation!==(state.markerGeneration||0) || !expected ||
           expected!==(await this.#core.read()).digest ||
-          expected!==await hash(await this.#kv.get('profiles','text'))) return {ok:false};
+          expected!==await hash(await this.#live())) return {ok:false};
       this.#sql.exec('DELETE FROM classic_overflow');
       state.active=[];state.overflow=0;state.markerGeneration=generation+1;
       state.epoch=(state.epoch||0)+1;
@@ -98,7 +139,7 @@ export class PolicyPublisher {
     });
   }
   #info(state) {
-    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced,behind:!!state.behind,
+    return {mode:state.mode,publish_pending:state.pending !== null,fenced:state.fenced || !!this.#stop(),behind:!!state.behind,
       outstanding_markers:this.#markers(state),marker_generation:state.markerGeneration||0};
   }
   mode() { return this.#run(()=>this.#state().mode); }
@@ -118,7 +159,7 @@ export class PolicyPublisher {
     const state=this.#state();
     const info=detail ? await this.#core.digests(ids) : this.#core.status();
     if (state.mode==='book') {
-      const digest=await hash(await this.#kv.get('profiles','text'));
+      const digest=await hash(await this.#live());
       const different=digest!==info.digest;
       state.behind=different && state.pending===null && state.published.includes(digest);
       if (different && !state.published.includes(digest)) state.fenced=true;
@@ -155,7 +196,7 @@ export class PolicyPublisher {
       if(state.mode!=='book'||state.pending===null||state.pending!==revision||this.#markers(state))return refused;
       const head=await this.#core.read();
       if(head.version!==revision||head.digest!==prior||!documentOf(head.text))return refused;
-      const live=await this.#kv.get('profiles','text'), parsed=documentOf(live);
+      const live=await this.#live(), parsed=documentOf(live);
       if(!parsed||parsed.policy_stop||parsed.paused||!expected||expected===prior||
          expected!==await hash(live)||state.published.includes(expected))return refused;
       // A fresh unknown digest may have been observed only by status().
@@ -170,8 +211,8 @@ export class PolicyPublisher {
         }
       });
       // Recheck after archiving: a concurrent emergency Stop always wins.
-      if(await this.#kv.get('profiles','text')!==live)return refused;
-      try {await this.#kv.put('profiles',head.text);}
+      if(await this.#live()!==live || this.#stop())return refused;
+      try {await this.#bounded(this.#kv.put('profiles',head.text),true);}
       catch {return {ok:false,publish_pending:true,fenced:true};}
       state.fenced=false;
       // The archived external version was never published by this writer.
@@ -184,8 +225,8 @@ export class PolicyPublisher {
   reseed(expected,prior) {
     return this.#run(async()=>{
       const state=this.#state(), head=await this.#core.read();
-      if (state.pending!==null || head.digest!==prior || (state.mode==='book' && this.#markers(state))) return {ok:false};
-      const text=await this.#kv.get('profiles','text');
+      if (this.#stop() || state.pending!==null || head.digest!==prior || (state.mode==='book' && this.#markers(state))) return {ok:false};
+      const text=await this.#live();
       if (!documentOf(text) || !expected || expected!==await hash(text)) return {ok:false};
       if (state.mode!=='book') return {ok:true,...await this.#core.seed(text)};
       if (expected===head.digest && state.fenced) {
@@ -205,13 +246,15 @@ export class PolicyPublisher {
   setMode(mode,expected,from) {
     return this.#run(async()=>{
       const state = this.#state();
+      if (this.#stop()) return {ok:false,code:'writer_busy'};
       if (from!==undefined && from!==state.mode) return {ok:false,code:'mode_changed'};
       if (this.#markers(state) || (state.mode!=='book' && state.lastClassic && state.lastClassic!==expected)) return {ok:false,code:'writer_busy'};
       if (!['kv','follow','book'].includes(mode)) return {ok:false,code:'invalid_mode'};
       if (state.pending !== null) return {ok:false,code:'publish_pending'};
       const head = await this.#core.read();
       if (!expected || expected !== head.digest || !documentOf(head.text) ||
-          expected !== await hash(await this.#kv.get('profiles','text'))) return {ok:false,code:'digest_mismatch'};
+          expected !== await hash(await this.#live())) return {ok:false,code:'digest_mismatch'};
+      if (this.#stop()) return {ok:false,code:'writer_busy'};
       if (state.mode !== 'book') state.published = [];
       delete state.lastClassic;
       state.mode = mode;
@@ -232,24 +275,40 @@ export class PolicyPublisher {
   }
   observe(base,text,kind) {
     return this.#run(()=>this.#state().mode === 'book' ? {followed:false} :
-      this.#core.observe(base,text,kind,()=>this.#kv.get('profiles','text')));
+      this.#core.observe(base,text,kind,()=>this.#live()));
   }
   async #publish(state,head) {
     if (state.pending !== head.version) throw new Error('Outbox head mismatch');
-    try { await this.#kv.put('profiles',head.text); }
+    if (this.#stop() || this.#writing) return false;
+    try {
+      const live=await this.#live();
+      const digest=await hash(live);
+      if (this.#stop()) return false;
+      if (digest!==head.digest && !state.published.includes(digest)) {
+        state.fenced=true;this.#save(state);return false;
+      }
+      if (digest!==head.digest) await this.#bounded(this.#kv.put('profiles',head.text),true);
+    }
     catch { return false; }
     this.#record(state,head.digest);
     return true;
   }
   async #recover(state,repair=false) {
     const head = await this.#core.read();
-    const live = await this.#kv.get('profiles','text');
+    const live = await this.#live();
     const digest = await hash(live);
+    const marker=this.#stop();
+    if (marker && marker!=='preparing') {
+      const d=documentOf(live);
+      if (!stopped(d) || (d.updated_at ?? d.policy_stop)!==marker) return head;
+      // Matching fallback observed. Retire only together with adoption below.
+      if (digest===head.digest) this.#clearStop();
+    }
     if (digest === head.digest) {
       if (state.pending !== null) {state.fenced=false;this.#record(state,digest);}
       return head;
     }
-    if (!state.published.includes(digest)) {
+    if ((marker && marker!=='preparing') || !state.published.includes(digest)) {
       const d = documentOf(live);
       if (stopped(d)) {
         // Stop is the only external writer. Never let a queued publication
@@ -257,6 +316,7 @@ export class PolicyPublisher {
         const merged=overlayStop(head.text,d,state.pending!==null);
         const result = await this.#core.commit(head.digest,merged,({version})=>{
           state.fenced=false;
+          if (marker && marker!=='preparing' && this.#stop()===marker) this.#clearStop();
           // Remember the observed marked text so lag cannot re-adopt it.
           state.published=[digest,...state.published].slice(0,32);
           state.pending=version;this.#save(state);
@@ -317,12 +377,20 @@ export class PolicyPublisher {
     });
   }
   // Writer-specific read avoids changing classic read() or the MCP call path.
-  writerRead() {
+  writerRead(stop=false) {
+    // Install intent before joining the queue. Do not mask a previous fallback
+    // awaiting adoption. The Stop write replaces this intent with its stamp.
+    if (stop && this.#state().mode==='book') {
+      const marker=this.#stop();
+      if (!marker || marker==='preparing') this.#prepareStop();
+    }
     return this.#run(async()=>{
       const state = this.#state();
       if (state.mode !== 'book') return {...this.#info(state),epoch:state.epoch||0};
       const head = await this.#recover(state);
-      return {...head,...this.#info(state)};
+      // The admin route may return "already stopped" without a commit.
+      if (stop && this.#stop()==='preparing' && documentOf(head.text)?.paused) this.#clearStop();
+      return {...head,...this.#info(state),fenced:state.fenced || (!stop && !!this.#stop())};
     });
   }
   commit(base,text,kind) {
@@ -330,11 +398,17 @@ export class PolicyPublisher {
       const state = this.#state();
       // Preserve the comparison-only RPC used by the original workerd probe.
       if (state.mode !== 'book') return kind === undefined ? this.#core.commit(base,text) : {committed:false,code:'mode_changed'};
-      if (typeof kind !== 'string' || !kind || !documentOf(text)) return {committed:false,code:'invalid_policy'};
+      const d=documentOf(text);
+      if (typeof kind !== 'string' || !kind || !d) return {committed:false,code:'invalid_policy'};
       const head = await this.#recover(state);
       if (state.fenced) return {committed:false,code:'fenced'};
       if (base !== head.digest) return {committed:false,code:'base_changed'};
+      const marker=this.#stop();
+      const ownStop=kind==='stop' && d.updated_at===marker && stopped({...d,policy_stop:d.paused?.at});
+      if (marker && !ownStop) return {committed:false,code:'fenced'};
       const result = await this.#core.commit(base,text,({version})=>{
+        if (this.#stop()!==marker) throw new Error('Stop in progress');
+        if (marker) this.#clearStop(); // same transaction as the disabled head
         state.pending = version;
         this.#save(state);
       });
