@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker from '../src/index.js';
 import {cronOperation} from '../src/cron-state.js';
-import {quotaTick,quotaSlot,quotaDue,quotaStatus} from '../src/cf-quota.js';
+import {quotaTick,quotaSlot,quotaDue,quotaStatus,quotaView} from '../src/cf-quota.js';
 
 const midnight=Date.UTC(2026,11,22),minute=60000,hour=60*minute;
 const at=(h,m)=>midnight+h*hour+m*minute;
@@ -39,6 +39,12 @@ function fixture(name){
       const account={},data={viewer:{accounts:[account]}};
       if(query.includes('__schema'))data.__schema={queryType:{fields:[type('viewer','Viewer')]}};
       for(const [,key,t] of query.matchAll(/(t\d+):__type\(name:"(\w+)"\)/g))data[key]=types[t];
+      // The unbatched reference path queries one dataset at a time.
+      if(query.includes('sample:')){
+        account.sample=query.includes('kvOperations')?[{dimensions:{actionType:'read'},sum:{requests:3}}]:
+          query.includes('durableObjectsPeriodic')?[{sum:{rowsRead:4,rowsWritten:5}}]:
+          [{dimensions:{scriptName:'worker'},sum:{requests:count.analytics}}];
+      }
       for(const [,alias] of query.matchAll(/((?:workers|kv|objects|sql)\d+):\w+\(limit:/g)){
         const from=Date.parse(variables[alias+'From']),to=Date.parse(variables[alias+'To']);
         if(!(to>from && to-from<=86400000 && from%86400000===0))throw Error('window');
@@ -66,45 +72,58 @@ function fixture(name){
   return f;
 }
 
-test('hourly slot and distinct UTC close, including day rollover',()=>{
+test('only :05 and :35 UTC, even when the previous sample landed late',()=>{
   assert.ok(quotaSlot(at(0,5)));
-  assert.ok(!quotaSlot(at(0,35)));
+  assert.ok(quotaSlot(at(0,35)));
   assert.ok(!quotaSlot(at(22,55)));
-  assert.ok(quotaSlot(at(23,55)));
+  assert.ok(!quotaSlot(at(23,55)));
   assert.ok(quotaDue(at(5,5),undefined));
-  assert.ok(!quotaDue(at(5,5),at(4,6)));
-  assert.ok(quotaDue(at(5,5),at(4,5)));
-  assert.ok(quotaDue(at(23,55),at(23,5)));
-  assert.ok(!quotaDue(at(23,55),at(23,50)));
-  assert.ok(quotaDue(at(24,5),at(23,55)));
+  assert.ok(!quotaDue(at(5,5),at(5,5)));
+  assert.ok(quotaDue(at(5,5),at(4,36)));
+  assert.ok(quotaDue(at(5,35),at(5,6)));
+  assert.ok(quotaDue(at(24,5),at(23,35)));
 });
 
-test('288 cron ticks: exactly 25 Analytics requests, 25 PUTs, zero KV writes; same-day history and diagnostics',async()=>{
+test('288 cron ticks: 460 to 48 Analytics requests, same 48 PUTs and zero quota KV writes',async()=>{
   const f=fixture('whole-day');
+  const baseline=fixture('unbatched');
   for(let m=0;m<1440;m+=5){
     const now=midnight+m*minute;
+    if(m%30===5){
+      let left=46;
+      await quotaTick(baseline.env,{left:()=>left,fetch:(...args)=>{left--;return baseline.fetch(...args)}},now);
+    }
+    const before=f.count.analytics;
     await Promise.all([f.tick(now),f.tick(now)]);
     await f.tick(now);
+    assert.equal(f.count.analytics-before,m%30===5?1:0);
+    if(m>=5){
+      const file=f.files.get('2026-12-22.json');
+      assert.equal(file.days[0].at,baseline.files.get('2026-12-22.json').days[0].at);
+      assert.ok(now-file.days[0].at<30*minute);
+      assert.equal(quotaView(file,false,now).error,null);
+    }
   }
-  assert.deepEqual(f.count,{analytics:25,puts:25,kv:[],records:25});
+  assert.deepEqual(baseline.count,{analytics:460,puts:48,kv:[],records:48});
+  assert.deepEqual(f.count,{analytics:48,puts:48,kv:[],records:48});
   const {days}=f.files.get('2026-12-22.json');
   assert.equal(days.length,8);
-  assert.equal(days[0].at,at(23,55));
-  assert.deepEqual(days[0].used,{workers:25,reads:3,writes:0,deletes:0,lists:0,objects:25,rowsRead:4,rowsWritten:5});
+  assert.equal(days[0].at,at(23,35));
+  assert.deepEqual(days[0].used,{workers:48,reads:3,writes:0,deletes:0,lists:0,objects:48,rowsRead:4,rowsWritten:5});
   assert.deepEqual(days[0].accountOnly,['kv','sql']);
   assert.equal(days[7].date,'2026-12-15');
-  assert.equal(f.last().lastSuccess,at(23,55));
+  assert.equal(f.last().lastSuccess,at(23,35));
   const view=await quotaStatus(f.env,at(23,56),f.fetch);
-  assert.equal(view.at,at(23,55));
+  assert.equal(view.at,at(23,35));
   assert.ok(!('plan' in view));
   await f.tick(at(24,5));
   const next=f.files.get('2026-12-23.json').days;
   assert.equal(next[0].at,at(24,5));
   assert.equal(next.length,8);
   assert.equal(next[1].at,at(24,0));
-  assert.equal(next[1].used.objects,26);
-  assert.equal(f.files.get('2026-12-22.json').days[0].at,at(23,55));
-  assert.equal(f.count.analytics,26);
+  assert.equal(next[1].used.objects,49);
+  assert.equal(f.files.get('2026-12-22.json').days[0].at,at(23,35));
+  assert.equal(f.count.analytics,49);
   assert.deepEqual(f.count.kv,[]);
 });
 
@@ -152,8 +171,43 @@ test('a failed historical alias cannot erase current measurements or leak upstre
   assert.equal(f.count.puts,1);
 });
 
-test('existing private file suppresses a duplicate after a cold start, including the closing window',async()=>{
-  for(const [h,m] of [[6,5],[23,55]]){
+test('failed full-day refresh retains all of yesterday’s good measurements, timestamp and attribution',async()=>{
+  const f=fixture('rollover-error');
+  for(let m=5;m<1440;m+=30)await f.tick(midnight+m*minute);
+  const before=structuredClone(f.files.get('2026-12-22.json'));
+  f.failure='history';
+  for(let i=1;i<=4;i++){
+    await f.tick(at(24,5)+(i-1)*30*minute);
+    const [today,yesterday]=f.files.get('2026-12-23.json').days;
+    assert.equal(today.used.workers,48+i);
+    assert.match(yesterday.error,/incomplete/);
+    assert.deepEqual(yesterday,{...before.days[0],attempts:Math.min(i,3),error:yesterday.error});
+    assert.deepEqual(f.files.get('2026-12-22.json'),before);
+  }
+  assert.equal(f.count.analytics,52);
+  assert.equal(f.count.puts,52);
+  assert.deepEqual(f.count.kv,[]);
+});
+
+test('a later successful refresh replaces the retained estimate and clears its error',async()=>{
+  const f=fixture('rollover-recovery');
+  await f.tick(at(23,35));
+  f.failure='history';
+  await f.tick(at(24,5));
+  const row=()=>f.files.get('2026-12-23.json').days[1];
+  assert.equal(row().at,at(23,35));
+  assert.equal(row().used.reads,3);
+  assert.equal(row().attempts,1);
+  f.failure=null;
+  await f.tick(at(24,35));
+  assert.equal(row().at,at(24,0));
+  assert.equal(row().used.workers,3);
+  assert.equal(row().error,undefined);
+  assert.equal(row().attempts,2);
+});
+
+test('existing private file suppresses a duplicate after a cold start in both slots',async()=>{
+  for(const [h,m] of [[6,5],[23,35]]){
     const f=fixture('cold-'+h);
     f.files.set('2026-12-22.json',{days:[{date:'2026-12-22',at:at(h,m)-minute,used:{workers:31}}]});
     await f.tick(at(h,m));
@@ -173,7 +227,7 @@ test('real scheduled handler: no admin visit, no unconfigured sampling, failures
   };
   await run(at(1,5),{CF_ANALYTICS_TOKEN:''});
   await run(at(1,5),{CF_ANALYTICS_ACCOUNT:''});
-  await run(at(1,35));
+  await run(at(1,55));
   assert.equal(f.count.analytics,0);
   // Compare identical warm cron jobs: the first tick seeds unrelated schedule markers.
   f.count.kv.length=0;
@@ -182,7 +236,7 @@ test('real scheduled handler: no admin visit, no unconfigured sampling, failures
   await run(at(1,5));
   assert.equal(f.files.get('2026-12-22.json').days[0].at,at(1,5));
   f.failure='analytics';
-  await run(at(2,5));
+  await run(at(1,35));
   assert.equal(f.last().outcome,'failed');
   assert.match(f.last().attemptError,/Analytics:Read/);
   f.failure='storage';

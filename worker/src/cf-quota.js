@@ -234,17 +234,13 @@ export async function saverOn(env) {
   try {return await Promise.race([snapshotStatus(env,Date.now(),fetch).then(q=>q.saver),new Promise(resolve=>{timer=setTimeout(()=>resolve(false),1200);})]);}
   finally {clearTimeout(timer);}
 }
-const HOUR=3600000;
+const INTERVAL=30*60000;
 export function quotaSlot(now) {
-  const minute=Math.floor(now/60000);
-  return minute%60===5 || minute%1440===1435;
+  return Math.floor(now/60000)%30===5;
 }
 export function quotaDue(now,at) {
-  if(!Number.isFinite(at))return true;
-  if(at>=now)return false;
-  if(date(now)!==date(at))return true;
-  const closing=Math.floor(now/DAY)*DAY+DAY-600000;
-  return now>=closing ? at<closing : now-at>=HOUR;
+  // A delayed :05 publication (e.g. :06) must not suppress the :35 sample.
+  return !Number.isFinite(at) || Math.floor(now/INTERVAL)>Math.floor(at/INTERVAL);
 }
 const active=new Map();
 export function quotaTick(env,net,now=net.quotaAt??Date.now()) {
@@ -285,18 +281,24 @@ const budgetError='Cron request budget is unknown or too low to publish.';
 // One HTTP request per scheduled opportunity. Alias today's counters and at
 // most one missing historical day (at most eight datasets) in the same query.
 // Learn the DO schema incrementally; keep the last good shape while renewing.
-async function hourlyBatch(env,send,start,now,prior,plan) {
+async function quotaBatch(env,send,start,now,prior,plan) {
   const windows=[start];
   const history=Array.from({length:7},(_,i)=>start-(i+1)*DAY);
   const previous=t=>prior.find(d=>d.date===date(t));
-  // A closing sample isn't a complete day. Replace it with the full UTC
-  // window on rollover; retain the other six complete rows without refetching.
-  const from=history.find(t=>previous(t)?.at<t+DAY) ??
+  // Yesterday's last sample isn't a complete day. Retry an incomplete
+  // window at most three times, even when retaining its original timestamp.
+  const retryable=t=>{
+    const old=previous(t);
+    if(!old || (old.attempts||0)>=3)return false;
+    // During schema warm-up, don't replace a complete set of counters
+    // with a Workers/KV-only row or burn its remaining retry allowance.
+    return plan.schema || !['objects','rowsRead','rowsWritten'].some(k=>Number.isFinite(old.used?.[k]));
+  };
+  const from=history.find(t=>previous(t)?.at<t+DAY && retryable(t)) ??
     history.find(t=>!previous(t)) ??
-    history.find(t=>plan.schema && previous(t).pendingSchema) ??
-    history.find(t=>previous(t).error && (previous(t).attempts||1)<3);
-  const closing=now>=start+DAY-600000;
-  if(from!==undefined && !closing && !(plan.historyAfter>now))windows.push(from);
+    history.find(t=>plan.schema && previous(t).pendingSchema && retryable(t)) ??
+    history.find(t=>previous(t).error && retryable(t));
+  if(from!==undefined && !(plan.historyAfter>now))windows.push(from);
   const days=windows.map((from,i)=>({date:date(from),at:i?from+DAY:now,used:{},scripts:[],accountOnly:[],unsupported:[]}));
   const fields=[],declarations=['$account:string!'],variables={account:env.CF_ANALYTICS_ACCOUNT};
   const parts=[];
@@ -320,7 +322,7 @@ async function hourlyBatch(env,send,start,now,prior,plan) {
   }
   let step;
   try{
-    if(!closing && !(plan.refreshAfter>now))step=schemaStep(plan);
+    if(!(plan.refreshAfter>now))step=schemaStep(plan);
     const query=`query FreeQuota(${declarations.join(',')}) { ${step?.selection||''} viewer { accounts(filter:{accountTag:$account}) { ${fields.join(' ')} } } }`;
     const data=await graph(env,send,query,variables,true);
     const account=data?.viewer?.accounts?.[0];
@@ -346,8 +348,8 @@ async function hourlyBatch(env,send,start,now,prior,plan) {
     }
   }catch(e){
     // A retention or query-limit error for history must not block today on
-    // every tick. Isolate the next sample and always prioritize the close.
-    if(windows.length>1)plan.historyAfter=now+2*HOUR;
+    // every tick. Isolate the next sample.
+    if(windows.length>1)plan.historyAfter=now+2*INTERVAL;
     if(e.message==='unsupported'){
       // Do not retry a rejected query inside this slot. Fall back to the
       // account-level shape and re-learn optional fields on a later tick.
@@ -355,7 +357,7 @@ async function hourlyBatch(env,send,start,now,prior,plan) {
       else delete plan.schema;
       delete plan.steps;
       plan.accountOnly=['workers'];
-      plan.refreshAfter=now+(step?DAY:HOUR);
+      plan.refreshAfter=now+(step?DAY:INTERVAL);
     }
     days[0].error=e.message===permission?permission:unavailable;
     return [days[0]];
@@ -374,7 +376,7 @@ async function sample(env,net,now,record,plan) {
     const yesterday=await target.yesterday().catch(()=>null);
     if(Array.isArray(yesterday?.days))prior=yesterday.days;
   }
-  const batch=plan && await hourlyBatch(env,send,start,now,prior,plan);
+  const batch=plan && await quotaBatch(env,send,start,now,prior,plan);
   const schema=plan?null:await discover(env,send);
   const current=plan?batch[0]:await collectDay(env,send,start,now,schema);
   if(current.error && prior[0]?.date===current.date && Object.keys(current.used).length===0) {
@@ -389,7 +391,14 @@ async function sample(env,net,now,record,plan) {
     const from=start-i*DAY, old=prior.find(d=>d.date===date(from));
     if(plan){
       const historical=batch.find(d=>d.date===date(from));
-      if(historical)days.push({...historical,attempts:(old?.attempts||0)+1});
+      if(historical){
+        const attempts=(old?.attempts||0)+1;
+        // Keep values, attribution and timestamp together. A partial reply
+        // must not make an older estimate look like a full-day measurement.
+        if(historical.error && old && Object.keys(old.used||{}).length)
+          days.push({...old,error:historical.error,attempts});
+        else days.push({...historical,attempts});
+      }
       else if(old)days.push(old);
       continue;
     }
