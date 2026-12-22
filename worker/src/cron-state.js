@@ -45,7 +45,7 @@ export async function cronOperation(state,b) {
     if(!b.key?.startsWith(b.prefix))return Response.json({}, {status:400});
     return state.blockConcurrencyWhile(async()=>{
       const old=await store.get(b.key),now=Date.now();
-      if(b.action==='add')await store.put(b.key,{at:now});
+      if(b.action==='add'){if(!old)await store.put(b.key,{at:now})}
       else if(b.action==='missing'){
         if(old && now-(old.at??old)>120000)await store.delete(b.key);
       }else if(!old || !b.claim || (old.claim!==b.claim && (b.action!=='claim'||old.until>now)))return Response.json({ok:false});

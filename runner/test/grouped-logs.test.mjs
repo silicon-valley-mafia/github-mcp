@@ -304,6 +304,68 @@ test('S1 oversized newest tail cannot evict older urgent audit; dropped IDs iden
   assert.match(s.oldest[0],/^\d{16}-/);
 });
 
+test('N1 marker fails twice: 503 retries registration only, keeps journal and publishes once',async t=>{
+  const {logRescue}=await import('../log-rescue.mjs');
+  const {rescue}=await import('../../worker/src/log-rescue.js');
+  const {cronOperation}=await import('../../worker/src/cron-state.js');
+  const index=new Map(),kv=new Map(),statuses=[];
+  const storage={get:k=>index.get(k),put:(k,v)=>index.set(k,v),delete:k=>index.delete(k),list:()=>index};
+  let attempts=0,puts=0;
+  const AUTH_GUARD={idFromName:n=>n,get:()=>({fetch:(_,init)=>{
+    const body=JSON.parse(init.body);
+    if(body.action==='add' && ++attempts<=2)throw Error('marker offline');
+    return cronOperation({storage,blockConcurrencyWhile:f=>f()},body);
+  }})};
+  const STATE={put(k,v){puts++;kv.set(k,v)},get:k=>JSON.parse(kv.get(k)),delete:k=>kv.delete(k)};
+  const r=logRescue({WORKER_URL:'https://fixture'},async(_,init)=>{
+    const res=await rescue({STATE,AUTH_GUARD},JSON.parse(init.body));
+    statuses.push(res.status);return res;
+  });
+  const f=fixture(t),w=f.open();f.offline(true);w.audit.add([event]);
+  await r.stop(w,w.close(),3000);
+  assert.deepEqual(statuses,[503,200]);assert.equal(attempts,3);
+  assert.equal(puts,1);assert.equal(w.audit.size(),1);
+  assert.deepEqual([...index.keys()],[...kv.keys()]);
+  const incoming=fixture(t).open();
+  await r.recover(incoming);
+  assert.equal(incoming.metrics().written,1);
+  assert.equal(index.size,0);assert.equal(kv.size,0);
+});
+
+test('N2 skipped audit reports at most 24 valid event IDs, never row contents',async t=>{
+  const {logRescue}=await import('../log-rescue.mjs');
+  const {rescue}=await import('../../worker/src/log-rescue.js');
+  const kv=new Map(),events=[];
+  const STATE={put:(k,v)=>kv.set(k,v),get:k=>JSON.parse(kv.get(k)),delete:k=>kv.delete(k),
+    list:()=>({keys:[...kv.keys()].map(name=>({name}))})};
+  const w=fixture(t).open();
+  w.audit.add(Array.from({length:30},()=>({...event,msg:'private detail'})));
+  const data=w.snapshot(),id=data.rows[0].id;
+  await rescue({STATE},{op:'save',role:'a',...data});
+  const r=logRescue({WORKER_URL:'https://fixture'},(_,init)=>rescue({STATE},JSON.parse(init.body),e=>events.push(e)));
+  await r.recover(fixture(t).open({env:{}}));
+  assert.ok(events[0].includes(id+':0') && events[0].includes(id+':23'));
+  assert.doesNotMatch(events[0],/:24|private detail/);
+  assert.equal(kv.size,0);
+});
+
+test('N5 malformed journal is quarantined once and valid records still drain',async t=>{
+  const f=fixture(t),alerts=[];
+  const w=f.open();w.audit.add([event]);w.audit.add([event]);
+  const base=path.join(f.root,'log-journal'),dir=path.join(base,fs.readdirSync(base)[0]);
+  const name=fs.readdirSync(dir).sort()[0];
+  fs.writeFileSync(path.join(dir,name),'{broken');
+  const quarantine=(count,ids)=>alerts.push({count,ids});
+  const restarted=f.open({quarantine});
+  await restarted.flush();
+  assert.equal(restarted.metrics().written,1);
+  const [moved]=fs.readdirSync(dir);
+  assert.ok(moved.startsWith(name+'.quarantine-'));
+  assert.equal(fs.readFileSync(path.join(dir,moved),'utf8'),'{broken');
+  await f.open({quarantine}).flush();
+  assert.deepEqual(alerts,[{count:1,ids:[name.slice(0,-5)]}]);
+});
+
 test('D2 rate response below 10 percent stretches cadence until reset',t=>{
   const f=fixture(t),logs=[],w=f.open({log:m=>logs.push(m)});
   const rate=n=>w.observe(new Headers({'x-ratelimit-remaining':String(n),'x-ratelimit-limit':'5000','x-ratelimit-reset':'60'}));

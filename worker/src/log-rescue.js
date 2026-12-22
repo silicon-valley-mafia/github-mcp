@@ -20,7 +20,7 @@ export async function rescue(env,b,event){
       return true;
     }
     const stub=guard.get(guard.idFromName('log-rescue-v1'));
-    const r=await stub.fetch('https://auth-guard/',{method:'POST',body:JSON.stringify({op:'cron_log_rescue',action,key,prefix,claim:b.claim})});
+    const r=await stub.fetch('https://auth-guard/',{method:'POST',signal:AbortSignal.timeout(500),body:JSON.stringify({op:'cron_log_rescue',action,key,prefix,claim:b.claim})});
     if(!r.ok)throw Error('Journal index unavailable');
     const result=await r.json();
     return result.keys??result.ok;
@@ -29,12 +29,21 @@ export async function rescue(env,b,event){
     await event('Log writes alert: failed destination replaced after two failures');
     return Response.json({ok:true});
   }
-  if(b.op==='save' && Array.isArray(b.rows)){
-    const key=prefix+crypto.randomUUID();
-    const data=JSON.stringify(b.rows);
-    if(new TextEncoder().encode(data).length>1000000)return Response.json({}, {status:413});
-    await kv.put(key,data,{expirationTtl:604800});
-    await mark('add',key);
+  if(b.op==='save' && Array.isArray(b.rows) || b.op==='register'){
+    const key=b.op==='register'?b.key:prefix+crypto.randomUUID();
+    if(typeof key!=='string'||!key.startsWith(prefix)||!/^[a-f0-9-]{36}$/.test(key.slice(prefix.length)))return Response.json({}, {status:400});
+    if(b.op==='save'){
+      const data=JSON.stringify(b.rows);
+      if(new TextEncoder().encode(data).length>1000000)return Response.json({}, {status:413});
+      await kv.put(key,data,{expirationTtl:604800});
+    }
+    // A lost response must not replace a live claim or create another KV value.
+    if(guard){
+      for(let attempt=0;attempt<2;attempt++){
+        try{if(await mark('add',key))break}catch{}
+        if(attempt===1)return Response.json({retry_marker:key},{status:503});
+      }
+    }
     if(Number.isSafeInteger(b.count) && b.count>0){
       const ids=Array.isArray(b.oldest)?b.oldest.filter(x=>/^\d{16}-[a-f0-9-]{36}(:\d+)?$/.test(x)):[];
       for(let i=0;i<Math.max(1,ids.length);i+=24){
@@ -46,8 +55,10 @@ export async function rescue(env,b,event){
     }
     return Response.json({ok:true});
   }
-  if(b.op==='rejected' && Number.isSafeInteger(b.count)){
-    await event(`Log rescue skipped ${b.count} invalid or disabled rows`);
+  if(['rejected','quarantine'].includes(b.op) && Number.isSafeInteger(b.count)){
+    const ids=Array.isArray(b.ids)?b.ids.filter(x=>typeof x==='string' && /^\d{16}-[a-f0-9-]{36}(:\d{1,6})?$/.test(x)).slice(0,24):[];
+    const what=b.op==='quarantine'?`Log journal quarantined ${b.count} unreadable records`:`Log rescue skipped ${b.count} invalid or disabled rows`;
+    await event(`${what}; log_ids: ${ids.join(', ')||'unavailable'}`);
     return Response.json({ok:true});
   }
   if(!/^[a-f0-9-]{36}$/.test(b.claim))return Response.json({}, {status:400});

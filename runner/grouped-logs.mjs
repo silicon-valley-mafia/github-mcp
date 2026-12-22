@@ -24,7 +24,7 @@ const urgent=e=>!['allow','note'].includes(e.decision) || e.err==='refused' || e
 
 // Each journal has one supervisor. A restart in the same run reopens the
 // directory. Never share credentials, append state or a ref across roles.
-export function groupedLogs({env=process.env,clients,live,commit,rateSample,root=dataDir(env),now=Date.now,alert=()=>{},log=console.log}){
+export function groupedLogs({env=process.env,clients,live,commit,rateSample,root=dataDir(env),now=Date.now,alert=()=>{},quarantine=()=>{},log=console.log}){
   const cfg=auditSettings(env),usage=usageSettings(env);
   let settings=logEnv(env),timer,legacy=!!env.AUDIT_FLUSH_MS && !env.LOG_FLUSH_SECONDS;
   let reset=0,restore;
@@ -84,12 +84,25 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
     fs.mkdirSync(dir,{recursive:true,mode:0o700});
     const st=fs.lstatSync(dir);
     if(!st.isDirectory() || (process.getuid && (st.uid!==process.getuid() || st.mode&0o077)))throw Error('Unsafe log journal');
+    const invalid=[];
     for(const name of fs.readdirSync(dir).sort()){
       if(!/^\d+-[\da-f-]+\.json$/.test(name))continue;
-      const row=JSON.parse(fs.readFileSync(path.join(dir,name),'utf8'));
-      if(row.id+'.json'!==name)throw Error('Invalid log record');
+      const source=path.join(dir,name),raw=fs.readFileSync(source,'utf8');
+      let row;
+      try{
+        row=JSON.parse(raw);
+        if(!row || row.id+'.json'!==name || !['audit','logs'].includes(row.role))throw Error('Invalid log record');
+      }catch{
+        fs.renameSync(source,source+'.quarantine-'+randomUUID());
+        invalid.push(name.slice(0,-5));
+        continue;
+      }
       seq=Math.max(seq,Number(name.split('-')[0]));
       remember(row);
+    }
+    if(invalid.length){
+      sync();stats.failures+=invalid.length;stats.last_error='Invalid log journal records quarantined';
+      Promise.resolve().then(()=>quarantine(invalid.length,invalid.slice(0,24))).catch(()=>log('Journal quarantine alert unavailable'));
     }
   }
   function enqueue(row){
@@ -310,7 +323,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
     return {rows:rows.sort((a,b)=>a.id.localeCompare(b.id)),count,oldest:oldest.sort()};
   }
   async function replay(rows,report=()=>{}){
-    const accepted=[],bad=[];
+    const accepted=[],bad=[],ids=[];
     function validate(row){
       if(!row || !/^\d{16}-[a-f0-9-]{36}$/.test(row.id) || !['logs','audit'].includes(row.role))throw Error('Invalid journal');
       if(row.role==='audit'){
@@ -328,7 +341,15 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
       row.size=Buffer.byteLength(JSON.stringify(row));
     }
     for(const row of rows){
-      try{validate(row)}catch{bad.push(row?.id);continue}
+      try{validate(row)}catch{
+        bad.push(row?.id);
+        if(/^\d{16}-[a-f0-9-]{36}$/.test(row?.id)){
+          if(Array.isArray(row.events) && row.events.length){
+            for(let i=0;i<row.events.length && ids.length<24;i++)ids.push(row.id+':'+i);
+          }else if(ids.length<24)ids.push(row.id);
+        }
+        continue;
+      }
       if(pending.has(row.id)){accepted.push(row.id);continue}
       if(row.target){
         const allowed=live?await live.resolve(row.role):{repo:row.role==='audit'?spec:env.LOG_KEEP_REPO};
@@ -336,7 +357,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
       }
       persist(row);remember(row);accepted.push(row.id);
     }
-    if(bad.length)await report(bad);
+    if(bad.length)await report(bad,ids);
     await flush();
     return accepted.every(id=>!pending.has(id));
   }

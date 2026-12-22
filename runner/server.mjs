@@ -613,6 +613,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (sink.warning) console.log(`audit log: ${sink.warning}`);
   const writer=groupedLogs({clients:{audit:auditGh,logs:logsGh},live:liveStorage,commit:commitChanges,
     alert:()=>rescue?.alert(),
+    quarantine:(count,ids)=>rescue?.quarantine(count,ids),
     env:{...process.env,AUDIT_LOG_REPO:sink.mode==='repo'?process.env.AUDIT_LOG_REPO:''},
     // #160 part 2b: last known calls left per token source, from GitHub's own reply headers
     rateSample: () => (pool.stats().sources || []).filter((s) => s.enabled && Number.isFinite(s.remaining))

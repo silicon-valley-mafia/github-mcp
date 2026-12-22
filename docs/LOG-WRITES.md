@@ -58,3 +58,9 @@ Open **Log writes** in classic Settings or **More → Server settings** in `/adm
 These process environment values are startup fallbacks. A saved admin snapshot takes precedence, including over `AUDIT_FLUSH_MS`, which otherwise applies when `LOG_FLUSH_SECONDS` is unset. `server_info.audit_log.settings` shows active values. The shared disk journal and immediate critical, security and emergency flushes cannot be disabled by these controls. Existing PC and file sink policies are separate.
 
 Refresh log numbers reads both registered hosted runners without waking them. **Flush now** requires a current admin session and logs the request before contacting the runners. An offline runner is not a confirmed flush. Pending records remain journaled for retry.
+
+### Recovery diagnostics
+
+If marker registration fails after the rescue KV put, the Worker retries the same marker once. A second failure returns HTTP 503 with the marker key. The outgoing runner retries registration only after 100, 250 and 500 ms within its remaining shutdown window. The payload is not written again, an existing claim is not reset, and the local journal stays intact. A persistent outage through the shutdown deadline is still a delivery risk.
+
+Skipped records are reported with up to 24 validated log IDs (including the audit event offset where available). On startup, malformed journal JSON and mismatched record identifiers are renamed in place with a `.quarantine-UUID` suffix and excluded from replay. The runner reports the count and up to 24 record IDs without including payloads or disk paths. Inspect quarantined files privately; valid records continue draining.
