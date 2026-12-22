@@ -28,8 +28,13 @@ function fixture(){
   const send=(path,init)=>worker.fetch(new Request(config.WORKER_URL+path,init),env,{waitUntil(){}});
   return {env,store,send};
 }
-test('ordinary health never discovers; require both credentials and unrestricted Actions runner',async()=>{
+test('ordinary health never discovers; require both credentials and unrestricted Actions runner',async t=>{
   const {env,store,send}=fixture();
+  const opens=[];
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    opens.push([url,init.method,init.redirect,init.headers['x-e2e-primary'],init.headers['x-e2e-run']]);
+    return Response.json({primary:true,run:'42'});
+  });
   const headers={...auth,'x-e2e-tunnel-key':env.E2E_TUNNEL_KEY,'x-e2e-discovery':'1'};
   const check=async h=>(await send('/health',{headers:h})).json();
   for(const field of ['authorization','x-e2e-tunnel-key','x-e2e-discovery','x-mcp-test']){
@@ -52,6 +57,7 @@ test('ordinary health never discovers; require both credentials and unrestricted
   const restricted=fixture();
   restricted.store.set('profiles',{seeded:true,connections:{[await keyId(env.MCP_KEY)]:{tier:'read-only'}}});
   assert.equal((await (await restricted.send('/health',{headers})).json()).available,false);
+  assert.deepEqual(opens,[[origin+'/e2e/open','POST','manual','1','42']]);
 });
 test('VPC discovery opens a side endpoint through the correct binding; client masks and uses only that endpoint',async()=>{
   const {env,store,send}=fixture();
@@ -145,6 +151,21 @@ function simulate(options={}){
   },(label,name)=>log.push(name?`${label}:${name}`:label),s=>masks.push(s));
   return {log,calls,masks,call:(name,args)=>route(config.WORKER_URL+'/mcp',params(name,args))};
 }
+test('DoH accepts 64 KiB and cancels an oversized streamed reply before parsing',async()=>{
+  for(const n of [65536,65537]){
+    let cancelled=false;
+    const reply=new Response(new ReadableStream({
+      start(c){
+        c.enqueue(Buffer.from('{"Status":0}'.padEnd(65536)));
+        if(n===65536)c.close();else c.enqueue(Buffer.from(' '));
+      },cancel(){cancelled=true}
+    }));
+    const direct=sideDns(async()=>reply,()=>assert.fail('no addresses'))(origin);
+    await assert.rejects(direct(origin+'/status',{}),n===65536?/No public answer/:/too large/);
+    assert.equal(cancelled,n>65536);
+  }
+});
+
 test('side DNS failure: DoH resolves only the masked name, then status and reads use verified HTTPS',async()=>{
   const paths=[],queries=[],notes=[],masks=[],ledger=[];
   const host=new URL(origin).hostname;
@@ -421,6 +442,22 @@ test('redirect and throttling fall back without reopening the listener',async()=
     assert.deepEqual(f.log,['worker','discovery','probe','tunnel:get_issue','fallback','worker','worker']);
   }
 });
+test('client queues excess side reads without dropping calls or changing checkpoints',async()=>{
+  let active=0,peak=0,total=0,discoveries=0;
+  const route=harness(config,async url=>{
+    if(url.endsWith('/health')){discoveries++;return Response.json({...registration,side:true})}
+    if(url.endsWith('/status'))return Response.json({run_id:'42'});
+    if(url.startsWith(origin)){
+      total++;peak=Math.max(peak,++active);
+      await new Promise(resolve=>setImmediate(resolve));
+      active--;
+    }
+    return Response.json({id:1,result:{content:[]}});
+  },()=>{});
+  await Promise.all(Array.from({length:111},()=>route(config.WORKER_URL+'/mcp',params('get_issue'))));
+  assert.deepEqual({peak,total,discoveries},{peak:24,total:110,discoveries:3});
+});
+
 test('concurrent reads cannot reserve past the 50-call emergency checkpoint',async()=>{
   const f=simulate({stopAfter:1});
   await Promise.all(Array.from({length:110},()=>f.call('get_issue')));

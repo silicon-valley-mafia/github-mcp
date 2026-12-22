@@ -20,7 +20,14 @@ export function sideDns(send,request) {
           await reply.body?.cancel();
           throw Error('Resolver unavailable');
         }
-        const data=await reply.json();
+        const parts=[];
+        let size=0;
+        for await(const part of reply.body){
+          size+=part.byteLength;
+          if(size>65536)throw Error('Resolver response too large');
+          parts.push(part);
+        }
+        const data=JSON.parse(Buffer.concat(parts,size).toString('utf8'));
         const records=data.Status===0 && Array.isArray(data.Answer)
           ? data.Answer.filter(a=>a.type===1 && a.name?.toLowerCase().replace(/\.$/,'')===host) : [];
         if(!records.length || records.some(a=>!isIPv4(a.data) || isPrivateIp(a.data)))

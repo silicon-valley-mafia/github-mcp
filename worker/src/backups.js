@@ -327,6 +327,7 @@ export async function restoreState(env, b, deps) {
       }
       data.restored_at = at;
       await policyTxn(env, "backup", data);
+      await deps.checkE2eSave?.(env,data,ids);
       const kept = Object.keys(data.connections).filter((id) => !ids.includes(id)).length;
       done.profiles = { connections: ids.length, presets, kept_not_in_backup: kept,
         ...(Object.keys(widened).length ? { widened } : {}),

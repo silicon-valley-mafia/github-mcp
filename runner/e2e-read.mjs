@@ -16,7 +16,7 @@ export function e2eRead(msg) {
 }
 
 const digest=value=>createHash('sha256').update(value).digest();
-export function withE2eReads(next,{key,runnerKey,runId,hasTool,exclusive=false}) {
+export function withE2eReads(next,{key,runnerKey,runId,hasTool,exclusive=false,blocked=()=>false}) {
   const enabled=!!key && !!runnerKey && key!==runnerKey && /^\d{1,20}$/.test(runId);
   const expected=digest(key||'');
   return async (req,res)=>{
@@ -30,7 +30,7 @@ export function withE2eReads(next,{key,runnerKey,runId,hasTool,exclusive=false})
        (exclusive && (req.headers.authorization!==undefined || req.headers['x-mcp-key']!==undefined)))
       return send(401,{error:'Unauthorized'});
     const refuse=()=>send(403,{error:'E2E tunnel permits marked read-only tool calls only'});
-    if(req.headers['x-mcp-test']!=='1' || req.headers['x-runner-key']!==undefined)return refuse();
+    if(blocked() || req.headers['x-mcp-test']!=='1' || req.headers['x-runner-key']!==undefined)return refuse();
     // Minimal readiness proof, never the administrative status payload.
     if(req.url==='/status' && req.method==='GET')return send(200,{run_id:String(runId)});
     if(req.url!=='/mcp' || req.method!=='POST')return refuse();
@@ -43,7 +43,7 @@ export function withE2eReads(next,{key,runnerKey,runId,hasTool,exclusive=false})
     }
     let msg;
     try {msg=JSON.parse(Buffer.concat(parts).toString())} catch {return refuse()}
-    if(!e2eRead(msg) || hasTool?.(msg.params.name)!==true)return refuse();
+    if(blocked() || !e2eRead(msg) || hasTool?.(msg.params.name)!==true)return refuse();
     // Rebuild only the authorized RPC. No caller-supplied policy, unwrap,
     // workflow, task, audit, token or code-guard header survives. The normal
     // internal handler still runs memory, queue and tool-level checks.
