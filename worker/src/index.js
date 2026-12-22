@@ -1665,15 +1665,16 @@ async function runnerSaverOn(env) {
   return saverOn(hints ? Object.assign(Object.create(env), hints) : env);
 }
 async function handleHealth(request, env, ctx) {
-  // Only an authenticated E2E job may discover a public Actions runner.
+  // Only an authenticated E2E job may discover an Actions read endpoint.
   // Never attach this information to ordinary health, client or poll replies.
   const summary=request.headers.get('x-e2e-summary')==='1';
   if (summary || request.headers.get('x-e2e-discovery') === '1') {
     const secret=String(env.E2E_TUNNEL_KEY||'');
-    const [valid,key,shared]=await Promise.all([
+    const [valid,key,shared,clientCollisions]=await Promise.all([
       safeEqual(request.headers.get('x-e2e-tunnel-key')||'',secret),
-      clientKeyMatch(request,env),safeEqual(secret,String(env.RUNNER_KEY||''))]);
-    if (!secret || shared || !valid || !key || await safeEqual(key,secret) || request.headers.get('x-mcp-test')!=='1')
+      clientKeyMatch(request,env),safeEqual(secret,String(env.RUNNER_KEY||'')),
+      Promise.all(clientKeys(env).map(k=>safeEqual(k,secret)))]);
+    if (!secret || shared || !valid || !key || clientCollisions.some(Boolean) || request.headers.get('x-mcp-test')!=='1')
       return json({available:false},401);
     if(summary){
       // Permit the final receipt after a stop; never return runner info here.
@@ -1704,8 +1705,22 @@ async function handleHealth(request, env, ctx) {
         ['allow_tools','deny_tools','repos','write_branches','deny_paths','api_rules'].some(k=>p[k].length))
       return json({available:false});
     const runner=await getRunner(env,true);
-    if (!runner || runner.transport==='vpc' || !TUNNEL_RE.test(runner.url) ||
-        !/^\d{1,20}$/.test(runner.run_id)) return json({available:false});
+    if (!runner || !/^\d{1,20}$/.test(runner.run_id)) return json({available:false});
+    if (runner.transport==='vpc') {
+      // Private control request only. Never persist the side origin or replace
+      // the registered VPC transport; an older runner simply means fallback.
+      try {
+        const run=String(runner.run_id);
+        const r=await runnerFetch(env,runner,'/e2e/open',{method:'POST',redirect:'manual',
+          signal:AbortSignal.timeout(35000),headers:{'x-runner-key':env.RUNNER_KEY,
+            'x-e2e-tunnel-key':secret,'x-e2e-run':run,'x-mcp-test':'1'}});
+        const data=r.ok && await r.json();
+        if (data?.run===run && typeof data.origin==='string' && TUNNEL_RE.test(data.origin))
+          return json({available:true,origin:data.origin,run,side:true});
+      } catch { /* discovery failure must not disturb production serving */ }
+      return json({available:false});
+    }
+    if (!TUNNEL_RE.test(runner.url)) return json({available:false});
     return json({available:true,origin:runner.url,run:String(runner.run_id)});
   }
   // run.sh only needs its own fresh registration and the saver hint. Do

@@ -25,7 +25,7 @@ function fixture(){
   const send=(path,init)=>worker.fetch(new Request(config.WORKER_URL+path,init),env,{waitUntil(){}});
   return {env,store,send};
 }
-test('ordinary health never discovers; require both credentials and unrestricted public Actions runner',async()=>{
+test('ordinary health never discovers; require both credentials and unrestricted Actions runner',async()=>{
   const {env,store,send}=fixture();
   const headers={...auth,'x-e2e-tunnel-key':env.E2E_TUNNEL_KEY,'x-e2e-discovery':'1'};
   const check=async h=>(await send('/health',{headers:h})).json();
@@ -49,6 +49,72 @@ test('ordinary health never discovers; require both credentials and unrestricted
   const restricted=fixture();
   restricted.store.set('profiles',{seeded:true,connections:{[await keyId(env.MCP_KEY)]:{tier:'read-only'}}});
   assert.equal((await (await restricted.send('/health',{headers})).json()).available,false);
+});
+test('VPC discovery opens a side endpoint through the correct binding; client masks and uses only that endpoint',async()=>{
+  const {env,store,send}=fixture();
+  const main={transport:'vpc',slot:'h',url:'vpc://h/42',run_id:'42',at:Date.now()};
+  store.set('runner',{...main});
+  const log=[],masks=[],paths=[],direct=[];
+  const ok=()=>Response.json({jsonrpc:'2.0',id:1,result:{content:[]}});
+  env.RUNNER_VPC_H={fetch:async(url,init)=>{
+    const path=new URL(url).pathname;
+    paths.push(path);
+    const h=new Headers(init.headers);
+    assert.equal(h.get('x-runner-key'),env.RUNNER_KEY);
+    if(path==='/mcp')return ok();
+    assert.equal(path,'/e2e/open');
+    assert.equal(init.method,'POST');
+    assert.equal(init.redirect,'manual');
+    assert.equal(h.get('x-e2e-run'),'42');
+    assert.equal(h.get('x-e2e-tunnel-key'),config.E2E_TUNNEL_KEY);
+    assert.equal(h.get('x-mcp-test'),'1');
+    assert.ok(!h.has('authorization'));
+    return Response.json({origin,run:'42'});
+  }};
+  const route=harness(config,async(url,init)=>{
+    if(url.startsWith(config.WORKER_URL))return send(new URL(url).pathname,init);
+    assert.deepEqual(masks,[origin,new URL(origin).hostname]);
+    assert.equal(new URL(url).origin,origin);
+    const h=new Headers(init.headers);
+    assert.ok(!h.has('x-runner-key')&&!h.has('authorization'));
+    assert.equal(h.get('x-e2e-tunnel-key'),config.E2E_TUNNEL_KEY);
+    direct.push(new URL(url).pathname);
+    if(direct.length===1)throw Error('DNS not ready');
+    return url.endsWith('/status')?Response.json({run_id:'42'}):ok();
+  },(k,n)=>log.push(n?`${k}:${n}`:k),v=>masks.push(v));
+  for(const n of ['get_issue','list_issues','get_me']){
+    const r=await route(config.WORKER_URL+'/mcp',params(n));
+    assert.equal(r.status,200);
+  }
+  assert.deepEqual(log,['worker','discovery','probe','probe','tunnel:list_issues','worker']);
+  assert.deepEqual(paths,['/mcp','/e2e/open','/mcp']);
+  assert.deepEqual(direct,['/status','/status','/mcp']);
+  assert.deepEqual(store.get('runner'),main);
+  assert.ok(!(await (await send('/health',{})).text()).includes(origin));
+});
+
+test('VPC control unavailable, wrong run or untrusted origin fails closed; no opens before policy checks',async()=>{
+  const {env,store,send}=fixture();
+  store.set('runner',{transport:'vpc',url:'vpc://default/42',run_id:'42',at:Date.now()});
+  const headers={...auth,'x-e2e-tunnel-key':env.E2E_TUNNEL_KEY,'x-e2e-discovery':'1'};
+  const check=async h=>(await send('/health',{headers:h})).json();
+  let count=0;
+  for(const response of [()=>{throw Error('offline')},()=>new Response(null,{status:503}),
+    ()=>Response.json({origin,run:'42'},{status:302,headers:{location:origin}}),
+    ()=>Response.json({origin,run:'41'}),()=>Response.json({origin:'https://invalid.invalid',run:'42'})]){
+    env.RUNNER_VPC={fetch(){count++;return response()}};
+    assert.deepEqual(await check(headers),{available:false});
+  }
+  assert.equal(count,5);
+  for(const field of ['authorization','x-e2e-tunnel-key','x-mcp-test']){
+    assert.equal((await check({...headers,[field]:'wrong'})).available,false);
+  }
+  env.MCP_KEY=config.MCP_KEY+','+env.E2E_TUNNEL_KEY;
+  assert.equal((await check(headers)).available,false);
+  env.MCP_KEY=config.MCP_KEY;
+  store.set('profiles',{seeded:true,paused:{ids:[]},connections:{}});
+  assert.equal((await check(headers)).available,false);
+  assert.equal(count,5);
 });
 test('real Worker lane translates a simulated queue refusal into a retry hint',async t=>{
   const {send}=fixture();
