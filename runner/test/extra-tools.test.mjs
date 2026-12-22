@@ -230,6 +230,22 @@ test("grep_repo: path_regex that lets no file through -> path_note (bug hunt 202
   assert.deepEqual([out.files_scanned, out.path_note], [1, undefined]);
 });
 
+test("C1 patch_text: retry resets the regex budget spent before a ref conflict", async t => {
+  const prev=process.env.REGEX_MAX_OUTPUT_BYTES;
+  t.after(()=>{if(prev===undefined)delete process.env.REGEX_MAX_OUTPUT_BYTES;else process.env.REGEX_MAX_OUTPUT_BYTES=prev});
+  process.env.REGEX_MAX_OUTPUT_BYTES="2";
+  const cap={},routes=commitRoutes(Buffer.from("a"),cap);
+  let updates=0;
+  routes[0][2]=()=>ok({object:{sha:(updates?"d":"a").repeat(40)}});
+  routes.find(([method])=>method==="PATCH")[2]=()=>++updates===1?ok({message:"Update is not a fast forward"},422):ok({});
+  const out=await makeExtraTools({gh:fakeGh(routes)}).patch_text({
+    owner:"me",repo:"r",path:"notes.md",branch:"main",message:"m",edits:[{regex:"a",new:"abc"}]
+  });
+  assert.equal(updates,2);
+  assert.equal(out.attempts,2);
+  assert.equal(cap.bytes.toString(),"abc");
+});
+
 test("patch_text: exact replacements in one commit; wrong count writes nothing", async () => {
   const cap = {};
   const file = Buffer.from("# Notes\r\nstatus: old\r\nend\r\n");

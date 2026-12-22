@@ -995,7 +995,6 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
       });
       if (total > MAX_PATCH_EDITS) throw new Error(`${total} edits in all; at most ${MAX_PATCH_EDITS} per call`);
       const originalBlobs = new Map();
-      const rx = regexBudget(), thread=regexRunner();
       let results = [];
       const pa = planArgs(a);
       const once = () => commitChanges(gh, {
@@ -1004,6 +1003,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
           await checkWriteTargets(gh, a.owner, a.repo, a.branch, targets.map((t) => t.path), head);
           results = [];
           const out = [];
+          const rx = regexBudget(), thread=regexRunner();
           for (const t of targets) {
             const at = multi ? `${t.path}: ` : "";
             let old;
