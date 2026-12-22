@@ -89,6 +89,14 @@ test("official merge_pull_request goes through the guard", async () => {
   assert.equal(await g("merge_pull_request", { owner: "me", repo: "r", pullNumber: 2 }), null);
 });
 
+test('S4 unrelated branch compares workflow tree against default',async()=>{
+  const gh=repo({...base(),bases:{}});
+  const check=c=>checkRefWorkflows(gh,'me','r','heads/orphan',h(c),null);
+  assert.equal(await check('b'),null);
+  assert.ok(!gh.calls.some(p=>p.includes('/compare/')));
+  assert.match(await check('c'),/would change .*not on main/);
+});
+
 test("ref moves: allowed for content already in the repo, refused for new workflow content", async () => {
   const gh = repo(base());
   assert.equal(await checkRefWorkflows(gh, "me", "r", "heads/x", h("b"), null), null, "same workflows as main");

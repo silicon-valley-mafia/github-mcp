@@ -11,7 +11,7 @@ import {effectOf} from '../../worker/src/profiles.js';
 const key='fixture-side', runnerKey='fixture-primary', runId='42';
 const origin='https://fixture-only.trycloudflare.com';
 const read={'x-mcp-test':'1','x-e2e-tunnel-key':key};
-const control={...read,'x-runner-key':runnerKey,'x-e2e-run':runId};
+const control={...read,'x-runner-key':runnerKey,'x-e2e-run':runId,'x-e2e-connection':'a'.repeat(16)};
 
 async function request(handler,headers,url='/mcp',name='get_issue',args={}) {
   const result={};
@@ -75,6 +75,8 @@ test('lazy, authenticated, run-bound, single flight; hard TTL closes only side r
   assert.equal(f.children.length,1);
   assert.equal(f.servers.length,1);
   assert.deepEqual(f.servers[0].bind,[0,'127.0.0.1']);
+  const {maxConnections,headersTimeout,requestTimeout}=f.servers[0];
+  assert.deepEqual([maxConnections,headersTimeout,requestTimeout],[32,10000,30000]);
   const {command,args,options}=f.children[0];
   assert.equal(command,'/usr/bin/setpriv');
   assert.deepEqual(args,['--pdeathsig','KILL','./bin/cloudflared','tunnel','--no-autoupdate',
@@ -127,11 +129,42 @@ test('three minutes idle: only successful reads and probes reset idle, never the
   assert.equal(f.timers.size,0);
 });
 
+test('one Stop fences both listeners; only a newer authenticated open restores primary',async t=>{
+  const f=fixture(),ready=f.open();
+  f.connect();await ready;
+  const primary=()=>request(f.side.primary,read);
+  assert.equal((await primary()).status,200);
+  const now=Date.parse('2026-12-22T02:00:00Z');
+  t.mock.method(Date,'now',()=>now);
+  const stamp=ms=>new Date(now+ms).toISOString();
+  for(const ms of [86400000,0]){
+    const r=await request(f.side.control,{'x-runner-key':runnerKey,'x-e2e-stop':stamp(ms)},'/e2e/close');
+    assert.equal(r.status,200);
+  }
+  assert.equal((await primary()).status,403);
+  assert.equal((await request(f.servers[0].handler,read)).status,403);
+  const h={...control,'x-e2e-primary':'1','x-e2e-policy':stamp(60001)};
+  assert.equal((await f.open({...h,'x-e2e-policy':stamp(60000)})).status,403);
+  assert.equal((await f.open({...h,'x-e2e-run':'99'})).status,403);
+  assert.equal((await primary()).status,403);
+  assert.deepEqual((await f.open(h)).data,{run:runId,primary:true});
+  assert.equal((await primary()).status,200);
+  assert.equal(f.children.length,1);
+});
+
+test('policy close cannot weaken a simultaneous emergency Stop',async()=>{
+  const f=fixture(),at=new Date().toISOString();
+  const h={'x-runner-key':runnerKey,'x-e2e-stop':at};
+  await request(f.side.control,h,'/e2e/close');
+  await request(f.side.control,{...h,'x-e2e-fence':'policy','x-e2e-connections':'a'.repeat(16)},'/e2e/close');
+  assert.equal((await f.open({...control,'x-e2e-policy':at,'x-e2e-primary':'1'})).status,403);
+});
+
 test('emergency close interrupts opening and serving, rejects stale opens; runner stop is permanent',async()=>{
   for(const serving of [false,true]){
     const f=fixture(),ready=f.open();
     if(serving){f.connect();await ready}
-    const at='2026-12-22T02:00:00Z';
+    const at=new Date().toISOString();
     const close=h=>request(f.side.control,h,'/e2e/close');
     assert.equal((await close({...read,'x-e2e-stop':at})).status,403);
     assert.ok(!f.servers[0].closed);
@@ -141,7 +174,7 @@ test('emergency close interrupts opening and serving, rejects stale opens; runne
     assert.equal(f.children[0].signal,'SIGKILL');
     assert.equal(f.timers.size,0);
     assert.equal((await f.open({...control,'x-e2e-policy':at})).status,403);
-    const resumed={...control,'x-e2e-policy':'2026-12-22T02:00:01Z'};
+    const resumed={...control,'x-e2e-policy':new Date(Date.parse(at)+1000).toISOString()};
     const next=f.open(resumed);
     f.connect();
     assert.equal((await next).status,200);

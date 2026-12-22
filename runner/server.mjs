@@ -134,7 +134,6 @@ import { makeTokenPool, isUserScoped, isRateLimited } from "./token-pool.mjs";
 import { makeExtraTokens } from "./extra-tokens.mjs";
 import { makeConnectApp, withConnect } from "./connect-app.mjs";
 import { effectOf } from "../worker/src/profiles.js";
-import {withE2eReads} from './e2e-read.mjs';
 import {createSideTunnel} from './e2e-side.mjs';
 import { workflowGuardStats, checkGhWorkflows } from "./workflow-guard.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
@@ -682,7 +681,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     ownerAllowed: (o) => String(process.env.ALLOWED_OWNERS || "").toLowerCase().split(",").filter(Boolean).includes(String(o).toLowerCase()),
     fetchBlob: (o, r, sha) => pool.fetch(`https://api.github.com/repos/${o}/${r}/git/blobs/${sha}`, { headers: { accept: "application/vnd.github.raw", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" } }) });
   const e2e={key:process.env.E2E_TUNNEL_KEY,runnerKey,runId:process.env.GITHUB_RUN_ID,hasTool:h.hasTool};
-  const ingress=withE2eReads(filed,e2e);
   const side=createSideTunnel(filed,{...e2e,keyOk});
   http.createServer((req, res) => {
     if(req.url==='/e2e/open' || req.url==='/e2e/close'){
@@ -690,7 +688,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       return;
     }
     if(req.headers['x-e2e-tunnel-key']!==undefined){
-      ingress(req,res).catch(()=>{try{res.writeHead(500);res.end()}catch{}});
+      side.primary(req,res).catch(()=>{try{res.writeHead(500);res.end()}catch{}});
       return;
     }
     if(req.method==='POST' && ['/storage/rotate','/storage/refresh'].includes(req.url)) {

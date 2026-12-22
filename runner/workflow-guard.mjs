@@ -120,7 +120,12 @@ export function checkRefWorkflows(gh, owner, repo, ref, sha, old, stats = workfl
     if (!def) throw new Error("no default branch");
     if(def===sha)return null;
     const matched = await matchingRefBase(def,
-      base => mergeBase(gh, owner, repo, base, sha),
+      async base => {
+        // The default tree already matched or differed before this fallback.
+        // An unrelated branch has no additional historical baseline.
+        try {return await mergeBase(gh,owner,repo,base,sha)}
+        catch(e){if(e instanceof Gone && !old && ref.startsWith('heads/'))return null;throw e}
+      },
       async base => await workflowsSig(gh, owner, repo, base) === target);
     if (matched) return null;
     return refused(stats, what, `that commit has workflow files that are not on ${old ? `refs/${ref} or ` : ""}${def}`);

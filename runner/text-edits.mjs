@@ -24,7 +24,7 @@ export const REGEX_TIME_MS = 2000;
 // Agent review G25 (2026-12-13): 200 edits x 2 s each could hold the runner for 400 s. All regex work of one
 // patch_text call (every edit, every file) now shares this budget; each regex still stops after REGEX_TIME_MS.
 export const REGEX_TOTAL_MS = 6000;
-export function regexBudget(ms = REGEX_TOTAL_MS) { return { left: ms }; }
+export function regexBudget(ms = REGEX_TOTAL_MS) { return { left: ms, cap: replaceLimit() }; }
 let budget = null; // set by applyEdits for the duration of one (synchronous) call
 const CTX = 2;
 const MAX_PLACES = 3;
@@ -333,6 +333,7 @@ function applyEditsInner(text, edits, eol) {
         left-=Buffer.byteLength(text);
         return [off,off+g[0].length,text];
       }));
+      budget.cap=Math.min(budget.cap??replaceLimit(),left); // shrinking cannot mint more credit
       s = r.text;
       report[i] = { edit: i + 1, kind: k, replaced: r.hits.length, ...nth, at: r.hits.slice(0, MAX_PLACES).map(([f, t]) => place(s, f, t)) };
       return;

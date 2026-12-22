@@ -995,6 +995,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
       });
       if (total > MAX_PATCH_EDITS) throw new Error(`${total} edits in all; at most ${MAX_PATCH_EDITS} per call`);
       const originalBlobs = new Map();
+      const rx = regexBudget(), thread=regexRunner();
       let results = [];
       const pa = planArgs(a);
       const once = () => commitChanges(gh, {
@@ -1003,7 +1004,6 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
           await checkWriteTargets(gh, a.owner, a.repo, a.branch, targets.map((t) => t.path), head);
           results = [];
           const out = [];
-          const rx = regexBudget(), thread=regexRunner();
           for (const t of targets) {
             const at = multi ? `${t.path}: ` : "";
             let old;
@@ -1019,7 +1019,7 @@ export function makeExtraTools({ gh, archiveOptions, resolveArchive=archiveTarge
             // text-edits.mjs: every edit kind, CRLF rules, place report and "closest line" hints (TODO #118)
             let r;
             const edit=t.edits.some(e=>e.regex!==undefined || e.ignore_whitespace)?thread.edits:applyEdits;
-            try { r = await edit(old.toString("utf8"), t.edits, eolOf(old), rx); } catch (e) { throw new Error(at + e.message); }
+            try { r = await edit(old.toString("utf8"), t.edits, eolOf(old), rx); } catch (e) { e.message=at+e.message; throw e; }
             const bytes = Buffer.from(r.text, "utf8");
             if (bytes.equals(old)) throw new Error(`${at}the edits change nothing; nothing written`);
             results.push({ path: t.path, edits: r.report, before: old.length });

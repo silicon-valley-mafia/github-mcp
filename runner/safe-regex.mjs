@@ -13,7 +13,7 @@ function execute({op,re,input,by,cap}){
   if(op==='filter')return input.map(p=>(!re.length || re.some(r=>r.test(p))) && !by.some(r=>r.test(p)));
   if(op==='edits'){
     const {text,edits,eol,budget}=input;
-    return {result:applyEdits(text,edits,eol,budget),left:budget.left};
+    return {result:applyEdits(text,edits,eol,budget),left:budget.left,cap:budget.cap};
   }
   if(op==='test')return re.test(input);
   if(op==='lines'){
@@ -51,40 +51,61 @@ if(workerData==='mcp-regex')parentPort.on('message',job=>{
 const idle=new Map(),waiting=[];
 let live=0;
 export const regexPoolStats=()=>({live,queued:waiting.length});
+function nextWaiter(){
+  while(waiting.length && waiting[0].end<=Date.now()){
+    const expired=waiting.shift();
+    clearTimeout(expired.timer);expired.reject(busy());
+  }
+  return waiting.shift();
+}
 function release(w){
-  const next=waiting.shift();
+  const next=nextWaiter();
   if(next)return next.resolve(w);
   idle.set(w,setTimeout(()=>{idle.delete(w);w.terminate()},250).unref());
   w.unref();
 }
-function acquire(){
+function busy(){
+  return Object.assign(Error('QUEUE_TIMEOUT (retryable): regex pool busy; retry in 1 s. Nothing was changed.\n{"retry_after_s":1}'),
+    {code:'QUEUE_TIMEOUT',retry_after_s:1}); // aggregator adds jitter via retryMeta
+}
+function acquire(end){
   return new Promise((resolve,reject)=>{
+    if(Date.now()>=end)return reject(busy());
     const w=idle.keys().next().value;
     if(w){
       clearTimeout(idle.get(w));idle.delete(w);w.ref();return resolve(w);
     }
-    if(live>=4){waiting.push({resolve,reject});return}
+    if(live>=4){
+      if(waiting.length>=64)return reject(busy());
+      const entry={end,resolve:w=>{clearTimeout(timer);resolve(w)},reject};
+      const timer=setTimeout(()=>{
+        const i=waiting.indexOf(entry);
+        if(i>=0){waiting.splice(i,1);reject(busy())}
+      },end-Date.now());
+      entry.timer=timer;
+      waiting.push(entry);
+      return;
+    }
     const worker=new Worker(new URL(import.meta.url),{workerData:'mcp-regex',execArgv:[],env:{}});
     live++;
     worker.once('exit',()=>{
       live--;
       clearTimeout(idle.get(worker));idle.delete(worker);
-      const next=waiting.shift();
-      if(next)acquire().then(next.resolve,next.reject);
+      const next=nextWaiter();
+      if(next){clearTimeout(next.timer);acquire(next.end).then(next.resolve,next.reject)}
     });
     resolve(worker);
   });
 }
 export function regexRunner(ms=budgetMs){
-  let end=Date.now()+ms,tail=Promise.resolve();
+  const end=Date.now()+ms;
+  let tail=Promise.resolve();
   function run(job){
     const task=tail.then(async()=>{
-      const start=Date.now();
-      const w=await acquire();
-      end+=Date.now()-start; // queue time is not matching time
+      const w=await acquire(end);
       return new Promise((resolve,reject)=>{
       const remaining=end-Date.now();
-      if(remaining<=0){release(w);return reject(Error(regexTimeoutMessage(ms)))}
+      if(remaining<=0){release(w);return reject(busy())}
       const timer=setTimeout(()=>fail(Error(regexTimeoutMessage(ms))),remaining);
       function clear(){
         clearTimeout(timer);
@@ -110,8 +131,9 @@ export function regexRunner(ms=budgetMs){
     lines:(re,input)=>run({op:'lines',re,input}),
     replace:(re,input,by)=>run({op:'replace',re,input:String(input),by:String(by),cap:replaceLimit()}),
     async edits(text,edits,eol,budget){
-      const {result,left}=await run({op:'edits',input:{text,edits,eol,budget:{...budget,cap:replaceLimit()}}});
+      const {result,left,cap}=await run({op:'edits',input:{text,edits,eol,budget}});
       budget.left=left;
+      budget.cap=cap;
       return result;
     }
   };

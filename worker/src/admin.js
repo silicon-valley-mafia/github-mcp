@@ -627,7 +627,7 @@ async function importPublication(data, expected, commit) {
 }
 
 // Workflow control: POST /admin/control with the runner key. { action: "enable", pass_hash, salt } | { action: "disable" }
-async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
+async function control(request, env, runnerKeyOk, clientKeys, onSettings, checkE2eSave) {
   if (!(await runnerKeyOk(request, env))) return j({ error: "unauthorized" }, 401);
   const b = await readBody(request);
   if (b.action === "disable") {
@@ -685,6 +685,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
     if (wider.length) result.widened = widened;
     data.imported_at = new Date().toISOString();
     const commit = await policyTxn(env, "import", data);
+    await checkE2eSave?.(env,data,ids);
     Object.assign(result, await importPublication(data, null, commit));
     const s = await env.STATE.get("admin", "json") || (wider.length ? { enabled: false, sessions: [], log: [] } : null);
     if (s) {
@@ -713,7 +714,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings) {
   if (b.action === "restore_state") {
     // Owner request 2026-12-11: a backup read from the private config repo by profiles-backups.yml (backups.js).
     const r = await restoreState(env, b, { applySettings: (e, v, src) => applySettings(e, v, src, onSettings), setRepoVariable,
-      settingRules: SETTING_RULES, clientKeys });
+      settingRules: SETTING_RULES, clientKeys, checkE2eSave });
     if (r.error) return j({ error: r.error }, r.status || 400);
     if (r.dry_run) return j(r); // G15b preview: nothing changed, no snapshot
     const s = await env.STATE.get("admin", "json");
@@ -781,13 +782,23 @@ export async function handleAdmin(request, env, path, deps) {
     const notice={};
     const scope=Object.create(env);
     scope[profileNotice]=notice;
-    const response=await dispatchAdmin(request,scope,path,deps);
+    let closeFailed=false,priorWarning;
+    const response=await dispatchAdmin(request,scope,path,{...deps,async checkE2eSave(...args){
+      try { await deps.checkE2eSave?.(...args); }
+      catch {
+        // Join the existing single-put event path, not a second admin write.
+        closeFailed=true;
+        priorWarning=notice.warning;
+        notice.warning=[priorWarning,'E2E policy saved; listener close not confirmed.'].filter(Boolean).join(' ');
+      }
+    }});
     if(notice.warning && !notice.logged){
       // Some routes (for example first-read seeding) have no admin put.
       const events={};
       logEvent(events,notice.warning);
       queueEvents(scope,events);
     }
+    if(closeFailed)notice.warning=priorWarning;
     if(!notice.warning || !response.headers.get('content-type')?.includes('application/json'))return response;
     const body=await response.json();
     body.warning=body.warning && body.warning!==notice.warning ? `${body.warning}; ${notice.warning}` : notice.warning;
@@ -864,7 +875,7 @@ const originRefusal = () => j({error:'cross-origin admin request refused'},403);
 async function handleAdminLocked(request, env, path, deps) {
   const { safeEqual, clientKeys, runnerKeyOk } = deps;
   if (!env.STATE) return notFound();
-  if (path === "/admin/control" && request.method === "POST") return foreignAdminWrite(request) ? originRefusal() : control(request, env, runnerKeyOk, clientKeys, deps.onSettings);
+  if (path === "/admin/control" && request.method === "POST") return foreignAdminWrite(request) ? originRefusal() : control(request, env, runnerKeyOk, clientKeys, deps.onSettings, deps.checkE2eSave);
 
   // gaAA01 S2: a lock-free save still checks the login against the FRESH admin doc (a logout / page off seen at once)
   // B6: so does reading the event files (a GET that uses a GitHub credential): ONE read of the newest admin doc
@@ -1314,6 +1325,7 @@ async function handleAdminLocked(request, env, path, deps) {
       if (b.restore) pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: "before restore", stored: wasStored });
       logEvent(s, b.restore ? `connection ${b.id} restored from ${r.restored.from}: tier=${data.connections[b.id].tier}` : `connection ${b.id}: restore offer dismissed`);
       await policyTxn(env, "reconnect", data);
+      if(b.restore)await deps.checkE2eSave?.(env,data,[b.id]);
       await saveState(env, s);
       const snapshot = b.restore ? await requestSnapshot(env, "admin page: permissions restored") : "unchanged";
       return j({ ok: true, profile: data.connections[b.id], snapshot });
@@ -1351,6 +1363,7 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: b.reset ? "before reset" : b.from_history ? `before loading the version of ${String(b.from_history).slice(0, 24)}` : "before save", stored: wasStored });
     await policyTxn(env, "connection", data);
+    await deps.checkE2eSave?.(env,data,[b.id]);
     if (b.reset) noteLifecycle(env, { kind: "reset", id: b.id, live: !!data.connections[b.id], at: data.updated_at }); // 3d: committed reset, at the document's own version
     // An OAuth sign-in gets its new idle limit at once (not only at its next token refresh).
     let idle = null;
@@ -1415,6 +1428,7 @@ async function handleAdminLocked(request, env, path, deps) {
       data.connections[b.id] = normalizeProfile({ ...before, full_app: pol }, before.tier);
       pushHistory(data, b.id, before, profileFor(data, b.id, env), { reason: "before App commands change", stored: wasStored });
       await policyTxn(env, "app", data);
+      await deps.checkE2eSave?.(env,data,[b.id]);
       logEvent(s, `connection ${b.id}: App commands ${policyText(pol)}`);
       await saveState(env, s);
       const snapshot = await requestSnapshot(env, "admin page: App commands policy");

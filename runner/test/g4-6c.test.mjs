@@ -14,8 +14,8 @@ import {glob as workerGlob,checkCall,normalizeProfile,parseApiCall,parseGhCall} 
 import {ensureUploads} from '../paths.mjs';
 import {makeRunCommand} from '../run-command.mjs';
 import {regexRunner,REGEX_BUDGET_MS,regexPoolStats} from '../safe-regex.mjs';
-import {makeOfficialWriteGuard} from '../aggregator.mjs';
-import {applyEdits} from '../text-edits.mjs';
+import {makeOfficialWriteGuard,createHandler} from '../aggregator.mjs';
+import {applyEdits,regexBudget} from '../text-edits.mjs';
 
 const repo={owner:'me',repo:'r'},head='a'.repeat(40);
 const tmp=t=>{
@@ -160,4 +160,30 @@ test('S6c-10 exact byte limit and projected substitution checks',async t=>{
   await assert.rejects(rx.replace(/a/g,'aaaaa','é'),/output limit/);
   assert.equal(applyEdits('abcdef',[{regex:'a',new:'X'}],'\n').text,'Xbcdef');
   assert.throws(()=>applyEdits('aaaaa',[{regex:'a',new:'$&$&',count:0}],'\n'),/output limit/);
+});
+
+test('S1 regex growth is shared across edits and worker files',async()=>{
+  const b={...regexBudget(),cap:4},rx=regexRunner();
+  const edit={regex:'a',new:'abb'};
+  assert.equal((await rx.edits('a',[edit,edit],'\n',b)).text,'abbbb');
+  assert.equal(b.cap,0);
+  await assert.rejects(rx.edits('a',[edit],'\n',b),/output limit/);
+});
+
+test('S3 pool caps at 64 and expired waiters get jittered MCP retries',async()=>{
+  const held=Array.from({length:4},()=>regexRunner(400).test(/(a+)+$/,'a'.repeat(60)+'!'));
+  const drained=Promise.allSettled(held);
+  const handler=createHandler({runnerKey:'fixture',tools:{write_binary:()=>regexRunner(50).test(/x/,'x')}});
+  const req={method:'POST',url:'/mcp',headers:{'x-runner-key':'fixture'},
+    async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify({id:1,method:'tools/call',params:{name:'write_binary',arguments:{}}}))}};
+  let result;
+  await handler.http(req,{writeHead(){},end(body){result=JSON.parse(body).result}});
+  assert.equal(result._meta.retry_after_s,1);
+  assert.ok(result._meta.retry_after_ms>=800 && result._meta.retry_after_ms<=1200);
+  assert.equal(regexPoolStats().queued,0);
+  const queued=Array.from({length:64},()=>regexRunner().test(/x/,'x'));
+  await assert.rejects(regexRunner().test(/x/,'x'),{code:'QUEUE_TIMEOUT'});
+  assert.equal(regexPoolStats().queued,64);
+  await drained;
+  assert.ok((await Promise.all(queued)).every(Boolean));
 });

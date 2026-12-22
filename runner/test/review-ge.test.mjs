@@ -62,5 +62,5 @@ test("G25 patch_text: one regex time budget per call; an exhausted budget refuse
   assert.throws(() => applyEdits("a".repeat(28) + "!", [slow], "\n", s), /ran out of its 6 s of regex time|took longer/);
   assert.ok(s.left <= 0, "the slow edit used the budget up");
   const src = fs.readFileSync(new URL("../extra-tools.mjs", import.meta.url), "utf8");
-  assert.match(src, /const rx = regexBudget\(\), thread=regexRunner\(\);\s*for \(const t of targets\)[\s\S]{0,1200}\?thread\.edits:applyEdits;\s*try \{ r = await edit\(old\.toString\("utf8"\), t\.edits, eolOf\(old\), rx\)/);
+  assert.match(src, /const rx = regexBudget\(\), thread=regexRunner\(\);[\s\S]{0,150}const once = [\s\S]{0,500}for \(const t of targets\)[\s\S]{0,1200}\?thread\.edits:applyEdits;\s*try \{ r = await edit\(old\.toString\("utf8"\), t\.edits, eolOf\(old\), rx\)/);
 });

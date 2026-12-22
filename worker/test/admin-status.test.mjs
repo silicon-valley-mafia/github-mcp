@@ -176,6 +176,98 @@ test("hand-over: GitHub refusing the start is reported (no rate-limit mark)", as
   assert.equal((await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie })).r.status, 200, "a failed start does not block the next try");
 });
 
+test('Quick runner receives Stop and every restricting client profile save',async t=>{
+  const env=setup(),cookie=await loggedIn(env),seen=[],id=await keyId(KEY);
+  env.E2E_TUNNEL_KEY='fixture-e2e';
+  const url='https://fixture-only.trycloudflare.com';
+  reg(env,{url});
+  t.mock.method(globalThis,'fetch',async(target,init)=>{
+    seen.push([target,init.method,init.redirect,init.headers['x-runner-key']===RUNNER_KEY,
+      init.headers['x-e2e-stop']===JSON.parse(env.STATE.m.get('profiles')).updated_at]);
+    return new Response(null,{status:204});
+  });
+  const save=async profile=>assert.equal((await call(env,'/admin/api/connection',
+    {cookie,body:{id,profile:{tier:'full',...profile}}})).r.status,200);
+  for(const change of [{enabled:false},{repos:['o/r']},{expires_at:'2030-01-01T00:00:00Z'}]){
+    const before=seen.length;
+    await save({});
+    assert.equal(seen.length,before);
+    await save(change);
+    assert.equal(seen.length,before+1);
+  }
+  assert.equal((await call(env,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}})).r.status,200);
+  assert.deepEqual(seen,Array(4).fill([url+'/e2e/close','POST','manual',true,true]));
+});
+
+async function sideFixture(){
+  const {createSideTunnel}=await import('../../runner/e2e-side.mjs');
+  const {EventEmitter}=await import('node:events');
+  const {PassThrough}=await import('node:stream');
+  const env=setup(),cookie=await loggedIn(env),servers=[],requests=[];
+  env.E2E_TUNNEL_KEY='fixture-e2e';
+  reg(env,{transport:'vpc',slot:'',url:'vpc://default/7'});
+  const side=createSideTunnel((req,res)=>res.writeHead(200).end(),{
+    key:env.E2E_TUNNEL_KEY,runnerKey:RUNNER_KEY,runId:'7',hasTool:()=>true,
+    keyOk:req=>req.headers['x-runner-key']===RUNNER_KEY
+  },{
+    clock:{setTimeout(){},clearTimeout(){}},
+    listen:handler=>{
+      const s=Object.assign(new EventEmitter(),{handler,listen(p,h,cb){cb()},address:()=>({port:1234}),
+        close(){this.closed=true},closeAllConnections(){}});
+      servers.push(s);return s;
+    },
+    spawnProcess(){
+      const stderr=new PassThrough();
+      queueMicrotask(()=>stderr.write('https://fixture-only.trycloudflare.com | Registered tunnel connection'));
+      return Object.assign(new EventEmitter(),{stderr,kill(){}});
+    }
+  });
+  env.RUNNER_VPC={async fetch(url,init){
+    requests.push(init.headers);
+    let response;
+    await side.control({...init,url:new URL(url).pathname},{
+      writeHead(status){this.status=status},end(body){response=new Response(body,{status:this.status})}
+    });
+    return response;
+  }};
+  const discover=async key=>(await call(env,'/health',{method:'GET',headers:{
+    authorization:`Bearer ${key}`,'x-e2e-tunnel-key':env.E2E_TUNNEL_KEY,'x-mcp-test':'1','x-e2e-discovery':'1'}})).d;
+  const restrict=async key=>call(env,'/admin/api/connection',{cookie,body:{id:await keyId(key),profile:{tier:'read-only'}}});
+  return {env,servers,requests,discover,restrict};
+}
+
+test('VPC: restricting A closes A; unrestricted B opens at the same policy time',async()=>{
+  const f=await sideFixture();
+  assert.equal((await f.discover(KEY)).available,true);
+  assert.equal((await f.restrict(KEY)).r.status,200);
+  assert.equal(f.servers[0].closed,true);
+  assert.equal((await f.discover(KEY)).available,false);
+  assert.equal((await f.discover(KEY2)).available,true);
+  assert.equal(f.requests[1]['x-e2e-fence'],'policy');
+  assert.equal(f.requests[1]['x-e2e-stop'],f.requests[2]['x-e2e-policy']);
+  assert.equal(f.requests[2]['x-e2e-connection'],await keyId(KEY2));
+  assert.equal(f.servers.length,2);
+});
+
+test('VPC: restricting C leaves the same B session running',async()=>{
+  const f=await sideFixture();
+  assert.equal((await f.discover(KEY2)).available,true);
+  assert.equal((await f.restrict(KEY3)).r.status,200);
+  assert.equal(f.requests[1]['x-e2e-connections'],await keyId(KEY3));
+  assert.equal((await f.discover(KEY2)).available,true);
+  assert.equal(f.servers.length,1);
+  assert.ok(!f.servers[0].closed);
+});
+
+test('VPC: failed policy close logs a fixed admin event without failing the save',async()=>{
+  const f=await sideFixture();
+  f.env.RUNNER_VPC.fetch=async()=>{throw Error('private-detail')};
+  assert.equal((await f.restrict(KEY)).r.status,200);
+  const log=JSON.parse(f.env.STATE.m.get('admin')).log;
+  assert.ok(log.some(e=>e.what==='E2E policy saved; listener close not confirmed.'));
+  assert.doesNotMatch(JSON.stringify(log),/private-detail/);
+});
+
 test('confirmed emergency Stop closes both private side slots even during handover',async()=>{
   const env=setup(),cookie=await loggedIn(env),seen=[];
   const binding=slot=>({async fetch(url,init){
