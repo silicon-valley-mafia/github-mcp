@@ -27,6 +27,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 
 | You want to | Read |
 |---|---|
+| **respond to an incident or stop an agent** | **[First 5 minutes](docs/INCIDENT.md)** · [Operator runbooks](docs/runbooks/README.md) |
 | **clone, set up and run - pick a way (local / self-hosted / hosted) and a level (just run it / recommended / full customisation)** | **[docs/QUICKSTART.md](docs/QUICKSTART.md)** |
 | run your own copy (about 20 minutes, no command line) | [docs/SETUP.md](docs/SETUP.md), then [docs/OWNER-SETUP.md](docs/OWNER-SETUP.md) for the optional extras |
 | connect a client and use the tools | [docs/USAGE.md](docs/USAGE.md) |

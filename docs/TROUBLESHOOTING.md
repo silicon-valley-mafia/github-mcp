@@ -1,5 +1,7 @@
 # Troubleshooting
 
+**Active incident? Start with [the first 5 minutes](INCIDENT.md), then use the [operator runbooks](runbooks/README.md).**
+
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
 What this file is for: a symptom -> cause -> fix list for the hosted server (Worker + Actions runner) and local mode.
@@ -58,6 +60,8 @@ Only with the variable `OAUTH=on` ([AUTH.md](AUTH.md#chat-apps-oauth-sign-in-oau
 | The app asks to sign in again | refresh token unused for the connection's idle limit (30 days unless changed); the connection was switched off or revoked; `OAUTH` was turned off; `RUNNER_KEY` changed | Sign in again (approve with the master password). To stop it happening for an app you use rarely: admin page → its `OAuth: <app>` row → *sign-in idle limit* → more days, or **off**. |
 
 ## Waking up
+
+For a silent runner, failed start, or overlapping runs, follow the [runner decision list](runbooks/runner.md#runner-stuck) before cancelling anything.
 
 | Symptom | Cause | Fix |
 |---|---|---|

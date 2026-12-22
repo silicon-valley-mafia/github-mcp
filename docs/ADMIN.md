@@ -1,5 +1,7 @@
 # Admin page guide
 
+**Active incident? Start with [the first 5 minutes](INCIDENT.md), then use the [operator runbooks](runbooks/README.md).**
+
 ## Default admin page
 
 `ADMIN_UI` starts at `classic`. To preview without changing anyone's bookmarks, choose **Try the new admin page**. To opt in, choose **Make new the default**, review the change, then **Save default**. You can also choose `new` or `classic` on classic Server or new **More → Server settings** and select **Review default**. Cancel leaves the setting unchanged.
@@ -63,7 +65,7 @@ Each connection shows its level (0 = off, 1–5 = maximum risk), exceptions and 
 **Device sign-in**: enable it for the intended App, select Sign in a user, open GitHub as that user and enter the temporary code. The page checks automatically at the requested interval (minimum 5 seconds). Cancel stops local polling; the code expires on its own. Removing a signed-in user stops App commands acting as that user. A saved client secret enables renewal; saving a blank value removes it. No existing OAuth connection needs to sign in again.
 **Home** reads `/admin/api/home` once, with no GitHub or analytics requests. Runner shows registration, not a live probe. Select a tile or a Needs you action to open classic. Recent changes shows the latest 10 admin events. Checks shows results cached by this Worker isolate from classic checks, not a new run. Refresh and Retry reread Home without polling. Cloudflare shows UTC usage, limits, percentages, projected midnight totals and saver state. The existing cron diagnostics write now carries today's counters. Until a sample arrives, missing is not zero. Check **Edit quota settings** or wait for cron. `/admin/api/quota` reads this snapshot; `/admin/next-data/quota` remains the older memory-only view.
 
-**Stop** opens one sheet. Cancel or Escape closes it. By default Stop now switches off enabled agents only. Save scope to include switching off App commands and/or locking workflows and guarded code. Stop now also saves changed options. Stop again catches newly enabled agents without losing the original list. Resume ends the stop and turns on only the ticked remembered agents; clear every tick to leave all off. Restore App commands and code access separately if needed. Classic Resume still requests all remembered agents. Calls already running continue; allow about 60 seconds for KV propagation. On an unknown outcome, check Home and App commands before repeating: the App switch is a separate write. API clients can add `again:true` to a confirmed Stop, or `ids` (an array) to Resume. `/admin/api/stop-scope` accepts boolean `commands` and `code`.
+**Stop:** See [Emergency stop](#emergency-stop) for scope, timing and recovery.
 
 **Session** shows time remaining. Edit session length and Save length to change the default 60 minutes (5–480 whole minutes) for future logins and renewals. Stay logged in renews from now, never beyond admin auto-off. Log out ends this login on both pages; Log out everywhere ends all admin logins, not MCP or OAuth sessions. `/admin/api/session` supports GET and POST actions `length`, `stay` and `everywhere`.
 
@@ -76,8 +78,6 @@ Each connection shows its level (0 = off, 1–5 = maximum risk), exceptions and 
 
 The authenticated `/admin/next-data/agent-review` reads defaults (GET) or previews one change (POST). It does not save. All writes still use `POST /admin/api/connection` with the original profile and page build.
 The unlisted `/admin/next/more/components` gallery shows example inputs, chips, a review sheet, and Undo. Gallery interactions are local demos and never change server settings.
-
-> Last reviewed: 2026-12-12 (full re-check against the live system).
 
 This file explains the admin web page (`/admin`) of the Worker (0.42.0): what each section shows, what each button
 does, and the JSON API behind it.
@@ -94,11 +94,16 @@ The admin page is the owner's control panel for this server. It covers:
 This guide covers every section and the common tasks. Setup details (secrets, variables) are in
 [OWNER-SETUP.md](OWNER-SETUP.md). The permission rules themselves are in [PERMISSIONS.md](PERMISSIONS.md).
 
-Contents: [Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Status](#status) · [Usage](#usage) ·
+Contents: [Default admin page](#default-admin-page) · [New admin page](#new-admin-page-adminnext-in-progress) ·
+[Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Rule sources](#rule-sources-preview) · [Status](#status) ·
+[Emergency stop](#emergency-stop) · [Timed access](#timed-access) · [Usage](#usage) ·
 [Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Other accounts via the App](#other-accounts-via-the-app) · [Backups and restore](#backups-and-restore) · [Tools listed directly](#tools-listed-directly) ·
 [Runner settings](#runner-settings) · [Auto-off timer](#auto-off-timer) · [Login mode](#login-mode) ·
 [Recent admin events](#recent-admin-events) · [Common tasks](#common-tasks) · [For an AI agent](#for-an-ai-agent-api) ·
-[Limits and safety](#limits-and-safety) · [Problems](#problems)
+[App commands](#app-commands-full_app) · [Pages](#pages) · [Repos](#repos) ·
+[PC fallback](#pc-actions-fallback) · [PC inbox](#pc-inbox-preview) ·
+[Limits and safety](#limits-and-safety) · [Browser checks](#checking-the-page-in-a-real-browser-maintainers) ·
+[Problems](#problems) · [Config import](#config-import-and-emergency-stop) · [Policy store](#policy-store)
 
 ## Turning it on and off
 
@@ -122,9 +127,9 @@ Each ON run makes a new passcode and ends every open admin session.
 - Refusals do not rewrite the admin KV document. Without an AuthGuard binding, counters and trust are local to the Worker instance and reset on restart. If a configured guard cannot answer a lock check, sign-in fails closed.
 - Send a JSON object for admin POSTs, including `{}` for actions without parameters. The maximum is 2,000,000 bytes. Oversized bodies return HTTP 413; malformed JSON or a non-object returns HTTP 400. Neither is treated as an empty save.
 - Admin writes reject a supplied `Origin` other than the Worker origin or a supplied `Sec-Fetch-Site` other than `same-origin` or `none`. The admin interface does not allow cross-origin access. Its forms can submit only to the same origin. GitHub App creation uses a separate authenticated manifest-only page with no password fields and a single-use, 60-second handoff in this tab’s session storage.
-- A session lasts 60 minutes. After that, log in again. The passcode stays the same while the page stays on.
+- A session defaults to 60 minutes (5–480 whole minutes, capped by admin auto-off). After expiry, log in again. The passcode stays the same while the page stays on.
 - **Log out** ends the session at once.
-- The page has two tabs: **Settings** (`/admin`) and **Usage statistics** (`/admin/usage`). One login covers both.
+- One login covers all classic routes and `/admin/next`. Use the navigation to switch pages.
 - The page never shows a client key, a token, the runner address or a secret.
 
 ## Rule sources (preview)
@@ -186,14 +191,26 @@ concurrency slot.
 - Results load once when the page opens; **Refresh results** loads them again (a run takes a few minutes).
 - Uses `MCP_GH_PAT` (Actions read and write on this repo), like the hand-over.
 
-**Emergency stop.** This switches **every enabled connection off** in one step (one storage write) and remembers which
-ones it switched off. **Resume** switches exactly those back on; connections that were already off stay off. Use it
-when an agent misbehaves and you are not sure which key it uses.
-- The Stop scope saved on the new page also applies to the classic Emergency stop button.
-- A confirmed Emergency stop or connection disable applies immediately in the saving Worker isolate and within **5 seconds** in other isolates while AuthGuard responds. Calls already dispatched are not cancelled. If AuthGuard fails or does not answer within 1.5 seconds at refresh, the Worker reads KV for that call only. It never serves the stale cache or caches the fallback. KV propagation can delay a stop beyond 5 seconds during an outage. If KV is behind a known revision or the profile cannot be validated, the Worker returns HTTP 503 with “retry shortly”.
-- OAuth sign-ins are covered the same way: their calls are refused while they are stopped.
-- A new `MCP_KEY` with no profile cannot use `DEFAULT_TIER` during a stop. The Worker checks KV again for an unknown connection before applying any default.
-- If you tick **on** for a stopped connection's row and Save, that connection is switched on again early.
+## Emergency stop
+
+| Action | Classic | `/admin/next` |
+|---|---|---|
+| Stop by default | **Emergency stop** switches off enabled agent connections and remembers them. | **Home → Stop → Stop now** does the same. |
+| Include App commands or code | Honors the saved scope. | Review the scope for App commands and locking workflows and guarded code; Stop now saves changed options. **Stop again** catches newly enabled agents without losing the original list. |
+| Resume | Restores all remembered connections. | Restores only ticked connections. Clearing all ticks ends Stop without enabling any. |
+
+**Default Stop leaves the server-wide App commands switch and code lock unchanged.** Restore those separately when safe. App commands are disabled in a separate write: if the reply is lost or partial, verify agent state and the App switch before retrying. Stop also closes active E2E side listeners on a best-effort basis.
+
+An agent Stop takes effect immediately in the saving Worker isolate and within 5 seconds in other isolates when AuthGuard confirms the save; if the save is unconfirmed an old proof can survive for up to 120 seconds, KV fallback depends on propagation, and calls already dispatched are not cancelled.
+
+OAuth connections are covered. Unknown connections cannot fall back to the default tier while Stop is active. A deliberate per-connection enable can turn one back on early. Confirmed API Stop accepts `again:true`; Resume optionally accepts an `ids` array. `/admin/api/stop-scope` accepts boolean `commands` and `code`. If the page is off, use the [incident playbook](INCIDENT.md).
+
+## Timed access
+
+- **Live today:** a connection's profile expiry stops new calls when the expiry is reached. Use **Agents → Timed** in `/admin/next` to see future profile expiries; this is not a list of temporary elevations. Renew the profile only after review.
+- **Shadow only:** the timed model can seed and compare classic state and manage experimental shadow grants; none of those grants can authorize a real call. `TIMED_SHADOW_MIRROR=on` enables the mirror when the binding exists. `TIMED_SHADOW_RECONCILE_BATCH` controls the reconciliation window; `TIMED_SHADOW_SAMPLE` opts into comparisons (off when unset, capped at 1%), optionally limited by a `TIMED_SHADOW_COHORT` of up to 200 connection IDs.
+- **Inspect:** use the authenticated timed-shadow status and [reconciliation troubleshooting](TROUBLESHOOTING.md#shadow-reconciliation-health). Review gaps, refusals and lag before trusting comparisons. `TIMED_HISTORY_DAYS` and `TIMED_FINGERPRINT_KEY` are covered under [Policy store](#policy-store).
+- **Stop and restore:** a mirrored Stop ends the affected shadow grants with `emergency_stop`; Resume does not recreate them. A missed mirror can leave shadow state behind until reconciliation. Verify live state using the classic profile and Stop marker, not the shadow status alone.
 
 ## Usage
 
@@ -601,9 +618,8 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
 - **Warnings**: a save that WIDENS a connection's App commands (switched on, risk raised, deny removed, allow list
   widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
   warning. Narrowing saves without a question.
-- **Switch off now** always works, even if the chosen App was removed from the GitHub Apps page. Like the emergency
-  stop and every other setting here, it reaches every Cloudflare location within about 60 s (KV); a call in that
-  window may still run. (An instant, strongly consistent store for all switches is a separate, server-wide item.)
+- **Switch off now** is available even if the chosen App was removed from the GitHub Apps page. This separate
+  KV-backed App switch depends on propagation; verify it independently of the agent Stop.
 - **Signed-in users** (GitHub Apps page): commands that act as a user need a user's own sign-in to the App. **Off by
   default** per App (tick **user sign-in on**, confirmed): while off nobody can sign in, and existing sign-ins are kept
   but neither used nor renewed (**Remove** deletes them). Your own account's user commands already work through your
@@ -988,7 +1004,7 @@ A runner reads these at start: press **Hand over now** after a save to use the n
 
 ## Limits and safety
 
-- The Cloudflare free plan allows about 1,000 storage writes a day.
+- The Cloudflare Free plan allows 1,000 KV writes, 1,000 deletes and 1,000 lists per UTC day, counted separately. See the [quota runbook](runbooks/platform.md#cloudflare-quota-reached).
   - Reading the page and the Status panel writes nothing.
   - Each save, stop, resume or token change is one or two writes.
   - Do not script hundreds of saves.
@@ -1018,10 +1034,10 @@ Run it after changing the page script or its HTML. The page's Content-Security-P
 |---|---|---|
 | `/admin` answers 404 | The page is off, or the timer ran out. | Run "admin: turn admin page ON". |
 | "too many failed logins" | 5 failures at this address or 50 overall in 15 minutes. | Respect the retry time for a locked address. During a global lock, use a recently trusted, unlocked address or wait for the remaining window. |
-| The page shows the login again | The session ended (60 min) or a new ON run happened. | Log in again. |
+| The page shows the login again | The session expired (default 60 minutes, configurable 5–480 and capped by auto-off) or another ON run ended it. | Log in again. |
 | Hand-over: "GitHub answered 403/404" | `MCP_GH_PAT` lacks Actions write, or `GH_REPO` is wrong. | Fix the token permission. Meanwhile, run the hand-over by hand; the error shows the command. |
 | Hand-over: "one per 10 minutes" | One was started recently. | Wait. Check the Actions tab for the new run. |
-| A save is not in effect yet | KV propagation. | Wait up to about 60 s. |
+| A save is not in effect yet | KV propagation or an unconfirmed guard write. | Check the save warning and reread. For urgent restrictions follow [Emergency stop](#emergency-stop). |
 | Save says "changed since you opened it" | Another tab, an emergency stop, a deploy or a restore changed the connection. | **Reload this connection**, then make your change again. |
 | An agent is refused and you don't know why | | Open its connection → **Test a call** with the same tool / repo / branch / path; the answer names the rule. |
 | runner check stays "not seen yet" | No runner has started since the token was added. | Click **Hand over runner now**, or wait for the next start. |

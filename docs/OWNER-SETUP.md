@@ -175,7 +175,7 @@ Everything on the page (each section, status panel, hand-over, emergency stop, c
   off at once, and within about 5 minutes the Worker starts **"admin: turn admin page OFF"** by itself (a Cloudflare cron
   trigger, every 5 min), which deletes `admin/PASSCODE.md`. You will see that run in the Actions tab. The server token
   `MCP_GH_PAT` needs **Actions: Read and write** on this repo for that (it already needs it to start the runner).
-- Safety: 5 wrong logins lock the login for 15 minutes; a session lasts 60 minutes.
+- Safety: 5 wrong logins lock that address for the remainder of its 15-minute window. Admin sessions default to 60 minutes, configurable from 5 to 480 whole minutes and capped by admin auto-off.
 
 ## 5. Connection permissions
 - Each client key in `MCP_KEY` is one **connection**, shown by a 16-character id (first 16 hex characters of the
