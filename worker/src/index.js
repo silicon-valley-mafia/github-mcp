@@ -1243,6 +1243,7 @@ async function handleMcp(request, env, ctx) {
   if (method === 'tools/call') {
     const connectionId=conn ? String(conn.id) : await keyId(clientKey);
     auditExtra = { ...auditExtra, 'x-mcp-conn': connectionId };
+    if (params?.name === 'server_info' && (!conn || conn.profile.tier === 'full')) auditExtra['x-mcp-info-owner'] = '1';
     if (env.QUEUE_SHARE_MAX) auditExtra['x-mcp-queue-share'] = String(env.QUEUE_SHARE_MAX);
   }
   if (unwrapped) {
@@ -1664,6 +1665,21 @@ async function runnerSaverOn(env) {
   const hints = runnerBootstrap.get(kv);
   return saverOn(hints ? Object.assign(Object.create(env), hints) : env);
 }
+// A retiring runner can still have an active side session. Contact both
+// private bindings directly without waking a runner or trusting cached KV.
+async function closeE2e(env, at) {
+  if (!env.RUNNER_KEY) return;
+  await Promise.all(['','h'].map(async slot=>{
+    if (!(slot ? env.RUNNER_VPC_H : env.RUNNER_VPC)) return;
+    try {
+      const r=await runnerFetch(env,{transport:'vpc',slot},'/e2e/close',{
+        method:'POST',redirect:'manual',signal:AbortSignal.timeout(2000),
+        headers:{'x-runner-key':env.RUNNER_KEY,'x-e2e-stop':at}});
+      await r.body?.cancel();
+    } catch { /* an empty handover slot is normal; never undo Stop */ }
+  }));
+}
+
 async function handleHealth(request, env, ctx) {
   // Only an authenticated E2E job may discover an Actions read endpoint.
   // Never attach this information to ordinary health, client or poll replies.
@@ -1713,10 +1729,10 @@ async function handleHealth(request, env, ctx) {
         const run=String(runner.run_id);
         const r=await runnerFetch(env,runner,'/e2e/open',{method:'POST',redirect:'manual',
           signal:AbortSignal.timeout(35000),headers:{'x-runner-key':env.RUNNER_KEY,
-            'x-e2e-tunnel-key':secret,'x-e2e-run':run,'x-mcp-test':'1'}});
-        const data=r.ok && await r.json();
-        if (data?.run===run && typeof data.origin==='string' && TUNNEL_RE.test(data.origin))
-          return json({available:true,origin:data.origin,run,side:true});
+            'x-e2e-tunnel-key':secret,'x-e2e-run':run,'x-mcp-test':'1','x-e2e-policy':data.updated_at || ''}});
+        const side=r.ok && await r.json();
+        if (side?.run===run && typeof side.origin==='string' && TUNNEL_RE.test(side.origin))
+          return json({available:true,origin:side.origin,run,side:true});
       } catch { /* discovery failure must not disturb production serving */ }
       return json({available:false});
     }
@@ -1731,7 +1747,7 @@ async function handleHealth(request, env, ctx) {
     return json({ok:true, [slot+'_run_id']:r?.run_id ? String(r.run_id) : null,
       ...(await runnerSaverOn(env) ? {cf_quota_saver:true} : {})});
   }
-  const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
+  const detailed = await runnerKeyOk(request, env);
   if (detailed) return json(await healthBody(env, true));
   if (healthMemo && healthMemo.kv === (env.__rawState || env.STATE) && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
   const body = await healthBody(env, false);
@@ -2080,7 +2096,7 @@ export default {
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
         const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
-        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, closeE2e, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
         flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;

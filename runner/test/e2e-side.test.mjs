@@ -18,10 +18,10 @@ async function request(handler,headers,url='/mcp',name='get_issue',args={}) {
   await handler({headers,url,method:url==='/status'?'GET':'POST',
     async *[Symbol.asyncIterator](){
       yield Buffer.from(JSON.stringify({id:1,method:'tools/call',params:{name,arguments:args}}));
-    }}, {
-      writeHead(status){result.status=status;return this},
-      end(body){if(body)result.data=JSON.parse(body)}
-    });
+    }}, Object.assign(new EventEmitter(),{
+      writeHead(status){this.statusCode=result.status=status;return this},
+      end(body){if(body)result.data=JSON.parse(body);this.emit('finish')}
+    }));
   return result;
 }
 
@@ -101,6 +101,55 @@ test('lazy, authenticated, run-bound, single flight; hard TTL closes only side r
   f.side.stop();
   assert.ok(f.servers[1].closed);
   assert.equal((await f.open()).status,403);
+});
+
+test('three minutes idle: only successful reads and probes reset idle, never the hard deadline',async()=>{
+  const f=fixture(),ready=f.open();
+  f.connect();
+  await ready;
+  const handler=f.servers[0].handler;
+  const [hard,initial]=f.timers;
+  assert.equal(initial.ms,180000);
+  assert.equal((await request(handler,{})).status,401);
+  assert.equal((await request(handler,read,'/mcp','delete_file')).status,403);
+  await f.open();
+  assert.deepEqual([...f.timers],[hard,initial]);
+  assert.equal((await request(handler,read,'/status')).status,200);
+  assert.ok(!f.timers.has(initial));
+  const probe=[...f.timers][1];
+  assert.equal((await request(handler,read)).status,200);
+  assert.ok(!f.timers.has(probe) && f.timers.has(hard));
+  const idle=[...f.timers][1];
+  assert.equal(idle.ms,180000);
+  idle.fn();
+  assert.ok(f.servers[0].closed && f.servers[0].drained);
+  assert.equal(f.children[0].signal,'SIGKILL');
+  assert.equal(f.timers.size,0);
+});
+
+test('emergency close interrupts opening and serving, rejects stale opens; runner stop is permanent',async()=>{
+  for(const serving of [false,true]){
+    const f=fixture(),ready=f.open();
+    if(serving){f.connect();await ready}
+    const at='2026-12-22T02:00:00Z';
+    const close=h=>request(f.side.control,h,'/e2e/close');
+    assert.equal((await close({...read,'x-e2e-stop':at})).status,403);
+    assert.ok(!f.servers[0].closed);
+    assert.equal((await close({'x-runner-key':runnerKey,'x-e2e-stop':at})).status,200);
+    assert.equal((await ready).status,serving?200:503);
+    assert.ok(f.servers[0].closed && f.servers[0].drained);
+    assert.equal(f.children[0].signal,'SIGKILL');
+    assert.equal(f.timers.size,0);
+    assert.equal((await f.open({...control,'x-e2e-policy':at})).status,403);
+    const resumed={...control,'x-e2e-policy':'2026-12-22T02:00:01Z'};
+    const next=f.open(resumed);
+    f.connect();
+    assert.equal((await next).status,200);
+    f.side.stop();
+    assert.ok(f.servers[1].closed && f.servers[1].drained);
+    assert.equal(f.children[1].signal,'SIGKILL');
+    assert.equal((await f.open(resumed)).status,403);
+  }
 });
 
 test('timeout, process error, early exit and shutdown fail closed without diagnostics leaking',async()=>{

@@ -176,6 +176,23 @@ test("hand-over: GitHub refusing the start is reported (no rate-limit mark)", as
   assert.equal((await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie })).r.status, 200, "a failed start does not block the next try");
 });
 
+test('confirmed emergency Stop closes both private side slots even during handover',async()=>{
+  const env=setup(),cookie=await loggedIn(env),seen=[];
+  const binding=slot=>({async fetch(url,init){
+    seen.push([slot,new URL(url).pathname,init.method,init.headers['x-runner-key']===RUNNER_KEY,
+      init.headers['x-e2e-stop']===JSON.parse(env.STATE.m.get('profiles')).updated_at]);
+    if(slot==='h')throw Error('empty slot');
+    return new Response(null,{status:204});
+  }});
+  env.RUNNER_VPC=binding('default');
+  env.RUNNER_VPC_H=binding('h');
+  const stop=body=>call(env,'/admin/api/stop',{body,cookie});
+  assert.equal((await stop({action:'stop'})).r.status,400);
+  assert.equal(seen.length,0);
+  assert.equal((await stop({action:'stop',confirm:'stop'})).r.status,200);
+  assert.deepEqual(seen,['default','h'].map(slot=>[slot,'/e2e/close','POST',true,true]));
+});
+
 test("emergency stop switches every enabled connection off in one write; resume restores exactly those", async () => {
   const env = setup();
   let cookie = await loggedIn(env);

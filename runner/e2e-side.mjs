@@ -24,11 +24,19 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
   const expected = digest(key || '');
   const ingress = withE2eReads(next, {...config, exclusive: true});
   let session, stopped = false;
+  let stoppedAt = 0;
+
+  function resetIdle(s) {
+    if (session !== s) return;
+    clock.clearTimeout(s.idle);
+    s.idle = clock.setTimeout(() => close(s), 180000);
+  }
 
   function close(s) {
     if (!s || session !== s) return;
     session = undefined;
     clock.clearTimeout(s.timer);
+    clock.clearTimeout(s.idle);
     s.resolve(null);
     s.child?.kill('SIGKILL');
     s.server?.close();
@@ -44,6 +52,9 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
     try {
       s.server = listen(async (req, res) => {
         if (session !== s || !s.origin) return res.writeHead(503).end();
+        res.once('finish', () => {
+          if (res.statusCode >= 200 && res.statusCode < 300) resetIdle(s);
+        });
         try { await ingress(req, res); }
         catch { res.destroy(); }
       });
@@ -68,6 +79,7 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
             clock.clearTimeout(s.timer);
             s.timer = clock.setTimeout(end, 20 * 60 * 1000);
             s.origin = origin;
+            resetIdle(s);
             s.resolve(origin);
           });
         } catch { end(); }
@@ -83,7 +95,18 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
         res.writeHead(code, {'cache-control':'no-store', 'content-type':'application/json'});
         res.end(JSON.stringify(data));
       };
-      if (stopped || req.method !== 'POST' || !keyOk(req) || !key || key === runnerKey ||
+      if (req.method !== 'POST' || !keyOk(req)) return reply(403);
+      // Private Stop must work even during E2E key rotation and handover.
+      if (req.url === '/e2e/close') {
+        const at = Date.parse(req.headers['x-e2e-stop']);
+        if (!Number.isFinite(at)) return reply(400);
+        stoppedAt = Math.max(stoppedAt, at);
+        close(session);
+        return reply(200);
+      }
+      // A stale discovery in flight before Stop cannot reopen the listener.
+      if (stoppedAt && !(Date.parse(req.headers['x-e2e-policy']) > stoppedAt)) return reply(403);
+      if (stopped || req.url !== '/e2e/open' || !key || key === runnerKey ||
           typeof supplied !== 'string' || !timingSafeEqual(expected, digest(supplied)) ||
           req.headers['x-mcp-test'] !== '1' || !/^\d{1,20}$/.test(runId) ||
           req.headers['x-e2e-run'] !== runId) return reply(403);

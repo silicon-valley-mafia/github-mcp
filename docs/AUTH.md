@@ -36,7 +36,7 @@ remote MCP server through a **sign-in button**; they have no field for the heade
 item that added this sign-in; the heading keeps the tag because other pages link to it.) The header keeps working exactly as before.
 
 **Switch on / off:** set the variable `OAUTH` to `on` (or delete it / set `off`), then run the workflow
-"ops: apply Worker settings". No redeploy. `/health` (with a key) shows `configured.oauth`.
+"ops: apply Worker settings". No redeploy. `/health` (with the runner key) shows `configured.oauth`.
 Off = every OAuth address answers 404 and existing sign-ins stop working at once.
 
 **Connecting an app:** give the app the server address `https://<worker>/mcp`. The app finds everything else itself:

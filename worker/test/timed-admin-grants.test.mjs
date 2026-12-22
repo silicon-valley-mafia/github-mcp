@@ -324,7 +324,9 @@ test("3e-2: after a shadow start that raises the tier, the classic MCP answers (
   // classic's own view of the connection is unchanged too
   const norm = (x) => String(x).replace(/\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z/g, "<iso>").replace(/\b1\d{12}\b/g, "<ms>");
   const st = async (w) => norm(await (await get(w.env, w.ctx, "/admin/api/state", { cookie: w.cookie })).text());
-  assert.equal(await st(on), await st(off), "the admin page's state (connections, tiers) is the same");
+  const expected = JSON.parse(await st(off));
+  expected.log.unshift({at:"<iso>",what:"timed grants start revision 1"},{at:"<iso>",what:"timed feature enable revision 1"});
+  assert.equal(await st(on), JSON.stringify(expected), "only the two applied-command receipts differ");
   assert.equal(JSON.parse(on.STATE.m.get("profiles")).connections[on.A].tier, "read-only");
   assert.deepEqual(JSON.parse(on.STATE.m.get("profiles")).connections[on.A], JSON.parse(off.STATE.m.get("profiles")).connections[off.A]);
 });
@@ -582,6 +584,9 @@ test("review item 1: every definitive refusal replays across a state change - fe
   // active_grant; then the grant is ended: the same request still says active_grant
   const a5 = await text(start("req-def-000005", { stop_epoch: 1 }));
   assert.deepEqual([JSON.parse(a5[1]).reason, JSON.parse(a5[1]).retryable], ["active_grant", false]);
+  const log = JSON.parse(w.STATE.m.get('admin')).log.map(e=>e.what);
+  assert.ok(log.includes('timed grants start revision 1'));
+  assert.ok(log.some(x=>/^timed feature enable revision [0-9]+$/.test(x)));
   const end = { action: "end", request_id: "req-def-000006", id: g.id, generation: g.generation, grant_id: ok.result.grant_id, grant_rev: 1 };
   assert.equal((await (await w.grants(end)).json()).applied, true);
   assert.deepEqual(await text(start("req-def-000005", { stop_epoch: 1 })), a5);

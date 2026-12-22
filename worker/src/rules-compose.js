@@ -123,6 +123,7 @@ export function localDecision(sources,id,msg,env,now,rate,options) {
   if(!rate(id,view.calls_per_minute,now))return {code:'rate_limited',source:view.rows.find(r=>r.profile.calls_per_minute===view.calls_per_minute)?.name};
   const headers={'x-mcp-conn':id,'x-mcp-code-guard':cg.spec||'off','x-mcp-tokens':view.extra_tokens,
     'x-mcp-token-pin':view.token_choice,'x-mcp-token-access':view.token_access};
+  if(view.tier==='full' && msg.params.name==='server_info')headers['x-mcp-info-owner']='1';
   if(v.workflows)headers['x-mcp-workflows']='1';
   if(view.readOnly)headers['x-mcp-read-only']='1';
   if(view.deny_paths.length)headers['x-mcp-deny-paths']=denyPathsHeader(view);

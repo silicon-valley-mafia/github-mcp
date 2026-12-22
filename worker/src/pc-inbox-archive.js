@@ -29,7 +29,7 @@ export function targets(env) {
     const key=role ? ':'+role : repo.toLowerCase();
     requireOk(!seen.has(key));
     seen.add(key);
-    requireOk(typeof branch==='string' && /^[\w-][\w./-]{0,199}$/.test(branch) && !branch.includes('..'));
+    requireOk(typeof branch==='string' && /^\w[\w./-]{0,199}$/.test(branch) && !branch.includes('..') && !branch.includes('//') && !/[/.]$/.test(branch) && !branch.split('/').some(p=>p.startsWith('.') || p.endsWith('.lock')));
     requireOk(auth==='app' || (auth==='pat' && typeof secret==='string' && /^PC_INBOX_PAT_[A-Z0-9_]{1,64}$/.test(secret)));
     return {...(role?{role}:{repo}),branch,auth,...(auth==='pat'?{secret}:{})};
   });
@@ -211,7 +211,7 @@ async function publish(env,request,target,files) {
   const root='/repos/'+target.repo,branch=target.branch;
   const {token}=await authorize(env,request,target);
   for (const f of files) {
-    const path=root+'/contents/'+f.path;
+    const path=root+'/contents/'+f.path.split('/').map(encodeURIComponent).join('/');
     const read=()=>request(token,path+'?ref='+encodeURIComponent(branch),null,[404]);
     let remote=await read();
     if (!remote) {
