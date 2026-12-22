@@ -500,7 +500,11 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
           }
           return true;
         }
-        return choice==='auto' && extras?.rateVisible?.(row,repoOk,ownerOk,scope.fullApp)===true;
+        // Pins bypass ruleToken, extraFor and normal fetch resolution. The
+        // independent full_app dispatcher still selects its own installation.
+        if(choice!=='auto' && !(row.kind==='extra_app' && scope.fullApp?.name===row.name &&
+          scope.fullApp.owners?.includes(row.account)))return false;
+        return extras?.rateVisible?.(row,repoOk,ownerOk,scope.fullApp)===true;
       });
       const report=publicRate(visible);
       for(const row of report.identities)if(row.kind==='pat' && !ownerOk(row.account))row.account=null;

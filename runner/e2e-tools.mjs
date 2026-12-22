@@ -197,7 +197,7 @@ async function main() {
   for(const [view,key] of Object.entries({summary:'health',rate:'rate',apps:'apps',tokens:'tokens',
     health:'uploads',logs:'audit_log',usage:'gh_cli',tools:'own_tools',full:'server'})){
     await t('server_info',async()=>{
-      const r=await call('server_info',{view});
+      const r=await call('server_info',{view:[view]});
       ok(r && typeof r==='object' && Object.hasOwn(r,key) && (view==='full'||!('server' in r)),`unexpected ${view} projection`);
     },{label:`server_info: ${view}`});
   }

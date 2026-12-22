@@ -702,7 +702,7 @@ Identify this MCP server: returns server = "custom-github-mcp", runner version, 
 
 | argument | type | required | meaning |
 |---|---|---|---|
-| `view` | string \| array |  | Choose one or merge an array: summary, rate, apps, tokens, health, logs, usage, tools, full. Omit for full plus views. Use summary for a short health and quota check. |
+| `view` | array of string |  | Choose one or more views: summary, rate, apps, tokens, health, logs, usage, tools, full. Omit for full plus views. Use summary for a short health and quota check. |
 
 ### `sub_issues`
 

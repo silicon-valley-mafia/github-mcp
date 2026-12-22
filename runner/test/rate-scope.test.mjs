@@ -4,7 +4,7 @@ import {makeTokenPool} from '../token-pool.mjs';
 import {makeExtraTokens} from '../extra-tokens.mjs';
 import {makeConnectApp,withConnect} from '../connect-app.mjs';
 import {buildHandler} from '../server.mjs';
-import {withCallContext} from '../call-context.mjs';
+import {withCallContext,runWithContext} from '../call-context.mjs';
 import {makeLineHandler} from '../local-core.mjs';
 import {decide} from '../local-rules.mjs';
 import {normalizeProfile} from '../../worker/src/profiles.js';
@@ -56,7 +56,9 @@ test('server_info owner, full, read-write, read-only, scoped PAT, App and Connec
     assert.equal(result.rate.identities.length,7);
     assert.equal(result.rate.identities.filter(x=>x.app_id==='6158491').length,3);
     assert.equal(result.rate.identities.filter(x=>x.app_id==='6220612').length,2);
-    assert.doesNotMatch(JSON.stringify(result),/90001|90002|80001|80002|80003|secret-900/);
+    assert.deepEqual(result.tokens.extra.connect_app.installations.map(x=>String(x.id)),['80001','80002','80003']);
+    assert.deepEqual(result.tokens.extra.tokens.find(x=>x.name==='helper').scope,pat.scope);
+    assert.doesNotMatch(JSON.stringify(result),/secret-900/);
   }
   const check=async(p,names,remaining,all)=>{
     const result=await read(p,all);
@@ -74,7 +76,21 @@ test('server_info owner, full, read-write, read-only, scoped PAT, App and Connec
   const {apps}=await read(null,null,'apps');
   assert.equal(apps.length,5);
   assert.equal(apps.find(x=>x.app_id==='6220612').permissions.issues,'write');
-  assert.doesNotMatch(JSON.stringify(apps),/installation_id|secret-900/);
+  assert.equal(apps.find(x=>x.account==='di-kun').installation_id,'80001');
+  assert.doesNotMatch(JSON.stringify(apps),/secret-900/);
+  for(const pin of ['user','reserve'])await runWithContext({tokenChoice:pin,tokens:'*'},async()=>{
+    for(const owner of ['di-kun','account-xt']){
+      const target={owner,repo:'visible'};
+      assert.equal(await pool.extraFor(target),null);
+      assert.equal(pool.ruleToken(target),null);
+    }
+    const scope={pin,repos:[['di-kun/visible','account-xt/visible']]};
+    const names=()=>pool.visibleRate(scope).identities.map(x=>x.name);
+    const primary=pin==='user'?['primary']:[];
+    assert.deepEqual(names(),primary);
+    scope.fullApp={name:'fullapp',owners:['account-xt']};
+    assert.deepEqual(names(),[...primary,'fullapp']);
+  });
   await check({tier:'read-only',repos:['di-kun/*']},['primary'],500);
   await check({tier:'read-only',repos:['unrelated/repo']},[],null);
   await check({tier:'read-write',repos:['di-kun/visible']},['primary','app:di-kun'],800);

@@ -2,12 +2,12 @@
 
 To check which server and version answered, the runner's health (uploads, memory, queue, audit log), the token in use and its remaining rate limit, or the list of this server's own tools. Use it first when several GitHub connectors are attached to one client.
 
-**No arguments returns the full legacy reply plus a `views` hint.** The short `summary` is opt-in. Pass one string (`{"view":"summary"}`) or an array (`{"view":["rate","health"]}`) to merge sections at the top level. Repeated choices are harmless. An unknown choice, even in a list, returns just `views` with the valid names, not an error.
+**No arguments returns the full legacy reply plus a `views` hint.** The short `summary` is opt-in. Pass an array such as `{"view":["summary"]}` or `{"view":["rate","health"]}` to merge sections at the top level. Only arrays are advertised in the schema. At runtime a single name or comma-separated string is also accepted. Repeated choices are harmless. An unknown choice, even in a list, returns just `views` with the valid names, not an error.
 
 - `summary`: runner version, commit, slot, minutes left, audit failures, memory and queue indicators, `rate_totals` and `lowest_remaining` (ignores unknown balances).
 - `rate`: the complete permitted `rate` block, including totals.
-- `apps`: installation accounts, states and rates. Owner/full also gets reported App permissions. Installation IDs stay in the authenticated admin inventory.
-- `tokens`: sources and extra identities. Restricted callers get only their permitted rate rows grouped by source.
+- `apps`: installation accounts, states and rates. Owner/full also gets installation IDs and reported App permissions.
+- `tokens`: sources and extra identities. Owner/full retains reserve installation labels, Connect installation IDs, routing rules and errors, and extra token scopes and owners even with a repository filter. Restricted callers get only their permitted rate rows grouped by source.
 - `health`: memory, queue, uploads, git sessions, lifecycle, retries and guards.
 - `logs`: audit log statistics, including grouped write counters and effective settings on runners that report them.
 - `usage`: feature counters such as `github_api`, `gh_cli`, `download_folder`, `fetch_url` and `full_app`.
@@ -15,6 +15,8 @@ To check which server and version answered, the runner's health (uploads, memory
 - `full`: all legacy fields for this connection, without the hint.
 
 Choosing a view never grants access. Unavailable fields are omitted or null; a restricted logs request can return `{}`.
+
+User and reserve pins bypass ordinary extra and Connect routing. Independently authorized `full_app` commands can still select the configured App installation under a pin.
 
 On an owner/full connection, `rate.identities` lists the primary and reserve PATs, the reserve App, Connect installations, extra PATs and Apps (including the App selected for full commands), and signed-in App users. `tokens.sources` and `tokens.extra` remain available. Other connections receive only permitted rate rows and totals computed from those rows, not server-wide totals. The Worker or local rules supply the scope, never tool arguments. Token access, identity pins, repository filters, installation approvals and token classes apply. A missing trusted scope returns no rows. Restricted results omit installation IDs, permission and repository lists, and runner-wide usage counters.
 

@@ -205,8 +205,8 @@ export const INFO_TOOL = {
     "started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same " +
     "tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.",
   inputSchema: { type: "object", properties: {
-    view: {description:`Choose one or merge an array: ${infoViews.join(', ')}. Omit for full plus views. Use summary for a short health and quota check.`,
-      oneOf:[infoChoice,{type:'array',items:infoChoice,minItems:1}]}
+    view: {type:'array',items:infoChoice,minItems:1,
+      description:`Choose one or more views: ${infoViews.join(', ')}. Omit for full plus views. Use summary for a short health and quota check.`}
   }, additionalProperties: false },
 };
 
@@ -465,22 +465,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   };
   const ownerRate = (inventory=false) => {
     const report=pool?.rate?.({inventory})??rateSummary([]);
-    // Installation administration belongs on the authenticated admin page.
-    return {...report,identities:report.identities.map(({installation_id,permissions,...row})=>
-      inventory ? {...row,permissions} : row)};
-  };
-  const ownerTokens=()=>{
-    const tokens=pool?pool.stats():{reserve:'not set up'};
-    if(tokens.sources)tokens.sources=tokens.sources.map(s=>s.kind==='app'
-      ? {...s,account:s.account?.replace(/(?:^| \()installation \d+\)?$/,'')||null}:s);
-    if(infoScope()){
-      delete tokens.repo_rules;
-      delete tokens.repo_rule_errors;
-      if(tokens.extra?.tokens)tokens.extra.tokens=tokens.extra.tokens.map(({scope,owners,...t})=>t);
-    }
-    const connect=tokens.extra?.connect_app;
-    if(connect?.installations)connect.installations=connect.installations.map(({id,...item})=>item);
-    return tokens;
+    return inventory ? report : {...report,identities:report.identities.map(({permissions,...row})=>row)};
   };
   const ownerInfo = () => ({
     ...identity(),
@@ -518,14 +503,14 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
     lifecycle: lifecycle(),
-    tokens: { ...ownerTokens(), choice: { argument: "token: auto | user | reserve", ...tokenChoiceStats } },
+    tokens: { ...(pool ? pool.stats() : { reserve: "not set up" }), choice: { argument: "token: auto | user | reserve", ...tokenChoiceStats } },
     redaction: red.stats(),
     ifc_labels: ifcL.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
   tools.server_info = async ({view}) => {
     if(view===undefined)return {...diagnostics(),views:infoViews};
-    const wanted=new Set(Array.isArray(view)?view:[view]);
+    const wanted=new Set(typeof view==='string'?view.split(',').map(v=>v.trim()):Array.isArray(view)?view:[]);
     if(!wanted.size || [...wanted].some(v=>!infoViews.includes(v)))return {views:infoViews};
 
     // Project from the existing tier-specific response. Never merge a private
@@ -545,7 +530,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
         rate_totals:rate.totals,lowest_remaining:lowest});
     }
     if(wanted.has('apps')){
-      // One row per installation (by account), without private installation IDs.
+      // Only trusted owners receive the installation inventory.
       const rows=infoOwner()?ownerRate(true).identities:data.rate.identities;
       out.apps=rows.filter(x=>x.kind!=='pat');
     }

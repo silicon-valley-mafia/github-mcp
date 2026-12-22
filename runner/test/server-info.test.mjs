@@ -5,6 +5,7 @@ import { addExtraTools, withBlobSha, INFO_TOOL, SERVER_VERSION, buildHandler } f
 import { withCallContext } from "../call-context.mjs";
 import { makeLineHandler, fakeExchange } from "../local-core.mjs";
 import { decide } from "../local-rules.mjs";
+import { normalizeProfile } from "../../worker/src/profiles.js";
 import { parseRules, SCHEMA2 } from "../rules-file.mjs";
 import { makeIdempotencyStore, withIdempotency } from "../idempotency.mjs";
 
@@ -48,15 +49,16 @@ test("server_info checks trusted tier on every call, even on a reused key", asyn
 });
 
 const views=['summary','rate','apps','tokens','health','logs','usage','tools','full'];
-test("server_info is listed once, with a strict string or list schema", () => {
+test("server_info is listed once, with a client-safe enum array schema", () => {
   addExtraTools(); addExtraTools();
   const hits = CUSTOM_TOOLS.filter((t) => t.name === "server_info");
   assert.equal(hits.length, 1);
   const {properties,additionalProperties}=INFO_TOOL.inputSchema;
   assert.equal(additionalProperties,false);
   assert.deepEqual(Object.keys(properties),['view']);
-  assert.deepEqual(properties.view.oneOf[0].enum,views);
-  assert.deepEqual(properties.view.oneOf[1].items.enum,views);
+  assert.equal(properties.view.type,'array');
+  assert.deepEqual(properties.view.items,{type:'string',enum:views});
+  assert.equal(properties.view.minItems,1);
   for(const v of views)assert.ok(properties.view.description.includes(v));
   assert.match(SERVER_VERSION, /^\d+\.\d+\.\d+$/);
 });
@@ -79,7 +81,7 @@ test('server_info projects and merges the cached diagnostics, including strict a
     return JSON.parse(result.content[0].text);
   }
   assert.equal(await get({typo:true}),true);
-  for(const view of ['invalid',['health','bad'],[],null,42])assert.deepEqual(await get({view}),{views});
+  for(const view of ['invalid','rate, bad','health,',['health','bad'],[],null,42])assert.deepEqual(await get({view}),{views});
   for(const owner of [true,false]){
     const {views:hint,...legacy}=await get({},owner);
     assert.deepEqual(hint,views);
@@ -100,10 +102,41 @@ test('server_info projects and merges the cached diagnostics, including strict a
     assert.deepEqual(parts.tools.official_tools,owner?['get_me','get_file_contents']:undefined);
     const merged=await get({view:['tools','rate','tools','apps']},owner);
     assert.deepEqual(merged,{...parts.tools,...parts.rate,...parts.apps});
+    assert.deepEqual(await get({view:'tools, rate,tools, apps'} ,owner),merged);
     if(owner){
       for(const k of ['lifecycle','git_sessions','official_write_guard','gh_read_retry'])assert.ok(k in parts.health);
       for(const k of ['github_api','full_app','download_folder','fetch_url'])assert.ok(k in parts.usage);
     }else assert.doesNotMatch(JSON.stringify(parts),/scratch_dir|audit_log|git_sessions|official_tools|allowed_owners/);
+  }
+});
+
+test('no-arg owner and repo-limited full retain main 09623c63 fields and exact pool diagnostics',async t=>{
+  const main=`server runner_version commit mode run_id started_at boot runner_role allowed_owners audit_log
+    storage queue idempotency output_budget auto_paging verbosity github_api git_sessions gh_cli download_folder
+    fetch_url full_app wait_for_checks read_pull_requests repo_overview upload_release_asset issue_tools research_tools
+    wiki undo_commit strict_args ref_retry gh_read_retry official_write_guard workflow_merge_guard uploads memory
+    lifecycle tokens redaction ifc_labels own_tools note`.split(/\s+/).sort();
+  const stats={sources:[{name:'app',kind:'app',account:'owner (installation 12345)'}],
+    repo_rules:['owner/project:main'],repo_rule_errors:['fixture error'],
+    extra:{tokens:[{name:'helper',scope:['org/project'],owners:['org']}],
+      connect_app:{installations:[{id:'56789',account:'org'}]}}};
+  const runnerKey='fixture';
+  const h=buildHandler({runnerKey,token:'fixture-token',remote:null,
+    pool:{stats:()=>structuredClone(stats),secrets:()=>[]}});
+  t.after(()=>h.downloads.close());
+  const serve=withCallContext(h.http);
+  for(const scoped of [false,true]){
+    if(scoped)serve.localRules={decide:(id,m)=>decide({connections:{[id]:normalizeProfile({tier:'full',repos:['owner/project']})},default_tier:'full'},id,m)};
+    let reply;
+    await makeLineHandler({serve,runnerKey,conn:'local',write:r=>{reply=r;}})(JSON.stringify({
+      jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'server_info',arguments:{}}}));
+    const {rate,views:hint,...legacy}=JSON.parse(reply.result.content[0].text);
+    assert.deepEqual(hint,views);
+    assert.ok(rate.totals);
+    assert.deepEqual(Object.keys(legacy).sort(),main);
+    const {choice,...actual}=legacy.tokens;
+    assert.equal(choice.argument,'token: auto | user | reserve');
+    assert.deepEqual(actual,stats);
   }
 });
 
