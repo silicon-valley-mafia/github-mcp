@@ -20,6 +20,11 @@ id = "__KV_ID__"
 name = "WAKE_LOCK"
 class_name = "WakeLock"
 
+# Separate object names and storage, same SQLite-backed class and migration.
+[[durable_objects.bindings]]
+name = "WRITE_RECEIPTS"
+class_name = "WakeLock"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["WakeLock"]
