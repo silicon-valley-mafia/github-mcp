@@ -10,23 +10,24 @@ export function e2eRead(msg) {
      !args || typeof args!=='object' || Array.isArray(args)) return false;
   // Never delegate wrappers, session operations, identity selection or
   // previews of mutations. Those belong on the Worker even in tunnel mode.
-  if(['github','github_tools','full_app','actions_cleanup','fetch_url','wake_runner'].includes(name) ||
+  if(['github','github_tools','github_call','full_app','actions_cleanup','fetch_url','wake_runner'].includes(name) ||
      name.startsWith('git_') || ['token','signed','dry_run','idempotency_key'].some(k=>Object.hasOwn(args,k)))return false;
   try {return effectOf(name,args)==='read'} catch {return false}
 }
 
 const digest=value=>createHash('sha256').update(value).digest();
-export function withE2eReads(next,{key,runnerKey,runId,hasTool}) {
+export function withE2eReads(next,{key,runnerKey,runId,hasTool,exclusive=false}) {
   const enabled=!!key && !!runnerKey && key!==runnerKey && /^\d{1,20}$/.test(runId);
   const expected=digest(key||'');
   return async (req,res)=>{
     const supplied=req.headers['x-e2e-tunnel-key'];
-    if(supplied===undefined)return next(req,res);
+    if(!exclusive && supplied===undefined)return next(req,res);
     const send=(status,body)=>{
       res.writeHead(status,{'content-type':'application/json','cache-control':'no-store'});
       res.end(JSON.stringify(body));
     };
-    if(!enabled || typeof supplied!=='string' || !timingSafeEqual(expected,digest(supplied)))
+    if(!enabled || typeof supplied!=='string' || !timingSafeEqual(expected,digest(supplied)) ||
+       (exclusive && (req.headers.authorization!==undefined || req.headers['x-mcp-key']!==undefined)))
       return send(401,{error:'Unauthorized'});
     const refuse=()=>send(403,{error:'E2E tunnel permits marked read-only tool calls only'});
     if(req.headers['x-mcp-test']!=='1' || req.headers['x-runner-key']!==undefined)return refuse();

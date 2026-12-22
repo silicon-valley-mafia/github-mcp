@@ -1725,7 +1725,9 @@ async function handleAdminLocked(request, env, path, deps) {
       data.paused = { at: data.paused?.at || new Date().toISOString(), ids:[...new Set([...(data.paused?.ids || []), ...ids])] };
       if (scope.code && !data.code_guard?.lock) data.code_guard = {...data.code_guard,lock:true,since:new Date().toISOString()};
       logEvent(s, `EMERGENCY STOP: ${ids.length} connection(s) switched off`);
-      await policyTxn(env, "stop", data);
+      // A guard synchronization error can follow a committed profile write.
+      try { await policyTxn(env, "stop", data); }
+      finally { await deps.closeE2e?.(env, data.updated_at); }
       // Commit the agent stop even if the separate App switch is unavailable.
       let partial = false;
       if (scope.commands) {
