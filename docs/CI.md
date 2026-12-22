@@ -97,6 +97,12 @@ Every workflow watches its own YAML. Markdown-only PRs skip these workflows exce
 
 To force coverage, select **Actions → Run workflow → full: true** (default) on each of the four matrix workflows, or use `gh workflow run local-mode.yml --ref BRANCH -f full=true` and substitute the other workflow filenames. False requests smoke. This does not require dispatching deploy. Sunday coverage is staggered, not a substitute for relevant PR tests.
 
+## Worker admission and key checks (G6 slice 7)
+
+`node --test worker/test/g6-slice7.test.mjs` holds 150 tool calls and sends 50 more. At or above 150 in flight in this isolate, new tool calls get `QUEUE_FULL (retryable)` before settings, authentication or dispatch. This is a snapshot, not a hard cap: requests already past ingress continue. No action was taken. Retry the same call after `result._meta.retry_after_ms` (base ±20%); the integer `Retry-After` header and `retry_after_s` text remain available. The Worker examines at most a 64 KiB prefix for large requests; when it cannot identify the call it returns HTTP 503 with retry hints in the RPC error data. Control routes are unaffected.
+
+The test counts SHA-256 operations for bearer matching separately from deriving the connection ID. With K configured keys, expect K+1 on a cold lookup or revision change, then 1 per check. All configured digests are compared. A `full_app` call uses one configuration snapshot for policy and forwarding; the next call reads again.
+
 ## Merge safety
 
 On 2026-12-21 main was unprotected: required checks off, no contexts or checks, no applicable branch rules and no repository or inherited rulesets. No protection was changed. Each triggered workflow has a distinct `always()` summary. Classifier failure, cancellation, unexpected skips and failed selected legs do not pass. Intentional matrix omissions create no required leg; the admin summary checks both classification outputs. The deploy test summary covers the test job, not deployment. A workflow excluded by top-level paths cannot emit a summary. Do not require a filtered workflow or individual leg globally; move filtering inside an unfiltered required workflow first if protection changes.

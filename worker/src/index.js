@@ -7,6 +7,9 @@ import { marchBatch } from './march-batch.js';
 let inFlight = 0, serviceMs = 1000;
 // Cloudflare Quick Tunnels reject requests above 200 concurrent forwards (#79).
 const QUICK_TUNNEL_CONCURRENCY = 200;
+// Admission snapshot, not a reservation: leave headroom for traffic already
+// past ingress. Never cancel admitted calls or throttle runner control routes.
+const SHED_AT = 150;
 const busyDelay = () => retrySeconds(serviceMs * Math.max(1, Math.ceil(inFlight / QUICK_TUNNEL_CONCURRENCY)));
 let wakeSamples = {};
 function observeWake(role, registeredAt) {
@@ -150,14 +153,34 @@ export async function clientKeyOk(request, env) {
 export function clientKeys(env) {
   return String(env.MCP_KEY || "").split(/[\s,]+/).filter((k) => k.length >= 16);
 }
+// One configured key set per isolate. Never memoize the presented bearer
+// or an authorization decision. Replace before awaiting, including on rotation.
+let keyMemo;
 // Returns the matching client key (to derive the connection id) or null.
 export async function clientKeyMatch(request, env) {
   const h = request.headers.get("authorization") || "";
   const m = /^Bearer\s+(.+)$/i.exec(h.trim());
   if (!m) return null;
+  const raw = String(env.MCP_KEY || ''), kv = env.__rawState || env.STATE;
+  const revision = knownSettings.get(kv)?.updated_at;
+  if (!keyMemo || keyMemo.raw !== raw || keyMemo.kv !== kv ||
+      keyMemo.revision !== revision || keyMemo.scope !== knownSettings) {
+    const keys = clientKeys(env);
+    const entry = {raw, kv, revision, scope:knownSettings, keys, hashes:Promise.all(keys.map(digest))};
+    keyMemo = entry;
+    entry.hashes.catch(() => { if (keyMemo === entry) keyMemo = undefined; });
+  }
+  const entry = keyMemo;
+  if (!entry.keys.length) return null;
+  const [presented, hashes] = await Promise.all([digest(m[1].trim()), entry.hashes]);
   let hit = null;
-  for (const k of clientKeys(env)) if (await safeEqual(m[1].trim(), k)) hit = k; // check all keys (constant work)
-  return hit;
+  for (let i=0; i<hashes.length; i++) {
+    let diff = 0;
+    for (let j=0; j<presented.length; j++) diff |= presented[j] ^ hashes[i][j];
+    if (!diff) hit = entry.keys[i];
+  }
+  // A rotation while WebCrypto was pending must not accept a removed key.
+  return String(env.MCP_KEY || '') === raw ? hit : null;
 }
 
 // Permission profile of the calling connection (TODO #76 Part B). Rollback is only for owner keys.
@@ -804,6 +827,36 @@ export function originAllowed(request, env) {
   return list.includes(origin);
 }
 
+// Bound unauthenticated work. Preserve IDs for small calls and standard
+// large envelopes; never read an entire upload just to refuse it.
+async function shed(request) {
+  const got = await readBodyCapped(request, PEEK_BYTES, true);
+  const seconds = busyDelay(), protocol = request.headers.get('mcp-protocol-version');
+  const text = 'QUEUE_FULL (retryable): queue full. Nothing was read or changed. Wait a few seconds and repeat the same call.';
+  const hint = () => ({retry_after_ms:Math.round(seconds*(800+400*Math.random()))});
+  const unavailable = id => json({jsonrpc:'2.0',id,error:{code:-32000,message:text,
+    data:{retry_after_s:seconds,...hint()}}},503,retryHeaders(seconds));
+  const refuse = msg => {
+    const result = {content:[{type:'text',text:retryText(text,seconds)}],isError:true,_meta:hint()};
+    return {jsonrpc:'2.0',id:msg.id,result:eraOf(msg,protocol,PROTOCOLS)==='modern'
+      ? modernResult(result,SERVER_INFO) : result};
+  };
+  let msg;
+  if (got.head) msg = peekCall(got.head);
+  else try {msg=JSON.parse(got.text)} catch {}
+  if (msg?.method === 'tools/call' && (typeof msg.id === 'string' || typeof msg.id === 'number'))
+    return json(refuse(msg),200,retryHeaders(seconds));
+  if (Array.isArray(msg) && protocol==='2025-03-26' && got.text.length<=16384 &&
+      msg.some(m=>m?.method==='tools/call')) {
+    const replies=await marchBatch(msg,m=>m.method==='ping'
+      ? unavailable(m.id) : json(refuse(m)));
+    if (replies) return json(replies,200,retryHeaders(seconds));
+  }
+  if (got.head) return unavailable(msg.id);
+  // Non-tool MCP messages still undergo normal authentication and checks.
+  return new Request(request.url,{method:'POST',headers:request.headers,body:got.text,signal:request.signal});
+}
+
 async function handleMcp(request, env, ctx) {
   if (!originAllowed(request, env)) {
     return json({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Forbidden: this Origin is not allowed (owner: add it to the variable MCP_ALLOWED_ORIGINS and redeploy)" } }, 403);
@@ -1058,6 +1111,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
 
   let workflowsOk = false; // this call may write .github/workflows/ (told to the runner as x-mcp-workflows: 1)
+  let appConfig; // snapshot for this call only, never shared across batch members
   const trace = method === "tools/call"
     ? traceIdOf(metaTrace(msg && msg.params), metaTrace(params), request.headers.get("traceparent")) : undefined;
   if (method === "tools/call" && conn) {
@@ -1069,7 +1123,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, callAt, {
       // Only our own object, never an equivalent caller-supplied tools/call.
       completionList: !!completion && params === LIST_CALL, codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
-      fullApp: name === "full_app" ? await loadFullAppCfg(env) : null });
+      fullApp: name === "full_app" ? (appConfig = await loadFullAppCfg(env)) : null });
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
       if (pc) return record?.(code,code === 'rate_limited' ? 'rate' : 'deny',params,conn.id);
@@ -1287,7 +1341,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   // 2026-12-15 full_app: the switch, App and this connection's policy for the runner's own second check (no header =
   // the runner refuses). Built here only; a client's own x-mcp-* headers are never forwarded.
   if (method === "tools/call" && params && params.name === "full_app") {
-    const fa = await loadFullAppCfg(env);
+    const fa = appConfig ?? await loadFullAppCfg(env);
     const allowed = appOwners;
     const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"), conn ? ownersOfRepos(conn.profile.repos) : null, allowed);
     if (h) auditExtra = { ...auditExtra, "x-mcp-full-app": h };
@@ -1953,6 +2007,7 @@ let settingsMem = { v: undefined, at: 0 };
 let knownSettings = new WeakMap();
 export function _resetSettings() { settingsReads.reset(); knownSettings = new WeakMap(); settingsMem = { v: undefined, at: 0 }; }
 export function _primeSettings(v, kv = settingsMem.kv) {
+  keyMemo = undefined;
   if (kv) {
     settingsReads.invalidate(kv);
     knownSettings.set(kv,v || null);
@@ -2043,6 +2098,13 @@ export async function scheduledOAuthSweep(env) {
 }
 export default {
   async fetch(request, rawEnv, ctx) {
+    if (inFlight >= SHED_AT && request.method === 'POST' && /^\/mcp\/*$/.test(new URL(request.url).pathname)) {
+      try {
+        const admission = await shed(request);
+        if (admission instanceof Response) return admission;
+        request = admission;
+      } catch { return rpcError(null,-32700,'Parse error',400); }
+    }
     if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') {
       const response = await pcConnect(request,rawEnv);
       if (inboxOn(rawEnv) && [401,403].includes(response.status)) await unauthenticated(rawEnv,request,ctx,'pc_connect');
