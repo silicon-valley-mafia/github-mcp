@@ -150,3 +150,31 @@ test('G6 deadline reaches the MCP user with a retry header and structured hint',
   assert.match(result.content[0].text,/^QUEUE_TIMEOUT \(retryable\)/);
   assert.deepEqual(f.starts,[]);
 });
+
+for(const read of [false,true])test(`G6 permission 403 on ${read?'read':'write'}: future reset is not a cooldown`,async()=>{
+  const f=fixture();
+  f.reply=()=>new Response(read?'No access':'Protected branch',{status:403,headers:{
+    'x-ratelimit-remaining':'4000','x-ratelimit-reset':'3700'}});
+  assert.equal((await f.send(issues,read?{}:post)).status,403);
+  f.reply=null;
+  f.starts.length=0;
+  await Promise.all([f.send(blob,post),f.send(blob,post)]);
+  assert.deepEqual(f.starts,[100000,100000]);
+});
+
+for(const path of ['repos/o/r/forks','user/repos','orgs/o/repos','repos/o/r/generate',
+  'repos/o/r/issues/1/reactions','repos/o/r/releases/1/reactions'])test(`G6 content: ${path}`,async()=>{
+  const f=fixture();
+  const batch=Array.from({length:21},()=>f.send(api+'/'+path,post));
+  await f.drain();await Promise.all(batch);
+  assert.deepEqual(f.starts,[...Array(20).fill(100000),101000]);
+});
+
+test('G6 long call: a 120 s cooldown fits a 600 s caller budget',async()=>{
+  const f=fixture();
+  await f.limit(429,{'retry-after':'120'});
+  const invoke=withCallContext(()=>f.send(blob,post));
+  const pending=invoke({headers:{'x-mcp-deadline-ms':'700000'}});
+  await Promise.all([f.drain(),pending]);
+  assert.deepEqual(f.starts,[220000]);
+});

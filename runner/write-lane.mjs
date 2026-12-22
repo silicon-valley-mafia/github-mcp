@@ -4,6 +4,8 @@ function content(url,method) {
   const path=new URL(url,'https://api.github.com').pathname.replace(/\/+$/,'');
   if(method==='PUT')return /^\/repos\/[^/]+\/[^/]+\/contents\//i.test(path);
   if(method!=='POST')return false;
+  if(/^\/(?:user\/repos|orgs\/[^/]+\/repos|repos\/[^/]+\/[^/]+\/(?:forks|generate))$/i.test(path))return true;
+  if(/\/reactions$/i.test(path))return true;
   return /^\/(?:graphql|gists)$/i.test(path) ||
     /^\/gists\/[^/]+\/comments$/i.test(path) ||
     /^\/repos\/[^/]+\/[^/]+\/(?:issues|pulls|releases|milestones|discussions|deployments|check-runs|commits\/[^/]+\/comments|issues\/\d+\/comments|pulls\/\d+\/(?:reviews|comments|comments\/\d+\/replies)|discussions\/\d+\/comments)$/i.test(path);

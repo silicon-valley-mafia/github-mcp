@@ -155,20 +155,23 @@ function paceWrites(send,now,timers) {
       return lane;
     };
     const {deadline,disconnect}=pacingContext();
-    const until=Math.min(deadline??Infinity,init.deadline??Infinity,init.until??Infinity,now()+110000);
+    // The transport and operation can both impose deadlines. Only use
+    // the default forward budget when neither supplied an absolute limit.
+    const limits=[deadline,init.deadline,init.until].filter(Number.isFinite);
+    const until=limits.length ? Math.min(...limits) : now()+110000;
     for(const [id,l] of lanes)if(l.idle())lanes.delete(id);
     const lane=write?laneFor():null;
     if(lane)await lane.acquire(url,method,until,init.signal,disconnect);
     try {
       if(lane)lane.check(until,init.signal,disconnect);
       const r=await send(url,init);
-      if(r.status===403 || r.status===429){
+      if(r.status===429 || (lane && r.status===403)){
         const text=await r.clone().text().catch(()=>'');
-        const rst=headerOf(r.headers,'x-ratelimit-reset');
-        if(r.status===429 || Number(rst)*1000>now() || isRateLimited(r.status,r.headers,text)){
+        // #125: ordinary permission refusals also carry hourly reset headers.
+        if(r.status===429 || isRateLimited(r.status,r.headers,text)){
           const ra=headerOf(r.headers,'retry-after'),at=now();
           const retry=Number(ra)>0 ? at+Number(ra)*1000 : Date.parse(ra);
-          const reset=Number(rst)*1000;
+          const reset=Number(headerOf(r.headers,'x-ratelimit-reset'))*1000;
           const until=Number.isFinite(retry)&&retry>at ? retry :
             /retry after\s*\d/i.test(text) ? at+secondaryRetrySeconds(text)*1000 :
             Number.isFinite(reset)&&reset>at ? reset : at+secondaryRetrySeconds(text)*1000;

@@ -86,7 +86,7 @@ import { scheduleWatchTick } from "./schedule-watch.js";
 import { eraOf, checkModern, modernResult, discoverResult, modernMessage, MODERN_METHODS, ERR, META_CAPS, META_VERSION, answerVersion, runnerVersion } from "./protocol.js";
 import { confirmGate } from "./confirm.js";
 import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "./icons.js";
-import { TASK_HEADER, TASKS_EXT, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
+import { TASK_HEADER, TASKS_EXT, TASK_STALE_MS, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader, copyGuardHeader } from "./profiles.js";
 import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos, deploymentOwners, appOwnerProblem } from "./full-app.js";
@@ -1394,7 +1394,9 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     if (taskEligible(env, runner, String(params.name || ""), params.arguments || {}, outer._meta && outer._meta[META_CAPS])) {
       try {
         taskRec = await createTask(env, await keyId(clientKey), String(params.name));
-        auditExtra = { ...auditExtra, [TASK_HEADER]: taskRec.taskId };
+        // The 202 handshake timeout is not the background task's lifetime.
+        auditExtra = { ...auditExtra, [TASK_HEADER]: taskRec.taskId,
+          'x-mcp-deadline-ms':String(Date.parse(taskRec.createdAt)+TASK_STALE_MS) };
       } catch { taskRec = null; } // store unavailable: run it the normal way
     }
   }
