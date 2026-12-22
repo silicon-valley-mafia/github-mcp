@@ -75,6 +75,16 @@ export const ADMIN_VIEWS = [["overview", "Overview"], ["connections", "Connectio
   ["commands", "App commands"], ["server", "Server settings"], ["maintenance", "Backups & security"], ["usage", "Usage"]];
 // "all" (second pass): every section except Usage on one page, as before the split (/admin/all; browser check uses it)
 const VIEW_NAMES = [...ADMIN_VIEWS.map((v) => v[0]), "all"];
+export const ADMIN_BOOKMARKS = Object.freeze({
+  overview:'/admin/next/home', connections:'/admin/next/agents',
+  tokens:'/admin/next/access', apps:'/admin/next/access/apps',
+  commands:'/admin/next/commands', server:'/admin/next/more/server',
+  maintenance:'/admin/next/more/backups', usage:'/admin/next/more/usage', all:'/admin/next/home'
+});
+export function retirementDue(env, now=Date.now()) {
+  const start = Date.parse(env.adminUiSince);
+  return env.ADMIN_UI === 'new' && Number.isFinite(start) && now-start >= 14*86400000;
+}
 
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, applyProfileRows, BACKUP_WORKFLOW, validSaveName } from "./backups.js";
@@ -309,6 +319,7 @@ export const SETTING_RULES = {
   admin_stop_code: x => ['on','off'].includes(x),
   admin_session_minutes: x => /^\d+$/.test(x) && +x >= 5 && +x <= 480,
   QUEUE_SHARE_MAX: x => !canonicalRunnerSetting('QUEUE_SHARE_MAX', x).error,
+  ADMIN_UI: x => x === '' || x === 'classic' || x === 'new',
 };
 // opts.defer (Phase 0b): only mark the snapshot (snapshot: "pending"); the caller starts it with snapshotTick() after
 // it released the state lock (the start is a GitHub call).
@@ -339,18 +350,23 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
     if (!RULES[k]) return { error: `unknown setting ${k} (allowed: ${Object.keys(RULES).join(", ")})` };
     const x = String(raw ?? "").trim();
     let val = k === "MCP_ALLOWED_ORIGINS" ? x : x.toLowerCase();
+    if (k === 'ADMIN_UI' && val === '') val = 'classic';
     if (!RULES[k](val)) return { error: k === "LISTED_TOOLS" ? parseListed(val).error : workerScoped.includes(k) ? canonicalRunnerSetting(k, val, table).error : `${k}: invalid value` };
     if (k === "LISTED_TOOLS") val = parseListed(val).value; // canonical: "", "none" or "a,b,c"
     if (workerScoped.includes(k)) val = canonicalRunnerSetting(k, val, table).value; // "", "off" or the number
     out[k] = val;
   }
   // A quota-only save must not overwrite unrelated settings after a failed read.
-  const prev = opts.quotaOnly ? await env.STATE.get("settings", "json")
+  const prev = opts.quotaOnly || opts.uiOnly ? await env.STATE.get("settings", "json")
     : await env.STATE.get("settings", "json").catch(() => null);
   const keep = prev && prev.values && typeof prev.values === "object" ? prev.values : {};
   for (const k of Object.keys(RULES)) if (!(k in out) && k in keep) out[k] = keep[k];
   if (opts.quotaOnly && out.cf_quota_saver === '') delete out.cf_quota_saver;
-  const doc = { values: out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
+  const doc = { values: opts.uiOnly ? {...keep,...out} : out, updated_at: new Date().toISOString(), source: settingsSource(source || "workflow") };
+  if (out.ADMIN_UI === 'new') {
+    doc.adminUiSince = keep.ADMIN_UI === 'new' && Number.isFinite(Date.parse(prev?.adminUiSince))
+      ? prev.adminUiSince : doc.updated_at;
+  }
   await env.STATE.put("settings", JSON.stringify(doc));
   if (onSettings) onSettings(doc);
   let publishError;
@@ -366,7 +382,7 @@ export async function applySettings(env, values, source, onSettings, opts = {}) 
   const s = await env.STATE.get("admin", "json");
   if (s) { logEvent(s, `settings applied (${doc.source}): ${Object.entries(out).map(([k, x]) => `${k}=${k === "MCP_ALLOWED_ORIGINS" ? (x ? "[set]" : "") : x}`).join(" ")}`); await saveState(env, s); }
   const canon = (o) => JSON.stringify(Object.keys(o).sort().map((k) => [k, o[k]]));
-  const changed = canon(out) !== canon(keep);
+  const changed = canon(doc.values) !== canon(keep);
   const snapshot = !changed ? "unchanged" : opts.defer ? (await markSnapshot(env, `settings (${doc.source})`), "pending") : await requestSnapshot(env, `settings (${doc.source})`);
   return { applied: out, updated_at: doc.updated_at, snapshot,
     ...(publishError ? {error:publishError, saved:true} : {}) };
@@ -800,15 +816,26 @@ async function handleAdminLocked(request, env, path, deps) {
   if (request.method === 'GET') {
     if (path.startsWith('/admin/assets/')) return nextAsset(path) || notFound();
     if (path === '/admin/next' || path.startsWith('/admin/next/')) {
-      return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16), pageBuild(env));
+      return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16), pageBuild(env),env.ADMIN_UI==='new',retirementDue(env));
+    }
+    // Keep main's bare route separate. The Worker normalizes trailing slashes
+    // before dispatch; the admin handler itself does not alias /admin/.
+    if (path === "/admin" && env.ADMIN_UI !== "new")
+      return page(signingStatus(env), pageBuild(env), loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
+    const match = /^\/admin(\/classic)?(?:\/([a-z]+)\/?)?$/.exec(path);
+    const view = match?.[2] || 'overview';
+    if (match && VIEW_NAMES.includes(view)) {
+      const current = new URL(request.url);
+      if (!match[1] && env.ADMIN_UI === 'new') {
+        // The one-time manifest callback must still be consumed by the classic page.
+        const callback = view==='apps' && current.searchParams.has('code') && current.searchParams.has('state');
+        const target = callback ? '/admin/classic/apps' : ADMIN_BOOKMARKS[view];
+        return new Response(null,{status:302,headers:{location:target+current.search,'cache-control':'no-store','referrer-policy':'no-referrer'}});
+      }
+      return page(signingStatus(env),pageBuild(env),loginMode(s,env),view,env.RULES_PREVIEW==='on',policyOn(env),followOn(env),
+        inboxOn(env),env.PC_PROVIDER==='on',match[1]?'/admin/classic':'/admin',env.ADMIN_UI==='new');
     }
   }
-
-  if (path === "/admin" && request.method === "GET") return page(signingStatus(env), pageBuild(env), loginMode(s, env), 'overview', env.RULES_PREVIEW === 'on', policyOn(env), followOn(env));
-  // Owner request 2026-12-09: usage statistics on a page of their own (same login, same cookie: Path=/admin)
-  // 2026-12-15: every page has its own address /admin/<page>
-  { const m = /^\/admin\/([a-z]+)\/?$/.exec(path);
-    if (m && VIEW_NAMES.includes(m[1]) && request.method === "GET") return page(signingStatus(env), pageBuild(env), loginMode(s, env), m[1], env.RULES_PREVIEW === 'on', policyOn(env), followOn(env), inboxOn(env), env.PC_PROVIDER==='on'); }
 
   // Every other admin route takes JSON + a custom header (CSRF guard on top of the SameSite=Strict cookie).
   if (request.method !== "GET" && (request.headers.get("x-admin") !== "1" || !/json/.test(request.headers.get("content-type") || ""))) {
@@ -856,6 +883,14 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!(error instanceof AdminBodyError) || error.message === 'too large' || !timedAdminOn(env) ||
           ![TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH].includes(path)) throw error;
     }
+  }
+  if (path === '/admin/next-data/settings' && request.method === 'POST') {
+    const choice = postBody?.ADMIN_UI;
+    if (!SETTING_RULES.ADMIN_UI(choice) || Object.keys(postBody).length !== 1)
+      return j({error:'Choose classic or new.'},400);
+    const saved = await applySettings(env,{ADMIN_UI:choice},'admin page',deps.onSettings,{uiOnly:true});
+    if (saved.error) return j({error:saved.error},saved.saved?503:400);
+    return j({ok:true,ADMIN_UI:saved.applied.ADMIN_UI});
   }
   // Advisory only. The existing connection POST still owns validation, stale checks and history.
   if (path === '/admin/next-data/agent-review') {
@@ -1716,7 +1751,7 @@ function manifestHandoff() {
       'referrer-policy':'no-referrer','x-frame-options':'DENY',
       'content-security-policy':`default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'; form-action https://github.com`}});
 }
-function page(signing, buildId, mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false) {
+function page(signing, buildId, mode, view = "overview", preview = false, copy = false, switchable = false, inbox = false, pc = false, prefix="/admin", newUi=false) {
   const showFallback=pc && (view==='maintenance'||view==='all');
   const V = VIEW_NAMES.includes(view) ? view : "overview";
   const showInbox=inbox && (V==='maintenance'||V==='all');
@@ -1735,8 +1770,13 @@ th{background:#f6f8fa}.muted{color:#656d76}.err{color:#cf222e}
 <p><input id="pc" type="password" placeholder="one-time passcode" autocomplete="off"> <input id="pw" type="password" placeholder="master password" autocomplete="off">
 <button id="go">Log in</button> <span id="lmsg" class="err"></span></p></div>
 <div id="app"><p><span id="info" class="muted"></span> <button id="out">Log out</button></p>
-<a href="/admin/next">Try the new page</a>
-<nav class="tabs">${ADMIN_VIEWS.map(([k, t]) => `<a href="/admin${k === "overview" ? "" : "/" + k}"${V === k ? ' aria-current="page"' : ""}>${t}</a>`).join("")}<a href="/admin/all"${V === "all" ? ' aria-current="page"' : ""} title="every section on one long page">All</a></nav>
+<aside><a href="${ADMIN_BOOKMARKS[V]}">Try the new admin page</a> · Default: ${newUi?'new':'classic'}
+<button id="uiSwitch" type="button">Make ${newUi?'classic':'new'} the default</button></aside>
+<dialog id="uiReview" aria-labelledby="uiHeading"><h2 id="uiHeading">Review and save</h2>
+<p id="uiSummary"></p><p>This changes admin bookmarks for everyone. Both pages stay available. No restart or new login.</p>
+<button id="uiCancel" type="button">Cancel</button> <button id="uiApply" type="button">Save default</button>
+<p id="uiResult" role="status"></p></dialog>
+<nav class="tabs">${ADMIN_VIEWS.map(([k, t]) => `<a href="${prefix}${k === "overview" ? "" : "/" + k}"${V === k ? ' aria-current="page"' : ""}>${t}</a>`).join("")}<a href="${prefix}/all"${V === "all" ? ' aria-current="page"' : ""} title="every section on one long page">All</a></nav>
 <p id="gmsg" role="alert" hidden></p>
 ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <section data-v="overview"${hid("overview")}>
@@ -1747,7 +1787,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <h3>Self-check (live tests)</h3><p class="muted">The test workflows to run after a change. They use the throwaway repo mcp-tool-sandbox, never your projects. At most one start per test per 10 minutes.</p>
 <table><thead><tr><th>test</th><th>last run</th><th>result</th><th></th></tr></thead><tbody id="trows"></tbody></table><p><button id="tref">Refresh results</button> <span id="tmsg2"></span></p>
 </section>
-<article class="card quota-card"${U || V === 'all' ? '' : ' hidden'}><h2>Cloudflare daily quota</h2><a href="/admin/server#cf-settings">Edit quota settings</a><p class="muted">Free account · resets at 00:00 UTC. Estimates include all scripts. End-of-day projections assume the same pace.</p><div id="cfquota">No sample loaded. Check the deploy log for Account Analytics:Read on the selected account. A dedicated read-only token is optional and safer.</div></article>
+<article class="card quota-card"${U || V === 'all' ? '' : ' hidden'}><h2>Cloudflare daily quota</h2><a href="${prefix}/server#cf-settings">Edit quota settings</a><p class="muted">Free account · resets at 00:00 UTC. Estimates include all scripts. End-of-day projections assume the same pace.</p><div id="cfquota">No sample loaded. Check the deploy log for Account Analytics:Read on the selected account. A dedicated read-only token is optional and safer.</div></article>
 <section id="vusage" data-v="usage"${hid("usage")}>
 <h2>Usage statistics</h2><p class="muted">Calls, errors, speed and GitHub requests per token, from the daily rollups the runner writes next to the audit log (#160). Read through the runner: it must be awake. Opening this page loads the last 7 days once; after that only when you press the button (each new day read costs one GitHub request; repeats are cached).</p>
 <p><select id="udays" title="which days to show"><option value="1">today (by hour)</option><option value="7" selected>last 7 days</option><option value="14">last 14 days</option><option value="31">last 31 days</option><option value="90">last 90 days</option><option value="365">last 365 days</option><option value="all">everything recorded</option><option value="custom">pick dates\u2026</option></select> <span id="urange" hidden><label>from <input type="date" id="ufrom"></label> <label>to <input type="date" id="uto"></label></span> <label title="the e2e test workflows make deliberate failing calls; they are left out unless ticked"><input type="checkbox" id="utests"> include test calls</label> <select id="uconn" title="one agent (connection) only"><option value="">all agents</option></select> <label title="the same number of days just before (periods up to 92 days)"><input type="checkbox" id="ucmp" checked> compare with the days before</label> <label title="reloads while this tab is open and visible (today is re-read at most once a minute)"><input type="checkbox" id="uauto"> refresh every minute</label> <button id="uload">Load usage</button> <button id="ucsv" disabled>Download CSV (per tool)</button> <button id="ujson" disabled title="everything on this page, as loaded">Download all (JSON)</button> <button id="uwake" hidden>Wake runner and load</button> <span id="umsg"></span> <span id="uat" class="muted"></span></p>
@@ -1798,6 +1838,9 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <p>Restore these parts: <label><input type="checkbox" data-bp="profiles" checked> connections + presets</label> <label><input type="checkbox" data-bp="settings" checked> settings</label> <label><input type="checkbox" data-bp="tokens" checked> token page</label> <label><input type="checkbox" data-bp="connect" checked> connect-App approvals</label></p>
 <table><thead><tr><th>backup</th><th>time (UTC)</th><th>contents</th><th></th></tr></thead><tbody id="brows"></tbody></table><div id="bprev"></div><p class="muted" id="bstate"></p>
 </section><section data-v="server"${hid("server")}>
+<h2>Default admin page</h2>
+<p><label>ADMIN_UI <select id="uiChoice"><option${newUi?'':' selected'}>classic</option><option${newUi?' selected':''}>new</option></select></label>
+<button id="uiSettings" type="button">Review default</button> Classic is the default until you opt in. You can always open /admin/classic.</p>
 <h2>Tools listed directly</h2><p class="muted">Prefix listing (the default): these tools appear as their own tools (so a client can ask for confirmation per tool); unticked ones are still reachable through the <code>github</code> tool. Saved here AND to the repo variable LISTED_TOOLS (an LLM can change it there + run the workflow "Worker settings"). Applies to every connection.</p>
 <p id="lchecks"></p><p>Other tools: <input id="lextra" class="s28" placeholder="comma-separated tool names, e.g. get_job_logs"> <button id="lsave">Save</button> <button id="ldef">Default</button> <button id="lnone">None</button> <span id="lsmsg"></span></p>
 <h2>&#x1F5C2;&#xFE0F; Repos</h2><p class="muted">The repositories the server writes on its own (repo variables). Pick one in the box (your repositories are listed) and press <b>Save</b>; it must exist and be writable with the main token. A runner reads these when it starts: after a save press <b>Hand over now</b> (Status) to use it at once. Switching the audit log keeps the old one readable for the Usage page.</p>
@@ -1859,6 +1902,25 @@ const api=async(p,b,ms=25000)=>{const ac=new AbortController();const tm=setTimeo
 const pageErr=(x)=>{const t=String(x||"unknown error").replace(/[<>&"]/g,(c)=>({"<":"&lt;",">":"&gt;","&":"&amp;",'"':"&quot;"}[c]));const h='<span class="err"><b>Page error:</b> '+t+' (check the current state before retrying)</span>';const m=document.querySelector("#cpb .m");const cp=document.getElementById("cp");if(m&&cp&&cp.style.display==="block")m.innerHTML=h;else{const s=document.getElementById("smsg");if(s)s.innerHTML=h}const g=document.getElementById("gmsg");if(g){g.innerHTML=h;g.hidden=false}};
 window.addEventListener("error",(e)=>pageErr(e.message));window.addEventListener("unhandledrejection",(e)=>pageErr((e.reason&&e.reason.message)||e.reason));
 const esc=(s)=>String(s??"").replace(/[&<>"']/g,(c)=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const reviewUi=choice=>{
+  const sheet=$("uiReview"),apply=$("uiApply"),cancel=$("uiCancel");
+  $("uiSummary").textContent="Default admin page: ${newUi?'new':'classic'} → "+choice;
+  $("uiResult").textContent="";
+  cancel.onclick=()=>sheet.close();
+  apply.onclick=async()=>{
+    apply.disabled=cancel.disabled=true;
+    sheet.oncancel=e=>e.preventDefault();
+    try {
+      const {s,d}=await api("/admin/next-data/settings",{ADMIN_UI:choice});
+      if(s!==200||!d.ok)throw Error();
+      location.assign(choice==="new"?"${ADMIN_BOOKMARKS[V]}":"/admin/classic${V==='overview'?'':'/'+V}");
+    } catch { $("uiResult").textContent="Save unconfirmed. Reload to check the default."; }
+    finally {apply.disabled=cancel.disabled=false;sheet.oncancel=null;}
+  };
+  sheet.showModal();cancel.focus();
+};
+$("uiSwitch").onclick=()=>reviewUi("${newUi?'classic':'new'}");
+$("uiSettings").onclick=()=>reviewUi($("uiChoice").value);
 const csv=(v)=>v.split(",").map((x)=>x.trim()).filter(Boolean);
 const isoToLocal=(v)=>{if(!v)return"";const d=new Date(v);if(isNaN(d))return"";const p=(n)=>String(n).padStart(2,"0");return d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate())+"T"+p(d.getHours())+":"+p(d.getMinutes())};const localToIso=(v)=>{if(!v)return null;const d=new Date(v);return isNaN(d)?null:d.toISOString()};
 let tiers=[];let profs={};let uAuto=false;let paused=null;let pend=null;let tLoaded=false;let defTier;let curMode;const faOnNow=()=>(typeof faD!=="undefined"&&faD&&faD.cfg)?!!faD.cfg.on:undefined;
@@ -2345,7 +2407,7 @@ if($("faperm").options.length<2)$("faperm").innerHTML='<option value="">every pe
 $("fapol").innerHTML=d.connections.length?d.connections.map((c)=>'<tr data-fc="'+esc(c.id)+'"><td><code>'+esc(c.id)+'</code> '+esc(c.label||"")+'</td><td>'+esc(c.tier||"")+'</td><td><select data-fq><option value="">set\u2026</option>'+["off","1","2","3","4","5"].map((x)=>'<option>'+x+'</option>').join("")+'</select> <input data-fp class="s22" value="'+esc(faPol(c.full_app))+'"><div data-fchips></div><select data-fsign><option value="-">never (-)</option><option value="+">only (+)</option></select> <input data-fnew list="fadl" class="s12" placeholder="pattern: delete-* perm:issues kind:E"> <button type="button" data-fadd="1">add</button> <span data-fcnt class="muted"></span></td><td><button data-fs="1">Save</button></td></tr>').join(""):'<tr><td colspan="4" class="muted">no connections</td></tr>';
 $("fadl").innerHTML=["delete-*","graphql-*","graphql-mutation","kind:R","kind:O","kind:U","kind:E"].concat(d.permissions.map((p)=>"perm:"+p.key)).map((x)=>'<option value="'+esc(x)+'">').join("");
 for(const tr of document.querySelectorAll("#fapol tr[data-fc]"))faChips(tr);
-$("faov").innerHTML='App commands (full_app): '+(d.cfg.on?'<b class="warn">ON</b>'+(d.cfg.app?" with "+esc(d.cfg.app):"")+' <button id="faov_off" class="danger">Switch off now</button>':'<b>off</b>')+' \u00b7 <a href="/admin/commands">App commands page</a>';
+$("faov").innerHTML='App commands (full_app): '+(d.cfg.on?'<b class="warn">ON</b>'+(d.cfg.app?" with "+esc(d.cfg.app):"")+' <button id="faov_off" class="danger">Switch off now</button>':'<b>off</b>')+' \u00b7 <a href="${prefix}/commands">App commands page</a>';
 if($("faov_off"))$("faov_off").onclick=()=>faSet(false)}
 // second pass (gaAA01 #20): the policy text as chips (x removes one) + a live count of the commands it allows
 function faChips(tr){const i=tr.querySelector("[data-fp]");const t=i.value.split(",").join(" ").split(" ").filter((x)=>x);

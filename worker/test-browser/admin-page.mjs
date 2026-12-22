@@ -460,6 +460,37 @@ try {
   await page.click("#farows button[data-fu='create-an-issue']");
   step("App commands: Use builds a form with the body fields (title required)", await until(async () => (await page.locator("#farparams [data-fbf='title']").count()) === 1 && /title \*/.test(await page.locator("#farparams").innerText())));
 
+  // Use the existing synthetic session throughout, including the classic escape hatch.
+  const sessionId = async () => (await page.context().cookies()).find(c=>c.name==='gm_admin')?.value;
+  const originalSession = await sessionId();
+  for (const [width,height] of [[320,640],[390,844],[768,1024],[1024,1366],[1366,768],[1920,1080],[2560,1440]]) {
+    await page.setViewportSize({width,height});
+    for (const colorScheme of ['light','dark']) {
+      await page.emulateMedia({colorScheme});
+      const classic = await page.goto(base+'/admin');
+      await page.getByText('Try the new admin page',{exact:true}).waitFor();
+      await page.click('#uiSwitch');
+      await page.click('#uiApply');
+      await page.waitForURL(base+'/admin/next/home');
+      const modern = await page.goto(base+'/admin/connections');
+      await page.waitForURL(base+'/admin/next/agents');
+      const clean = async () => {
+        const html = await page.content();
+        return ![...KEYS,MASTER,PASSCODE,RUNNER_KEY].some(value=>html.includes(value));
+      };
+      const ok = !classic.request().redirectedFrom() &&
+        (await modern.request().redirectedFrom().response()).status()===302 && await clean();
+      await page.getByText('Back to classic',{exact:true}).click();
+      await page.waitForURL(base+'/admin/classic');
+      await page.click('nav.tabs a[href="/admin/classic/server"]');
+      await page.selectOption('#uiChoice',{label:'classic'});
+      await page.click('#uiSettings');
+      await page.click('#uiApply');
+      await page.waitForSelector('#uiSwitch:text-is("Make new the default")');
+      step(`Classic switch and return ${width}x${height} ${colorScheme}`,ok && !!originalSession &&
+        originalSession===await sessionId() && await clean());
+    }
+  }
   // Log out: back to the login box.
   loggedIn = false; // the reload after logout answers 401 by design
   await page.click("#out");

@@ -1,5 +1,28 @@
 # Admin page guide
 
+## Default admin page
+
+`ADMIN_UI` starts at `classic`. To preview without changing anyone's bookmarks, choose **Try the new admin page**. To opt in, choose **Make new the default**, review the change, then **Save default**. You can also choose `new` or `classic` on classic Server or new **More → Server settings** and select **Review default**. Cancel leaves the setting unchanged.
+
+**Back to classic** opens `/admin/classic` without changing the default. **Make classic the default** switches back after review. Neither switch restarts the runner, ends the session or asks for a password. Both pages use the same `/admin/api/*` routes.
+
+| Bookmark | `classic` (default) | `new` (302) | Always classic |
+| --- | --- | --- | --- |
+| `/admin` | Overview | `/admin/next/home` | `/admin/classic` |
+| `/admin/overview` | Overview | `/admin/next/home` | `/admin/classic/overview` |
+| `/admin/connections` | Connections | `/admin/next/agents` | `/admin/classic/connections` |
+| `/admin/tokens` | Tokens | `/admin/next/access` | `/admin/classic/tokens` |
+| `/admin/apps` | Apps | `/admin/next/access/apps` | `/admin/classic/apps` |
+| `/admin/commands` | Commands | `/admin/next/commands` | `/admin/classic/commands` |
+| `/admin/server` | Server | `/admin/next/more/server` | `/admin/classic/server` |
+| `/admin/maintenance` | Maintenance | `/admin/next/more/backups` | `/admin/classic/maintenance` |
+| `/admin/usage` | Usage | `/admin/next/more/usage` | `/admin/classic/usage` |
+| `/admin/all` | All sections | `/admin/next/home` | `/admin/classic/all` |
+
+Trailing slashes work too. Query strings are preserved. The GitHub App creation callback with code and state still finishes on classic Apps. Home replaces the combined view; find Sign-in, Checks and Events under More.
+
+The settings record includes the date you switch to `new`. After 14 days Home shows “Classic page can be retired - you decide.” This is an in-page reminder only. Nothing is removed or switched automatically. Switching back ends the trial; a later opt-in starts a fresh 14 days.
+
 ## New admin page (/admin/next, in progress)
 
 **More → Checks** shows each health suite and latest outcome. **Run all** offers one review and submits the same single-suite request as classic for each check. The existing 10-minute cooldown still applies per suite. Refresh reads results without starting workflows.
@@ -20,7 +43,7 @@ The page also manages directly listed tools, repository targets, rollover and re
 
 Each More page loads its own hashed script on first visit. The Commands console now shows a filtered refusal reason when available. It keeps an unknown execution outcome separate from a refusal; check the target before repeating.
 
-Select **Try the new page** in classic admin or open `/admin/next` while admin is enabled. Both pages share one login. Use the configured passcode/password mode at login only. Choose System, Light or Dark on this device. Navigation supports Back and Forward. Unfinished sections link to classic.
+Select **Try the new admin page** in classic admin or open `/admin/next` while admin is enabled. Both pages share one login. Use the configured passcode/password mode at login only. Choose System, Light or Dark on this device. Navigation supports Back and Forward.
 
 **Loading sections.** Login, navigation, appearance, Home, quota, shared controls and the review dialog load in `app.js`. Agents, Keys (GitHub access) and Commands each load one additional script on first visit. A failed download shows **Retry** for that section; a slow response cannot replace a different section after navigation. Reload the page if a deployment has retired the old hashed URL.
 

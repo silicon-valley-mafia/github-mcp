@@ -1810,7 +1810,7 @@ async function healthBody(env, detailed) {
 // the current GitHub variables to /admin/control { action: "settings" }; they are kept in KV "settings" and win over
 // the deploy-time copies, so a variable change applies within ~30 s without a redeploy. An empty value means
 // "unset" (built-in default), exactly like an unset variable at deploy time. No KV entry = deploy-time values.
-export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_session_minutes", "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN", "QUEUE_SHARE_MAX"];
+export const SETTING_KEYS = ["admin_stop_commands", "admin_stop_code", "admin_session_minutes", "cf_quota_saver", "cf_quota_saver_percent", "cf_quota_alert_percents", "DEFAULT_TIER", "PROFILES", "AUDIT", "MCP_ALLOWED_ORIGINS", "TOOL_LISTING", "RUNNER_LAYOUT", "LISTED_TOOLS", "MCP_MAX_BODY_MB", "OAUTH", "RUNNER_STUCK_MIN", "QUEUE_SHARE_MAX", "ADMIN_UI"];
 const SETTINGS_TTL_MS = 30000;
 let settingsMem = { v: undefined, at: 0 };
 // A failed refresh never renews the memo. Keep the last successful document
@@ -1887,6 +1887,7 @@ async function withSettings(env) {
   const s = await runtimeSettings(env);
   if (!s || !s.values) return env;
   const out = Object.create(env); // bindings and secrets stay on the prototype
+  if (s.adminUiSince) out.adminUiSince = s.adminUiSince;
   for (const k of SETTING_KEYS) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
   // 3d: the timed-mirror rows are overlaid only while the mirror is on (off: exactly SETTING_KEYS, as before 3d)
   if (mirrorOn(env)) for (const k of TIMED_MIRROR_SETTING_NAMES) if (k in s.values) out[k] = s.values[k] === "" ? undefined : s.values[k];
