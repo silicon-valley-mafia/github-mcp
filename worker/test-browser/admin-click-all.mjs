@@ -1127,6 +1127,17 @@ try {
       admin.storageFixture(true);
       await page.setViewportSize({width,height:900});await page.emulateMedia({colorScheme});
       await openLogged('/admin/server');await page.waitForSelector(rotate+':enabled');
+      await page.waitForSelector('#lwFlush:enabled');
+      const logs=page.locator('#logWrites');
+      step('Log writes live counters',await logs.locator('input').count()===9 && (await logs.innerText()).includes('Journal backlog: 3'));
+      await logs.locator('#lw-LOG_BATCH_FILES').fill('32');
+      await logs.locator('#lwSave').click();
+      await logs.getByText('Saved. Applies on the next runner pull.').waitFor();
+      await logs.locator('#lwRefresh').click();
+      await logs.locator('#lwFlush').click();
+      await logs.getByText('Flush complete.').waitFor();
+      step('Log writes save and audited flush',JSON.parse(admin.m.get('log_writes_v1')).LOG_BATCH_FILES===32 &&
+        admin.m.get('admin').includes('owner requested Flush now') && (await logs.innerText()).includes('Journal backlog: 0'));
       const panel=page.locator('#rpstorage');
       const label='Repos '+width+' '+colorScheme;
       step(label+' five roles, size, history and rollover',await panel.locator('button').count()===5 &&

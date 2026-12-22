@@ -74,6 +74,7 @@ import {signingStatus} from './signing-key.js';
 export const VERSION = "0.42.0";
 import { policyOn, policyScope, seedPolicy } from './policy-copy.js';
 import { flushPolicy, tracking } from './policy-follow.js';
+import {logKey,logConfig} from './admin-next/log-writes.js';
 import { handleAdmin, adminCleanupTick, snapshotTick, recoverStorage, getRepoVariables } from './admin.js';
 import { coordinate,validPlan } from './storage-roles.js';
 import { lateFailure,storageCommand } from './storage-recovery.js';
@@ -1989,6 +1990,26 @@ async function storageCall(env,action,role,repo,layer='a') {
   await r.body?.cancel();
   return r.status===204;
 }
+export async function logRunners(env,flush){
+  if(env.PC_PROVIDER==='on')return [];
+  const rows=await Promise.all(['a','b'].map(async role=>{
+    try{
+      const runner=await getRunner(env,true,role);
+      if(!runner)return null;
+      const r=await runnerFetch(env,runner,'/log-writes',{method:flush?'POST':'GET',redirect:'manual',
+        headers:{'x-runner-key':env.RUNNER_KEY},signal:AbortSignal.timeout(flush?20000:5000)});
+      if(!r.ok)return null;
+      const d=await r.json(),row={role,last_flush:null};
+      for(const k of ['batches','files_per_batch','api_calls_saved','journal_pending']){
+        if(!Number.isFinite(d[k])||d[k]<0)return null;
+        row[k]=d[k];
+      }
+      if(d.last_flush && Number.isFinite(Date.parse(d.last_flush)))row.last_flush=new Date(d.last_flush).toISOString();
+      return row;
+    }catch{return null}
+  }));
+  return rows.filter(Boolean);
+}
 export async function runnerLive(env) {
   const runner = await getRunner(env);
   if (!runner) return null;
@@ -2288,7 +2309,14 @@ export default {
       }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        return json(await runnerTokens(env),200,await runnerSaverOn(env,'tokens') ? {'x-cf-quota-saver':'on'} : {});
+        const headers=await runnerSaverOn(env,'tokens') ? {'x-cf-quota-saver':'on'} : {};
+        if(request.headers.get('x-log-settings')==='1'){
+          try{
+            const saved=await env.STATE.get(logKey,'json');
+            if(saved)headers['x-log-settings']=JSON.stringify(logConfig(saved));
+          }catch{} // A failed settings read must not interrupt credential refresh.
+        }
+        return json(await runnerTokens(env),200,headers);
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
@@ -2338,7 +2366,7 @@ export default {
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
         const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
-        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, closeE2e, checkE2eSave, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, closeE2e, checkE2eSave, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, logRunners, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
         flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;

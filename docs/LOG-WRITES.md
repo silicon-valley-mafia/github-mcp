@@ -36,3 +36,23 @@ Owner `server_info.audit_log` retains original fields and adds `batches`, `files
 The outgoing runner waits for GitHub publication, rather than copying private log contents to Worker KV. This costs zero additional KV writes and no extra GitHub requests on an empty journal. `finishLogs` starts the journal drain alongside the final tail and any keeper sweep. While records remain, it awaits retries after 100, 200, 400, 800 and then 1000 ms per retry, within one deadline. A final check includes late admissions. Retries reuse the same pinned destination, log IDs, head reconciliation and existing write pacing. Records are removed only after confirmation.
 
 The shared deadline is `AUDIT_SHUTDOWN_MS` (default 20000 ms, range 1000–60000 ms), or 5000 ms on memory restart. An Actions cancellation may give run.sh only 4 seconds. A transient failure that clears within the drain window no longer requires a successor to read the old VM disk. If GitHub remains unavailable through exit, the runner reports the unconfirmed count and retains the disk journal. This is not a cross-VM replica: forced VM destruction before confirmation can still lose those rows. No credential or log payload is sent to Worker KV.
+
+## Admin controls (hosted runner)
+
+Open **Log writes** in classic Settings or **More → Server settings** in `/admin/next`. Save writes one validated snapshot to Worker KV `log_writes_v1` and records an admin event. The existing authenticated token pull carries the settings on startup and subsequent refreshes, with one additional KV read per opted-in poll. No redeploy is needed. A failed pull keeps the previous settings. Worker KV propagation can defer a change to a later poll.
+
+| Environment variable | Default | Allowed | Meaning |
+|---|---|---|---|
+| LOG_BATCH | on | on/off | Combine compatible journal records. Off publishes each write separately. |
+| LOG_FLUSH_SECONDS | 60 | 1–3600 | Seconds between automatic drains. |
+| LOG_BATCH_KB | 256 | 1–16384 | Size trigger in 1024-byte units. An indivisible record may exceed it. |
+| LOG_BATCH_FILES | 100 | 2–200 | File ceiling including paired indexes and usage. |
+| LOG_COALESCE_HEARTBEATS | on | on/off | Keep one heartbeat per minute. |
+| LOG_SKIP_IDENTICAL | on | on/off | Avoid unchanged tail and tree publications. |
+| LOG_GROUP_KEEPER | on | on/off | Group completed job logs with a shared index. |
+| LOG_SHUTDOWN_RETRIES | 20 | 0–100 | Additional drain attempts after the initial flush. |
+| LOG_SHUTDOWN_SECONDS | 20 | 1–60 | Retry window bounded by the outer shutdown deadline. |
+
+These process environment values are startup fallbacks. A saved admin snapshot takes precedence, including over `AUDIT_FLUSH_MS`, which otherwise applies when `LOG_FLUSH_SECONDS` is unset. `server_info.audit_log.settings` shows active values. The shared disk journal and immediate critical, security and emergency flushes cannot be disabled by these controls. Existing PC and file sink policies are separate.
+
+Refresh log numbers reads both registered hosted runners without waking them. **Flush now** requires a current admin session and logs the request before contacting the runners. An offline runner is not a confirmed flush. Pending records remain journaled for retry.

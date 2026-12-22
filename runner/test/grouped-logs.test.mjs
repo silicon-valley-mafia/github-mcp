@@ -163,6 +163,52 @@ test('persistent outage respects one shutdown deadline and leaves the journal re
   assert.equal(restarted.metrics().written,1);
 });
 
+test('log write environment defaults and documentation match the admin fields',async()=>{
+  const {logEnv}=await import('../grouped-logs.mjs');
+  const {logFields,logConfig}=await import('../../worker/src/admin-next/log-writes.js');
+  const doc=fs.readFileSync(new URL('../../docs/LOG-WRITES.md',import.meta.url),'utf8');
+  assert.deepEqual(logEnv({}),logConfig());
+  for(const [key,[,def,,lo,hi]] of Object.entries(logFields)){
+    const flag=typeof def==='boolean';
+    assert.ok(doc.includes('| '+key+' | '+(flag?'on':def)+' | '+(flag?'on/off':lo+'–'+hi)+' |'),key);
+    assert.equal(logEnv({[key]:flag?'off':String(lo)})[key],flag?false:lo);
+    assert.equal(logEnv({[key]:'invalid'})[key],def);
+  }
+});
+
+test('live settings: file cap, keeper grouping and batching switches retain mandatory journal',async t=>{
+  const f=fixture(t),w=f.open();
+  w.configure({LOG_BATCH_FILES:3,LOG_FLUSH_SECONDS:7});
+  assert.equal(w.interval,7000);
+  const k=makeLogKeeper({gh:f.gh,config:logKeepConfig(f.env),writer:w});
+  assert.equal((await k.sweep()).copied.length,6);
+  assert.equal(w.metrics().batches,3);
+  f.files.clear();
+  w.configure({LOG_GROUP_KEEPER:false});
+  assert.equal((await k.sweep()).copied.length,6);
+  assert.equal(w.metrics().batches,9);
+  w.configure({LOG_BATCH:false,LOG_COALESCE_HEARTBEATS:false,LOG_SKIP_IDENTICAL:false});
+  w.audit.add([event]);w.audit.add([event]);
+  assert.equal(w.metrics().journal_pending,2);
+  await w.flush();
+  assert.equal(w.metrics().batches,11);
+  assert.throws(()=>w.configure({LOG_BATCH_FILES:0}));
+  assert.equal(w.settings().LOG_BATCH,false);
+});
+
+test('shutdown configuration limits retry count and timeout; zero retries still flushes',async t=>{
+  for(const [retries,seconds,n] of [[0,20,1],[2,20,3],[20,1,4]]){
+    const f=fixture(t),w=f.open();
+    w.configure({LOG_SHUTDOWN_RETRIES:retries,LOG_SHUTDOWN_SECONDS:seconds});
+    f.offline(true);w.audit.add([event]);
+    let ms=0;
+    await finishLogs(w,{stop(){}},()=>{},{drain(){}},{pending(){}},null,20000,
+      {now:()=>ms,sleep:async delay=>{ms+=delay}});
+    assert.equal(w.metrics().failures,n);
+    assert.equal(w.metrics().journal_pending,1);
+  }
+});
+
 test('Stop, handover, SIGTERM and memory restart share final drain including late keeper writes',async t=>{
   const f=fixture(t),w=f.open(),stops=[];
   w.audit.add([event]);

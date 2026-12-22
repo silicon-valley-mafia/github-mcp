@@ -547,10 +547,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // #131 extra tokens: secret EXTRA_GH_PATS (B) + the admin page list fetched from the Worker (A).
   // Reuse the authenticated poll; never slow revocation or App approval checks.
   let saverUntil = 0;
+  let applyLogSettings,initialLogs;
   const saving = () => Date.now() < saverUntil;
   const quotaFetch = async (url, init) => {
+    if(String(url).endsWith('/runner/tokens'))init={...init,headers:{...init.headers,'x-log-settings':'1'}};
     const response = await fetch(url, init);
     if (response.ok && String(url).endsWith('/runner/tokens')) {
+      const raw=response.headers.get('x-log-settings');
+      if(raw)try{
+        const values=JSON.parse(raw);
+        if(applyLogSettings)applyLogSettings(values);else initialLogs=values;
+      }catch{console.warn('Invalid log settings; keeping previous values')}
       const now = Date.now();
       saverUntil = response.headers.get('x-cf-quota-saver') === 'on'
         ? Math.min(now + 180000, (Math.floor(now / 86400000) + 1) * 86400000) : 0;
@@ -601,10 +608,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     rateSample: () => (pool.stats().sources || []).filter((s) => s.enabled && Number.isFinite(s.remaining))
       .map((s) => ({ source: s.name, remaining: s.remaining, limit: s.limit })),
   });
+  applyLogSettings=writer.configure;
+  if(initialLogs)try{writer.configure(initialLogs)}catch{console.warn('Invalid initial log settings')}
   const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : writer.audit;
   audit.groupStats=()=>{
     const {batches,files_per_batch,api_calls_saved,journal_pending,skipped}=writer.metrics();
-    return {batches,files_per_batch,api_calls_saved,journal_pending,skipped};
+    return {batches,files_per_batch,api_calls_saved,journal_pending,skipped,settings:writer.settings()};
   };
   const interval=sink.mode==='file'?auditSettings().flushMs:writer.interval;
   writer.flush();
@@ -691,6 +700,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       side.primary(req,res).catch(()=>{try{res.writeHead(500);res.end()}catch{}});
       return;
     }
+    if(req.url==='/log-writes'){
+      if(!keyOk(req)){res.writeHead(401);res.end();return}
+      if(!['GET','POST'].includes(req.method)){res.writeHead(405);res.end();return}
+      const send=()=>{
+        const {batches,files_per_batch,api_calls_saved,journal_pending,last_flush}=writer.metrics();
+        res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});
+        res.end(JSON.stringify({batches,files_per_batch,api_calls_saved,journal_pending,last_flush}));
+      };
+      if(req.method==='GET')send();
+      else Promise.all([writer.flush(),sink.mode==='file'?audit.flush():null]).then(send,()=>{res.writeHead(503);res.end()});
+      return;
+    }
     if(req.method==='POST' && ['/storage/rotate','/storage/refresh'].includes(req.url)) {
       if(!keyOk(req)){res.writeHead(401);res.end();return;}
       if(!liveStorage){res.writeHead(409);res.end();return;}
@@ -703,10 +724,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     filed(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} });
   })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${interval / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
-  if(audit.enabled || process.env.LOG_KEEP_REPO)setInterval(()=>{
-    writer.flush();
-    if(sink.mode==='file')audit.flush().catch(()=>{});
-  },interval).unref();
+  if(writer.audit.enabled || process.env.LOG_KEEP_REPO)writer.start();
+  if(sink.mode==='file')setInterval(()=>audit.flush().catch(()=>{}),interval).unref();
   { // Accepted background work must drain even with audit and live logs off.
     // Last audit flush (+ #194 last live log) on shutdown. 8 s was too short for a full batch to the log repo (several
     // GitHub calls); run.sh waits AUDIT_SHUTDOWN_MS + 5 s for this process before killing it.
