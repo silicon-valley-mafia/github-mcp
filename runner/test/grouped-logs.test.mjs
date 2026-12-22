@@ -132,6 +132,37 @@ test('tail skips timestamp-only changes and resolves the next role; failed batch
   assert.equal(w.metrics().journal_pending,0);
 });
 
+test('handover waits through repeated publication failures without duplicating audit or usage',async t=>{
+  const f=fixture(t),w=f.open(),waits=[];
+  let ms=0;
+  w.audit.add([event]);
+  f.offline(true);
+  const options={now:()=>ms,sleep:async delay=>{
+    waits.push(delay);ms+=delay;
+    if(waits.length===3)f.offline(false);
+  }};
+  await finishLogs(w,{stop(){}},()=>{},{drain(){}},{pending(){}},null,2000,options);
+  assert.deepEqual(waits,[100,200,400]);
+  assert.equal(w.metrics().journal_pending,0);
+  assert.equal(w.metrics().failures,3);
+  assert.equal(w.metrics().written,1);
+  assert.equal(JSON.parse(f.files.get('github-mcp-usage/2026-12/2026-12-22.json')).events,1);
+});
+
+test('persistent outage respects one shutdown deadline and leaves the journal replayable',async t=>{
+  const f=fixture(t),w=f.open();
+  let ms=0;
+  w.audit.add([event]);f.offline(true);
+  await finishLogs(w,{stop(){}},()=>{},{drain(){}},{pending(){}},null,450,
+    {now:()=>ms,sleep:async delay=>{ms+=delay}});
+  assert.equal(ms,450);
+  assert.equal(w.metrics().journal_pending,1);
+  f.offline(false);
+  const restarted=f.open();
+  await restarted.flush();
+  assert.equal(restarted.metrics().written,1);
+});
+
 test('Stop, handover, SIGTERM and memory restart share final drain including late keeper writes',async t=>{
   const f=fixture(t),w=f.open(),stops=[];
   w.audit.add([event]);

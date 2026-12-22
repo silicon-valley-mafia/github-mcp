@@ -601,7 +601,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     rateSample: () => (pool.stats().sources || []).filter((s) => s.enabled && Number.isFinite(s.remaining))
       .map((s) => ({ source: s.name, remaining: s.remaining, limit: s.limit })),
   });
-  const audit=sink.mode==='file'?makeAuditLog({local:true,appendText:makeFileAppend(sink.dir)}):writer.audit;
+  const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : writer.audit;
   audit.groupStats=()=>{
     const {batches,files_per_batch,api_calls_saved,journal_pending,skipped}=writer.metrics();
     return {batches,files_per_batch,api_calls_saved,journal_pending,skipped};
@@ -617,7 +617,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const memory = makeMemoryGuard({ onRestart: () => {
     console.log("memory above MEM_RESTART_PCT with no call running: restarting the runner server");
     const done = () => process.exit(75);
-    Promise.race([finalLogs(5000),new Promise(r=>setTimeout(r,5000))]).finally(done);
+    Promise.race([finalLogs(5000),new Promise(r=>setTimeout(r,5000))]).finally(()=>{
+      if(writer.metrics().journal_pending)console.error('Memory restart: pending log journal will replay on restart');
+      done();
+    });
   } });
   // After a planned restart the old git sessions / gh scratch folders belong to nobody: delete them (#79 part 5).
   if (Number(process.env.RUNNER_RESTARTS) > 0) {
@@ -712,6 +715,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       Promise.allSettled([h.downloads.drain(),finalLogs(shutdownMs(process.env))]),
       new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => {
         const pending = h.downloads.pending();
+        const remaining=writer.metrics().journal_pending;
+        if(remaining)console.error(`Shutdown deadline: ${remaining} journal records not confirmed; retain the runner disk`);
         if (pending.length) console.error('Download shutdown deadline; verify unresolved saves before retrying', JSON.stringify(pending));
         process.exit(0);
       }));

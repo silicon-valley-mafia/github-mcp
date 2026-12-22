@@ -228,8 +228,20 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
     close(){closing=true;return flush()},interval:env.AUDIT_FLUSH_MS?cfg.flushMs:60000};
 }
 
-export async function finishLogs(writer,heartbeat,stopKeeper,liveLog,logKeeper,fileAudit,deadlineMs){
+export async function finishLogs(writer,heartbeat,stopKeeper,liveLog,logKeeper,fileAudit,deadlineMs,
+  {now=Date.now,sleep=ms=>new Promise(r=>setTimeout(r,ms))}={}){
+  const until=now()+deadlineMs;
   heartbeat.stop();stopKeeper();
-  await Promise.allSettled([writer.close(),liveLog.drain('stop',{deadlineMs}),fileAudit?.flush(),logKeeper.pending()]);
-  await writer.flush();
+  // Retry independently of slow producers, then check for late admissions.
+  // The caller's outer deadline also bounds a hung network request.
+  async function retry(first){
+    await first;
+    for(let delay=100;writer.metrics().journal_pending && now()<until;delay=Math.min(1000,delay*2)){
+      await sleep(Math.min(delay,until-now()));
+      if(now()>=until)return;
+      await writer.flush();
+    }
+  }
+  await Promise.allSettled([retry(writer.close()),liveLog.drain('stop',{deadlineMs}),fileAudit?.flush(),logKeeper.pending()]);
+  if(now()<until)await retry(writer.flush());
 }

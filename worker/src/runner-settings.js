@@ -55,7 +55,7 @@ export const RUNNER_SETTINGS = {
   // (audit.mjs, live-log.mjs, log-keeper.mjs, storage-watch.mjs); a test keeps them in step. No `off` = "off" refused.
   AUDIT_FLUSH_MS: {
     def: 30000, lo: 5000, hi: 3600000, unit: "ms", group: "logs",
-    help: "Logs: explicit audit interval (5000 ms .. 3600000 ms). With no override the hosted GitHub journal flushes every 60 s or 256 KiB; critical events flush immediately. Legacy and file default: 30 s.",
+    help: "Logs: write the buffered audit lines to the audit log repo every this many ms (5000 = 5 s .. 3600000 = 1 hour). Longer = fewer, bigger commits.",
   },
   AUDIT_FLUSH_AT: {
     def: 0, lo: 10, hi: 5000, off: 0, unit: "events", group: "logs",
@@ -63,7 +63,7 @@ export const RUNNER_SETTINGS = {
   },
   AUDIT_MAX_BUFFER: {
     def: 5000, lo: 100, hi: 100000, unit: "events", group: "logs",
-    help: "Logs: 100 .. 100000 lines. Hosted GitHub journal: trigger an early flush instead of dropping entries. Legacy memory sinks drop the oldest lines and write a buffer_overflow note.",
+    help: "Logs: most audit lines kept in memory while a write is pending or failing; beyond it the oldest are dropped and a buffer_overflow note is written (100 .. 100000).",
   },
   HEARTBEAT_MIN: {
     def: 5, lo: 1, hi: 60, off: 0, unit: "minutes", group: "logs",
