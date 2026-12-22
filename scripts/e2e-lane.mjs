@@ -8,7 +8,18 @@ function credentials(env){
     authorization:`Bearer ${String(env.MCP_KEY||'').trim().split(/[\s,]+/)[0]}`};
 }
 
-export function harness(env,send,record,mask=()=>{}){
+// Only fixed categories are safe to print: fetch errors can contain the
+// private hostname, response bytes, or request details.
+function transportReason(error){
+  const code=error?.cause?.code ?? error?.code;
+  if(['ENOTFOUND','EAI_AGAIN','ENODATA'].includes(code))return 'DNS';
+  if(error?.name==='TimeoutError' || ['ETIMEDOUT','UND_ERR_CONNECT_TIMEOUT'].includes(code))return 'timeout';
+  return 'transport';
+}
+
+export function harness(env,send,record,mask=()=>{},{
+  note=()=>{},now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+}={}){
   const base=String(env.WORKER_URL||'').replace(/\/+$/,'');
   const mode=env.E2E_LANE || 'hybrid';
   const sample=env.E2E_WORKER_SAMPLE?.trim() || '0.1';
@@ -37,19 +48,36 @@ export function harness(env,send,record,mask=()=>{}){
       const headers={'x-e2e-tunnel-key':env.E2E_TUNNEL_KEY,'x-mcp-test':'1'};
       // Edge registration can precede DNS propagation for a new side origin.
       // Retry only transient readiness failures, never auth or a run mismatch.
-      let probe;
+      const side=d.side===true;
+      const deadline=now()+30000;
+      const delays=[1000,2000,4000,5000,5000,5000,5000];
       for(let attempt=0;;attempt++){
+        const remaining=deadline-now();
+        if(remaining<=0)return disable();
+        const label=`${side?'side':'primary'} run ${d.run} probe ${attempt+1}: `;
         record('probe');
+        let probe;
         try {
-          probe=await send(d.origin+'/status',{headers,redirect:'error',signal:AbortSignal.timeout(8000)});
-          if(![502,503,530].includes(probe.status))break;
-          await probe.body?.cancel();
-        } catch { /* DNS or transport not ready */ }
-        if(d.side!==true || attempt>=2)return disable();
-        await new Promise(resolve=>setTimeout(resolve,1000));
+          probe=await send(d.origin+'/status',{headers,redirect:'error',
+            signal:AbortSignal.timeout(Math.min(8000,remaining))});
+        } catch(error) { note(label+transportReason(error)); }
+        if(probe){
+          const status=`HTTP ${probe.status}`;
+          if(probe.ok){
+            let body;
+            try {body=await probe.json()} catch {note(label+status+' invalid reply');return disable()}
+            if(String(body?.run_id)!==d.run){note(label+status+' wrong run');return disable()}
+            note(label+status+' ready');
+            current={origin:d.origin,headers,used:0};
+            return;
+          }
+          note(label+status);
+          try{await probe.body?.cancel()}catch{}
+          if(![502,503,530].includes(probe.status))return disable();
+        }
+        if(!side || attempt>=delays.length || now()+delays[attempt]>=deadline)return disable();
+        await sleep(delays[attempt]);
       }
-      if(!probe.ok || String((await probe.json()).run_id)!==d.run)return disable();
-      current={origin:d.origin,headers,used:0};
     }catch{disable()}
   }
   function refresh(){
