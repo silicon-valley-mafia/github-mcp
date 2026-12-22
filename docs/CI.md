@@ -45,6 +45,12 @@ The pooled REST adapter keys validators by the selected credential, URL and repr
 
 Only explicit `MCP-Protocol-Version: 2025-03-26` supports small read batches on the Actions path. Use 1–4 unique IDs, at most 16,384 input characters, and at most 256 KiB per reply. Use `ping` or direct `get_`, `list_`, `search_`, `read_` tools classified as reads. The Worker preflights the entire array, shares transport authentication, then applies the normal policy, rate and audit checks per member in order. Other versions keep the existing array refusal.
 
+### Runner poll budget (G5)
+
+`node --test worker/test/do-diet.test.mjs` counts Worker-to-object requests, not GitHub or loopback traffic. With Analytics configured and cold full settings, one day of paired health and token polls costs 1,440 requests instead of 2,880 (1,920 at saver cadence before pairing). Separate isolates may save nothing. Only the two quota switches are shared, once across opposite poll types, for less than 30 seconds from lookup start. The Worker still evaluates the current quota sample, reads the role registration and pulls credentials afresh. With Analytics absent both hint paths cost zero.
+
+Separately, 144 cold storage reads cost 144 instead of 288 requests and skip 144 settings KV reads. Mutations still load settings. Neither optimization adds KV writes. These are isolated replay budgets, not additive production savings.
+
 ### One-time provisioning after merge
 
 1. On `main`, run `gh workflow run e2e-tunnel-key.yml --ref main` in the repository. This uses the existing App signer (`GH_APP_ID`, `GH_APP_PRIVATE_KEY`, optional `GH_APP_INSTALLATION_ID`). The installation must have repository **Secrets: write**. The workflow requests that permission for this repo only, checks for an existing secret, and otherwise generates 32 random bytes. It does not deploy.
