@@ -57,18 +57,25 @@ export function isPrivateIp(ip) {
       (x === 198 && y === 51 && z === 100) || (x === 203 && y === 0 && z === 113);
   }
   if (net.isIPv6(a)) {
-    // Global unicast only. Excludes compatible/mapped IPv4, NAT64 and
-    // site-local addresses even if the embedded IPv4 would be public.
     const full = expandV6(a);
     if (!full || a.includes("%")) return true;
-    const first = parseInt(full[0],16), second = parseInt(full[1],16);
+    const words=full.map(x=>parseInt(x,16));
+    const [first,second,third,hi,u,tail,lastHi,lastLo]=words;
+    const embedded=(x,y)=>isPrivateIp([x>>8,x&255,y>>8,y&255].join("."));
+    // Only explicit translation prefixes are exceptions to global unicast.
+    // IPv4-compatible ::/96 is not IPv4-mapped ::ffff:0:0/96.
+    if(words.slice(0,5).every(x=>x===0) && tail===0xffff)return embedded(lastHi,lastLo);
+    if(first===0x64 && second===0xff9b){
+      if((third===0 || third===1) && !hi && !u && !tail)return embedded(lastHi,lastLo);
+      // Local /48 RFC 6052 layout: 16 bits, reserved zero octet, 16 bits.
+      if(third===1 && !(u>>8) && !(tail&255) && !lastHi && !lastLo)
+        return embedded(hi,((u&255)<<8)|(tail>>8));
+      return true;
+    }
     if (first < 0x2000 || first > 0x3fff) return true;
     // 2001::/23 includes Teredo (2001::/32). Also exclude documentation.
     if (first === 0x2001 && (second < 0x200 || second === 0xdb8)) return true;
-    if (first === 0x2002) { // preserve the embedded IPv4 check for 6to4
-      const lo = parseInt(full[2],16);
-      return isPrivateIp([second >> 8, second & 255, lo >> 8, lo & 255].join("."));
-    }
+    if (first === 0x2002) return embedded(second,third);
   }
   return false;
 }
@@ -83,6 +90,7 @@ function expandV6(a) {
 }
 export function isPrivateHost(host) {
   const h = String(host || "").toLowerCase().replace(/\.+$/, "");
+  if(h.startsWith("[") && h.endsWith("]") && net.isIPv6(h.slice(1,-1)))return isPrivateIp(h);
   return !h || PRIVATE_HOST_RE.test(h) || isPrivateIp(h);
 }
 const encPath = (p) => String(p).split("/").map(encodeURIComponent).join("/");

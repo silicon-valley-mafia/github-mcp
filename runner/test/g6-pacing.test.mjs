@@ -5,6 +5,15 @@ import {runInternal,withCallContext} from '../call-context.mjs';
 import {createHandler} from '../aggregator.mjs';
 import {writeLane} from '../write-lane.mjs';
 
+for(const bad of [Infinity,-Infinity,NaN])test(`S6a: ${bad} cooldown defaults to 60 seconds`,async()=>{
+  let t=12345,wake;
+  const lane=writeLane(()=>t,{setTimeout(fn,ms){wake={fn,ms}},clearTimeout(){}});
+  lane.limit(bad);
+  const job=lane.acquire('/git/blobs','POST',t+61000);
+  assert.equal(wake.ms,60000);
+  t+=wake.ms;wake.fn();await job;lane.release();
+});
+
 test('S6a: even an excessive cooldown ends at one hour, then strict mode applies',async()=>{
   let now=42,wake;
   const lane=writeLane(()=>now,{setTimeout(fn,ms){wake={fn,ms}},clearTimeout(){}});

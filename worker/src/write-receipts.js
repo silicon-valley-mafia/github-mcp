@@ -145,12 +145,29 @@ export async function claimWrite(env,principal,{name,arguments:args},generation)
       if(await hash(text)===claim.result && eligible(env,name,args,text))replay=JSON.parse(text);
     } catch { /* rotated key or damaged ciphertext: never execute again */ }
   }
+  const acknowledge=async(op,result,packed)=>{
+    for(let attempt=0;attempt<2;attempt++){
+      try { if((await send(op,result,packed))?.kind==='ok')return true; }
+      catch { /* transient receipt failure; never repeat the write */ }
+    }
+    return false;
+  };
   const hold=async()=>{
-    if(claim.kind==='run')await send('hold').catch(()=>{});
+    if(claim.kind==='run')await acknowledge('hold');
   };
   // Keep a still-running forward from racing the initial alarm. No extra
   // receipt traffic for normal writes or for abandoned, unforwarded claims.
-  const watch=()=>claim.kind==='run' ? setTimeout(hold,CLAIM-30_000) : undefined;
+  const watch=(signal,ctx)=>{
+    if(claim.kind!=='run')return;
+    const timer=setTimeout(hold,CLAIM-30_000);
+    const aborted=()=>ctx.waitUntil(hold());
+    if(signal?.aborted)aborted();
+    else signal?.addEventListener('abort',aborted,{once:true});
+    return ()=>{
+      clearTimeout(timer);
+      signal?.removeEventListener('abort',aborted);
+    };
+  };
   return {...claim,replay,hold,watch, async settle(result,error=null) {
     if (claim.kind!=='run') return;
     try {
@@ -170,11 +187,7 @@ export async function claimWrite(env,principal,{name,arguments:args},generation)
         } catch { /* sealing is optional; the durable completion is not */ }
         // Retry only the idempotent acknowledgement, never the tool.
         // A lost response after commit cannot replace or extend that result.
-        for(let attempt=0;attempt<2;attempt++){
-          try { if((await send('finish',digest,packed))?.kind==='ok')return; }
-          catch { /* transient receipt failure */ }
-        }
-        await hold();
+        if(!await acknowledge('finish',digest,packed))await hold();
       }
     } catch { /* The original durable claim remains authoritative. */ }
   }};

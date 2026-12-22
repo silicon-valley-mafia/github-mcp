@@ -62,8 +62,8 @@ export function writeLane(now,timers) {
     },
     release(){active--;pump()},
     limit(until){
-      const ceiling=now()+3_600_000;
-      next=Math.max(next,Number.isFinite(until)?Math.min(until,ceiling):ceiling);
+      const t=now();
+      next=Math.max(next,Number.isFinite(until)?Math.min(until,t+3_600_000):t+60_000);
       strictUntil=next+300000;
       pump();
     },

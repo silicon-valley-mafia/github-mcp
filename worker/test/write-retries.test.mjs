@@ -74,10 +74,10 @@ async function fixture(t,maxPending=200) {
     return response;
   });
   async function call(id,args={},name='create_issue',key=env.MCP_KEY,headers={}) {
-    const request=new Request('https://fixture.workers.dev/mcp',{method:'POST',
+    const request=new Request('https://fixture.workers.dev/mcp',{method:'POST',signal:hooks.signal,
       headers:{...headers,authorization:'Bearer '+key,'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:{owner:'o',repo:'r',title:'private input',...args}}})});
-    const res=await worker.fetch(request,env,{waitUntil:p=>waits.push(p)});
+    const res=await worker.fetch(request,env,{waitUntil:p=>{waits.push(p);hooks.retained?.(p)}});
     const m=await res.json();
     assert.equal(m.id,id,JSON.stringify(m));
     return {result:m.result,error:m.error,delay:res.headers.get('retry-after')};
@@ -498,6 +498,72 @@ test('S6a: slow active forward survives alarm and retry before it finishes',asyn
   }finally{release();await slow;}
   assert.ok((await f.call(3,keyedArgs)).result._meta.idempotent_replay);
   assert.equal(f.counts.executions,1);
+});
+
+for(const failure of ['before','after','both'])test(`S6a: hold failure ${failure} retries only the receipt once`,async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t),ns=f.env.WRITE_RECEIPTS,get=ns.get,holds=[];
+  ns.get=id=>({fetch:async(url,init)=>{
+    if(JSON.parse(init.body).op==='hold'){
+      holds.push(init.body);
+      if(failure==='both')return new Response(null,{status:503});
+      if(holds.length===1){
+        if(failure==='after')await get(id).fetch(url,init);
+        throw Error('hold unavailable');
+      }
+    }
+    return get(id).fetch(url,init);
+  }});
+  f.lose();
+  assert.match((await f.call(1,keyedArgs)).result.content[0].text,/^OUTCOME_UNKNOWN/);
+  assert.equal(holds.length,2);
+  assert.equal(holds[0],holds[1]);
+  now+=failure==='both'?179999:899999;
+  f.restart(true);
+  assert.match((await f.call(2,keyedArgs)).result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+  assert.equal(f.counts.executions,1);
+});
+
+for(const pc of [false,true])test(`S6a: abort after ${pc?'PC':'hosted'} dispatch retains hold until settlement`,async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t),controller=new AbortController();
+  f.hooks.signal=controller.signal;
+  let ready,release,pcCalls=0;
+  if(pc){
+    let started;
+    ready=new Promise(r=>started=r);
+    const gate=new Promise(r=>release=r);
+    f.env.PC_PROVIDER='on';
+    f.env.PC_CONNECTIONS=JSON.stringify({home:{principal:await keyId(f.env.MCP_KEY),sha256:'a'.repeat(64)}});
+    f.env.PC_HUB={idFromName:k=>k,get:()=>({fetch:async()=>{
+      pcCalls++;started();await gate;
+      return Response.json({jsonrpc:'2.0',id:1,result:{content:[]}});
+    }})};
+  }else ({ready,release}=f.pause(1));
+  const pending=f.call(1,keyedArgs);
+  await ready;
+  try{
+    const retained=[];
+    f.hooks.retained=p=>retained.push(p);
+    now+=1000;controller.abort();
+    assert.equal(retained.length,1);
+    await retained[0];
+    assert.equal([...f.rows.values()][0].until,now+900000);
+    f.hooks.signal=undefined;
+    now+=899999;await f.sweep();f.restart(true);
+    assert.match((await f.call(2,keyedArgs)).result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
+  }finally{release();await pending;}
+  assert.equal(pc?pcCalls:f.counts.executions,1);
+  assert.ok([...f.rows.values()][0].result);
+});
+
+test('S6a: an abort after completion does not submit a hold',async t=>{
+  const f=await fixture(t),controller=new AbortController();
+  f.hooks.signal=controller.signal;
+  await f.call(1,keyedArgs);
+  const before=f.counts.do;
+  controller.abort();await f.drain();
+  assert.equal(f.counts.do,before);
 });
 
 for(const failure of ['before','after','both'])test(`S6a: finish failure ${failure} retries only the receipt once`,async t=>{
