@@ -26,7 +26,7 @@ import {callCatalog, catalogChanged, resetHotReads, ProfilePending} from './hot-
 import {readFlights, readOwner, bounded} from './read-flight.js';
 const settingsReads = readFlights(), runnerReads = {a:readFlights(), b:readFlights()};
 import { readRpc } from './rpc-reader.js';
-import { quotaTick, saverOn } from './cf-quota.js';
+import { quotaTick, quotaSlot, saverOn } from './cf-quota.js';
 import { scrubEvent } from './admin-events.js';
 import {signingStatus} from './signing-key.js';
 // custom GitHub MCP - front door Worker (fixed address for any MCP client).
@@ -2114,8 +2114,10 @@ export default {
     ctx.waitUntil(scheduleWatchTick(env, undefined, net.fetch).catch(() => {})); // other repos: admin page > Repos > Schedule watch
     ctx.waitUntil(rerunDroppedTick(env, undefined, net.fetch).catch(() => {})); // CI jobs GitHub dropped for lack of a runner (macOS): re-run
     // Run after existing work and before events so all external calls share the same budget.
-    if (env.CF_ANALYTICS_TOKEN && new Date(event.scheduledTime ?? Date.now()).getUTCMinutes() % 30 === 5) {
-      ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).then(error=>{if(error)quotaEvent(env,error);},()=>quotaEvent(env,'Snapshot storage failed. Check LOG_KEEP_REPO and Contents permissions.')));
+    const scheduledAt=event.scheduledTime ?? Date.now();
+    if (env.CF_ANALYTICS_TOKEN && quotaSlot(scheduledAt)) {
+      net.quotaAt=scheduledAt;
+      ctx.waitUntil(Promise.allSettled(jobs).then(()=>quotaTick(env,net)).then(error=>{if(error)quotaEvent(env,error);},()=>quotaEvent(env,'Snapshot storage failed. Check LOG_KEEP_REPO and Contents permissions.')).catch(()=>{}));
     }
     // weekly admin-event files: queue -> repository (at most once per 10 min; never throws). AFTER the other jobs,
     // with the calls they left. CRON_UNCOUNTED (empty today): jobs that do not take the counting fetch - while
