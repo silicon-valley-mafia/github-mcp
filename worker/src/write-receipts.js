@@ -14,9 +14,16 @@ const unb64=text=>Uint8Array.from(atob(text),c=>c.charCodeAt(0));
 
 // Opaque tool replies may include user text. Reject credential-shaped
 // replies before sealing and never send a plaintext body to the DO.
-function eligible(env,name,args,text) {
-  if(args?.show_tokens || /token|secret|credential|password|private_key/.test(name) ||
-     ['full_app','github_api','gh_run','git_run'].includes(name))return false;
+function eligible(env,name,args,text,depth=0) {
+  if(depth>4 || typeof name!=='string' || args?.show_tokens ||
+     /token|secret|credential|password|private_key/i.test(name) ||
+     ['full_app','github_api','gh_run','git_run'].includes(name.trim().toLowerCase()))return false;
+  // Normally normalized upstream. Fail closed on opaque dispatch forms
+  // (api/gh, discovery, malformed envelopes) at the receipt boundary too.
+  if(/^(?:github(?:_call|_tools)?|tools\/call)$/i.test(name.trim())){
+    const inner=args?.tool ?? args?.name;
+    if(!inner || args.api || args.gh || !eligible(env,inner,args.arguments ?? args.args,text,depth+1))return false;
+  }
   if(sensitive.test(text) || patterns.some(re=>re.test(text)))return false;
   const secrets=[env.RUNNER_KEY,env.MCP_SIGNING_KEY,env.MCP_GH_PAT,env.ADMIN_MASTER_PASSWORD,
     env.E2E_TUNNEL_KEY,env.RESERVE_PAT,args?.idempotency_key,...String(env.MCP_KEY||'').split(/[\s,]+/)];

@@ -145,7 +145,8 @@ const src = (f) => fs.readFileSync(new URL(`../src/${f}`, import.meta.url), "utf
 // Sign-in, admin document and event queue behavior stay pinned.
 // G6 slice 9: reviewed state-lock proof retirement and profile-only
 // doc_put/doc_get validator. No sign-in, token-page or event queue changes.
-const AUTH_GUARD_SHA256 = 'fbeab61fd4e7c465f40aa15551d2b589fea6a26ef46112c1590268147f3d5460';
+// #588 round 2: retire before every profile mutation, including Book.
+const AUTH_GUARD_SHA256 = 'b7773e3bff42ffdd60d9c83000375ee38ac8c06d5a97cc87f3bbca4f51960c6a';
 // every KV write of one request, in order
 const kvPuts = (STATE) => { const log = []; const put = STATE.put, del = STATE.delete; STATE.put = async (k, v, o) => { log.push("put " + k); return put.call(STATE, k, v, o); }; STATE.delete = async (k) => { log.push("delete " + k); return del.call(STATE, k); }; return log; };
 

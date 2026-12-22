@@ -365,6 +365,11 @@ export class AuthGuard {
       return Response.json(result);
     }
     if (b.op === "unlock") return Response.json({ ok: this.locks.release(String(b.name || ""), b.token) });
+    if (b.op === 'profile_retire') {
+      this.profileProof=null;
+      this.profileWriter=crypto.randomUUID();
+      return Response.json({ok:true,writer:this.profileWriter});
+    }
     if (b.op === "doc_get" && DOC_KEYS.includes(b.name)) {
       const d = await this.state.storage.get(`doc:${b.name}`);
       // Only the hot profile reader understands revision-only markers. The
@@ -384,13 +389,20 @@ export class AuthGuard {
       return Response.json(d && now - d.at < DOC_FRESH_MS ? { has: true, gone: !!d.gone, text: d.text } : { has: false });
     }
     if (b.op === "doc_put" && DOC_KEYS.includes(b.name)) {
+      // A late completion cannot resurrect a proof after another writer
+      // retired it. On overlap or restart fall back to comparing KV.
+      if (b.name==='profiles' && b.writer && b.writer!==this.profileWriter) {
+        this.profileProof=null;
+        this.profileWriter=null;
+        return Response.json({ok:false});
+      }
       const proof=b.name==='profiles'?crypto.randomUUID():null;
       if(proof)this.profileProof=null;
       if (b.gone) await this.state.storage.put(`doc:${b.name}`, { gone: true, at: now });
       else if (typeof b.text === "string" && b.text.length <= DOC_MAX &&
           (b.name !== 'profiles' || b.text.length <= 500000 || new TextEncoder().encode(b.text).length <= DOC_MAX)) {
         await this.state.storage.put(`doc:${b.name}`, { text: b.text, at: now, ...(proof?{proof}:{}) });
-        if(proof){
+        if(proof && (!b.writer || b.writer===this.profileWriter)){
           this.profileProof=proof;
           return Response.json({ok:true,proof});
         }
@@ -477,6 +489,25 @@ async function call(env, body) {
     return r.ok ? await r.json() : null;
   } catch { return null; }
 }
+async function retireProfile(env) {
+  if (!env.AUTH_GUARD) return;
+  const ack=await call(env,{op:'profile_retire'});
+  if (!ack?.ok) throw Error('Profile guard unavailable before write. Retry.');
+  return ack.writer;
+}
+
+// The only profiles KV put, including raw Book publication and repair.
+// Recheck the emergency Stop fence after the asynchronous retirement.
+export async function putProfiles(env,text,options,canPublish) {
+  const raw=env.__rawState || env.STATE;
+  const writer=env.AUTH_GUARD ? await retireProfile(env) : undefined;
+  if (canPublish && !canPublish()) throw Error('Profile publication fenced');
+  const result=await raw.put('profiles',text,options);
+  if (!env.AUTH_GUARD) return result;
+  const ack=await call(env,{op:'doc_put',name:'profiles',writer,text:typeof text==='string'?text:null});
+  return {guardSaved:ack?.ok===true,proof:ack?.ok===true?ack.proof:undefined};
+}
+
 const kvStore = (env) => ({
   get: (k) => env.STATE.get(`guard:${k}`, "json"),
   put: (k, v) => env.STATE.put(`guard:${k}`, JSON.stringify(v), { expirationTtl: 3600 }),
@@ -541,13 +572,14 @@ function view(env, raw, locked) {
         return t.get(k, o);
       };
       if (p === "put") return async (k, v, o) => {
+        if (k==='profiles') return putProfiles(env,v,o);
         await t.put(k, v, o);
         if (DOC_KEYS.includes(k)) {
-          const receipt = await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
-          if (k === 'profiles') return {guardSaved:receipt?.ok === true,proof:receipt?.ok===true ? receipt.proof : undefined};
+          await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
         }
       };
       if (p === "delete") return async (k) => {
+        if (k==='profiles') await retireProfile(env);
         await t.delete(k);
         if (DOC_KEYS.includes(k)) await call(env, { op: "doc_put", name: k, gone: true });
       };

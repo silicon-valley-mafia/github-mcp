@@ -454,19 +454,25 @@ test("pin: expires_at == now is EXPIRED (checkCall, filterTools, connectionOff);
 });
 
 import { readdirSync, readFileSync } from 'node:fs';
-test('pin: classic put and private Book publisher only, 13 writer groups including revoke and sweep; 3 live puts including reconcile', () => {
+test('pin: one guarded profiles put, 13 classic writer groups and both private Book routes including reconcile', () => {
   const root = new URL('../src/', import.meta.url);
   const puts = [], writers = [];
-  for (const file of readdirSync(root).filter(name => name.endsWith('.js'))) {
+  for (const file of readdirSync(root,{recursive:true}).filter(name => /\.[cm]?js$/.test(name))) {
     const source = readFileSync(new URL(file,root),'utf8');
-    for (const _ of source.matchAll(/\.put\(\s*['"]profiles['"]/g)) puts.push(file);
+    for (const _ of source.matchAll(/(?:\.\s*(?:put|delete)|\[\s*['"`](?:put|delete)['"`]\s*\])\s*\(\s*['"`]profiles['"`]/g)) puts.push(file);
     for (const m of source.matchAll(/await policyTxn\(env, "([a-z-]+)", data\)/g)) writers.push(m[1]);
     assert.doesNotMatch(source,/await saveProfiles\(/);
   }
   // Reviewed second Book put: reconcile requires confirmation, Book mode, no markers,
   // and a matching pending revision and reviewed digests. It rejects stopped, paused or
   // previously published live versions, archives both documents and rechecks live bytes.
-  assert.deepEqual(puts.sort(),['policy-publisher.js','policy-publisher.js','profiles.js']);
+  assert.deepEqual(puts,['auth-guard.js']);
+  const guard=readFileSync(new URL('auth-guard.js',root),'utf8');
+  assert.match(guard,/export async function putProfiles\([^}]+await retireProfile\(env\)[^}]+await raw\.put\('profiles',text,options\)/);
+  const pub=readFileSync(new URL('policy-publisher.js',root),'utf8');
+  assert.equal(pub.match(/this\.#publishKV\(head\.text\)/g)?.length,2);
+  assert.match(pub,/putProfiles\(\{STATE:this\.#kv,AUTH_GUARD:this\.#guard\}/);
+  assert.match(readFileSync(new URL('policy-book-entry.js',root),'utf8'),/new PolicyPublisher\(ctx, env.STATE, env.AUTH_GUARD\)/);
   assert.deepEqual(writers.sort(),['seed','import','reconnect','connection','app','presets','guard','stop','resume','backup','sign-in','revoke','sweep'].sort());
 });
 

@@ -1223,7 +1223,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
       return tt('IDEMPOTENCY_UNAVAILABLE: no write forwarded by this attempt. Retry with the same key.',true,5);
     }
   };
-  const repeated=entry=>entry.replay ? reply(entry.replay) : entry.result
+  const repeated=entry=>entry.replay ? reply({...entry.replay,_meta:{...entry.replay._meta,idempotent_replay:true}}) : entry.result
     ? reply({content:[{type:'text',text:`Write already completed. Original result SHA-256: ${entry.result}. Verify the destination for details.`}],
         _meta:{idempotent_replay:true,result_sha256:entry.result}})
     : tt('IDEMPOTENCY_IN_PROGRESS: the first write is in progress or its outcome is unknown. Check the destination. This attempt did not execute.',true,5);

@@ -928,6 +928,7 @@ export async function loadProfiles(env) {
   return raw && raw.connections ? raw : { version: 1, connections: {} };
 }
 import {callPolicy,policyChanged} from './hot-reads.js';
+import {putProfiles} from './auth-guard.js';
 // Agent review G17 (2026-12-13): the profiles value carries every connection's version history (up to ~2 MB) and was
 // JSON-parsed on EVERY tools/list and tools/call. The hot path (connectionProfile) now reads it as text and parses only
 // when the text differs. The guarded classic request path also memoizes the
@@ -964,7 +965,7 @@ export async function policyTxn(env, kind, data) {
   if (kind === 'resume') delete data.policy_stop;
   data.updated_at = new Date().toISOString();
   const text = JSON.stringify(data);
-  const put = value => env.STATE.put("profiles", value);
+  const put = value => putProfiles(env,value);
   const base = bookBase(data);
   if (base) return bookPut(env,kind,data,text,base,put);
   if (hasWriter(env)) await guardedPut(data,text,put,kind);

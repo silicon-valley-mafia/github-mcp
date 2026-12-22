@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import worker,{WakeLock,_resetMemory} from '../src/index.js';
 import {keyId} from '../src/profiles.js';
+import {claimWrite} from '../src/write-receipts.js';
+const flagged=result=>({...result,_meta:{...result._meta,idempotent_replay:true}});
 import * as idem from '../../runner/idempotency.mjs';
 import {makeQueue,queueConfig,withQueue} from '../../runner/queue.mjs';
 
@@ -104,11 +106,27 @@ for(const size of [16384,16385])test(`handover size measured in UTF-8 bytes: ${s
   if(row.sealed)assert.ok(!Buffer.from(row.sealed).includes(Buffer.from('a'.repeat(100))));
   f.restart(true);
   const replay=await f.call(2,keyedArgs);
-  if(size===16384)assert.equal(JSON.stringify(replay.result),JSON.stringify(first.result));
+  if(size===16384)assert.equal(JSON.stringify(replay.result),JSON.stringify(flagged(first.result)));
   else assert.match(replay.result._meta.result_sha256,/^[a-f0-9]{64}$/);
   assert.equal(f.counts.executions,1);
   assert.equal(f.counts.do,3);
   assert.equal(f.counts.put,0);
+});
+
+test('wrapper names, nested credential arguments and opaque dispatch stay digest-only',async t=>{
+  const f=await fixture(t);
+  for(const [i,[name,args]] of [
+    ['github',{tool:'create_token'}],['github_call',{name:'get_secret'}],
+    ['github_tools',{tool:'full_app'}],['github',{api:{}}],
+    ['github',{tool:'github_call',arguments:{name:'example',arguments:{show_tokens:true}}}],
+    ['tools/call',{name:'github_api'}]
+  ].entries()){
+    const call={name,arguments:{...args,idempotency_key:'wrapped-'+i}};
+    const entry=await claimWrite(f.env,'fixture',call,'one');
+    await entry.settle({content:[{type:'text',text:'opaque'}]});
+    assert.ok([...f.rows.values()].every(row=>row.result && !row.sealed));
+    assert.equal((await claimWrite(f.env,'fixture',call,'two')).replay,undefined);
+  }
 });
 
 test('sensitive replies retain only the digest, including explicit credential output',async t=>{
@@ -149,13 +167,13 @@ test('slice 9: handover returns the original small result using the same receipt
   const storedBytes=bytes();
   f.restart(true);
   const replay=await f.call(2,keyedArgs);
-  t.diagnostic(JSON.stringify({storedBytes,exact:JSON.stringify(replay.result)===JSON.stringify(original.result),...f.counts}));
+  t.diagnostic(JSON.stringify({storedBytes,exact:JSON.stringify(replay.result)===JSON.stringify(flagged(original.result)),...f.counts}));
   assert.equal(f.rows.size,1);
   assert.equal(f.counts.executions,1);
   assert.equal(f.counts.do,3);
   assert.equal(f.counts.put,0);
   assert.doesNotMatch(JSON.stringify([...f.rows]),/private|fixture/);
-  assert.equal(JSON.stringify(replay.result),JSON.stringify(original.result));
+  assert.equal(JSON.stringify(replay.result),JSON.stringify(flagged(original.result)));
 });
 for(const handover of [false,true])for(const keyed of [false,true]){
   test(`bulk retries: ${handover?'runner handover':'isolate restart'} / ${keyed?'explicit key':'request ID'}`,async t=>{
@@ -204,8 +222,8 @@ for(const handover of [false,true])for(const keyed of [false,true]){
     }
     assert.equal(f.counts.put,0);
     assert.doesNotMatch(JSON.stringify([...f.rows]),/private|fixture|create_issue/);
-    if(keyed && handover)assert.deepEqual(repeats.map(r=>r.result),first.map(r=>r.result));
-    else if(keyed)for(const {result,delay} of repeats)assert.ok(result._meta?.idempotent_replay || (result.isError && Number(delay)>0));
+    if(keyed)for(const {result,delay} of repeats)assert.ok(result._meta?.idempotent_replay || (result.isError && Number(delay)>0));
+    if(keyed && handover)assert.deepEqual(repeats.map(r=>r.result),first.map(r=>flagged(r.result)));
   });
 }
 
@@ -419,7 +437,9 @@ test('abandoned claim expires at three minutes; success lives 15 minutes from fi
   await ready;now+=5000;release();await retry;
   assert.equal(f.counts.executions,2);
   f.restart(true);now+=899999;
-  assert.deepEqual((await f.call(4,keyedArgs)).result,{content:[{type:'text',text:'private result'}]});
+  const replay=await f.call(4,keyedArgs);
+  assert.ok(replay.result._meta.idempotent_replay);
+  assert.deepEqual(replay.result,flagged({content:[{type:'text',text:'private result'}]}));
   now++;await f.call(5,keyedArgs);
   assert.equal(f.counts.executions,3);
 });

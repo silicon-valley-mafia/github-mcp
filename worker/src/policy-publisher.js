@@ -1,4 +1,5 @@
 import { PolicyBookCore, PART_BYTES } from './policy-book.js';
+import { putProfiles } from './auth-guard.js';
 
 const PREPARING_MS = 60_000;
 
@@ -51,6 +52,7 @@ export class PolicyPublisher {
   #storage;
   #sql;
   #kv;
+  #guard;
   #writing = false;
   // KV has no cancellation primitive. A late read has no effects; a late put
   // must settle before another operation may write, even after its RPC failed.
@@ -66,7 +68,8 @@ export class PolicyPublisher {
   }
   #live() { return this.#bounded(this.#kv.get('profiles','text')); }
   #tail = Promise.resolve();
-  constructor(ctx, kv) {
+  constructor(ctx, kv, guard) {
+    this.#guard=guard;
     this.#core = new PolicyBookCore(ctx);
     this.#storage=ctx.storage;
     this.#kv = kv;
@@ -226,7 +229,7 @@ export class PolicyPublisher {
       });
       // Recheck after archiving: a concurrent emergency Stop always wins.
       if(await this.#live()!==live || this.#stop())return refused;
-      try {await this.#bounded(this.#kv.put('profiles',head.text),true);}
+      try {await this.#publishKV(head.text);}
       catch {return {ok:false,publish_pending:true,fenced:true};}
       state.fenced=false;
       // The archived external version was never published by this writer.
@@ -291,6 +294,9 @@ export class PolicyPublisher {
     return this.#run(()=>this.#state().mode === 'book' ? {followed:false} :
       this.#core.observe(base,text,kind,()=>this.#live()));
   }
+  #publishKV(text) {
+    return this.#bounded(putProfiles({STATE:this.#kv,AUTH_GUARD:this.#guard},text,undefined,()=>!this.#stop()),true);
+  }
   async #publish(state,head) {
     if (state.pending !== head.version) throw new Error('Outbox head mismatch');
     if (this.#stop() || this.#writing) return false;
@@ -301,7 +307,7 @@ export class PolicyPublisher {
       if (digest!==head.digest && !state.published.includes(digest)) {
         state.fenced=true;this.#save(state);return false;
       }
-      if (digest!==head.digest) await this.#bounded(this.#kv.put('profiles',head.text),true);
+      if (digest!==head.digest) await this.#publishKV(head.text);
     }
     catch { return false; }
     this.#record(state,head.digest);

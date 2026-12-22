@@ -6,7 +6,7 @@ export class PolicyBook extends DurableObject {
   #book;
   constructor(ctx, env) {
     super(ctx, env);
-    this.#book = new PolicyPublisher(ctx, env.STATE);
+    this.#book = new PolicyPublisher(ctx, env.STATE, env.AUTH_GUARD);
   }
   read() { return this.#book.read(); }
   seed(text, cron = false) { return this.#book.seed(text, cron); }

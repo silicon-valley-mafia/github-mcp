@@ -5,6 +5,7 @@ import {wrapState,DOC_FRESH_MS} from '../src/auth-guard.js';
 import {keyId,loadProfilesForCall,saveProfiles} from '../src/profiles.js';
 import {ProfilePending} from '../src/hot-reads.js';
 import {readOwner} from '../src/read-flight.js';
+import {publisher,bookOptions} from './book-fixture.mjs';
 
 async function setup(t) {
   _resetMemory();
@@ -45,6 +46,39 @@ async function setup(t) {
   f.advance(5000);
   return f;
 }
+
+for(const lost of [false,true])test(`Book publication retires the classic proof before KV; lost doc_put=${lost}`,bookOptions,async t=>{
+  const f=await setup(t);
+  const kv=f.env.__rawState;
+  const {book}=publisher(t,kv,f.env.AUTH_GUARD);
+  const seed=await book.seed(f.kv);
+  assert.ok((await book.setMode('book',seed.digest)).ok);
+  const get=f.env.AUTH_GUARD.get;
+  const events=[];
+  f.env.AUTH_GUARD.get=()=>({fetch:(u,init)=>{
+    const {op}=JSON.parse(init.body);
+    events.push(op);
+    if(lost && op==='doc_put')throw Error('lost publication');
+    return get().fetch(u,init);
+  }});
+  const put=kv.put;
+  kv.put=(k,v)=>{events.push('kv');return put(k,v)};
+  f.policy.updated_at=new Date(Date.now()).toISOString();
+  f.policy.connections[f.id].enabled=false;
+  assert.equal((await book.commit(seed.digest,JSON.stringify(f.policy),'connection')).published,true);
+  assert.deepEqual(events,['profile_retire','kv','doc_put']);
+  const before=f.reads;
+  assert.equal((await f.read()).connections[f.id].enabled,false);
+  assert.equal(f.reads,before+1);
+});
+
+test('unlocked save cannot mutate KV without retirement acknowledgement',async t=>{
+  const f=await setup(t),before=f.kv;
+  f.env.AUTH_GUARD.get=()=>{throw Error('offline')};
+  f.policy.connections[f.id].enabled=false;
+  await assert.rejects(saveProfiles(f.env,f.policy),/guard unavailable/);
+  assert.equal(f.kv,before);
+});
 
 test('exact guard proof coalesces 50 expired reads without KV and cannot extend the 120 s guard window',async t=>{
   const f=await setup(t);
