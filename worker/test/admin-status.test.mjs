@@ -66,6 +66,16 @@ test('admin wake error is scrubbed before being truncated', async () => {
   assert.doesNotMatch(error,/hidden|private|trycloudflare/);
   assert.match(error,/offline .* retry$/);
 });
+test('weak timed secret: admin warning without disclosure',async()=>{
+  const env=setup(),cookie=await loggedIn(env);
+  for(const key of [undefined,""," ".repeat(40),"short-fixture-key","z".repeat(32)]){
+    env.TIMED_FINGERPRINT_KEY=key;
+    const {d}=await call(env,"/admin/api/status",{method:"GET",cookie});
+    assert.equal(d.alerts.some(a=>a.level==='warn' && a.text.includes('TIMED_FINGERPRINT_KEY')),key!==undefined && key.trim().length<32);
+    assert.ok(!JSON.stringify(d).includes('short-fixture-key'));
+  }
+});
+
 test("status: needs a session; shows Worker + live runner data and alerts; never wakes a runner", async () => {
   const env = setup();
   assert.equal((await call(env, "/admin/api/status", { method: "GET" })).r.status, 404, "page off");
@@ -596,6 +606,32 @@ test('connection save and reset require base and the deployed page build before 
   }
   const ok=await call(env,'/admin/api/connection',{cookie,body:{id,profile:base,base,page_build:'deployment-2'}});
   assert.equal(ok.r.status,200);
+});
+
+test('S6d: both editors pin the displayed revision; stale, hidden edits and forged trust fields cannot save',async()=>{
+  const env=setup(),cookie=await loggedIn(env),id=await keyId(KEY);
+  const row=(await call(env,'/admin/api/state',{method:'GET',cookie})).d.rows.find(x=>x.id===id);
+  const latest=()=>call(env,'/admin/api/connection?id='+id,{method:'GET',cookie});
+  assert.match(row.row_rev,/^[0-9a-f]{64}$/);
+  assert.equal((await latest()).d.row_rev,row.row_rev);
+  const html=await (await worker.fetch(new Request('https://x.workers.dev/admin/connections',{headers:{cookie}}),env,ctx)).text();
+  assert.ok(html.includes('body.expected_row_rev=editor.revision'));
+  const body={id,base:row.profile,profile:{...row.profile,label:'new label'},expected_row_rev:row.row_rev};
+  const save=extra=>call(env,'/admin/api/connection',{cookie,body:{...body,...extra}});
+  const data=JSON.parse(env.STATE.m.get('profiles'));
+  data.connections[id].future_member='server-only';
+  const stored=JSON.stringify(data);
+  env.STATE.m.set('profiles',stored);
+  for(const extra of [{actor_ref:'restore'},{directory:{source:'oauth_directory'}},{edit:{kind:'replace',provenance:'server_merge'}}]){
+    assert.equal((await save(extra)).r.status,400);
+  }
+  const stale=await save({});
+  assert.equal(stale.r.status,409);
+  assert.match(stale.d.error,/reload/i);
+  assert.equal(env.STATE.m.get('profiles'),stored);
+  const fresh=(await latest()).d;
+  assert.notEqual(fresh.row_rev,row.row_rev);
+  assert.equal((await save({expected_row_rev:fresh.row_rev})).r.status,200);
 });
 
 test("edit-conflict guard: a save from a stale page is refused (409 stale); only a matching base saves", async () => {

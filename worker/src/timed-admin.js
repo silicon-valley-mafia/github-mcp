@@ -217,6 +217,30 @@ const FIELD_OK = {
   patch: (v) => isObj(v), duration_minutes: minutes, add_minutes: minutes,
 };
 const STALE = ["stale_policy", "stale_stop", "stale_generation", "stale_grant", "stale_row"];
+// Only this boundary turns public JSON into a shadow mutation. Never
+// forward a caller's actor, raw replacement or OAuth directory assertion.
+export function hasTimedTrustFields(body) {
+  const pending=[body];
+  while(pending.length){
+    const node=pending.pop();
+    if(!node || typeof node!=="object")continue;
+    for(const k of Object.keys(node)){
+      if(k==="provenance" || k==="actor_ref" || k==="directory" || k==="directory.source" ||
+         (k==="edit" && node[k]?.kind==="replace"))return true;
+      if(node[k] && typeof node[k]==="object")pending.push(node[k]);
+    }
+  }
+  return false;
+}
+function clientAction(body,feature=false) {
+  if(hasTimedTrustFields(body))return null;
+  const request_id="admin:"+body.request_id;
+  if(feature)return {type:"feature",request_id,enabled:body.enabled};
+  const spec=GRANT_FIELDS[body.action];
+  const cmd={type:body.action,request_id,actor_ref:"admin"};
+  for(const k of [...spec.req,...spec.opt])if(Object.hasOwn(body,k))cmd[k]=body[k];
+  return cmd;
+}
 const NOT_AN_OUTCOME = ["not_seeded"]; // the object wrote nothing and recorded nothing: retryable
 function receiptView(rc) { // numbers, instants, booleans and codes of the object's receipt; never its text
   const o = {};
@@ -241,7 +265,9 @@ export async function timedFeature(env, body, logLocked) {
   if (typeof body.enabled !== "boolean") return bad("enabled must be true or false", "enabled");
   if (typeof body.request_id !== "string" || !RID.test(body.request_id)) return bad("request_id is required: 8 to 100 letters, digits, dot, underscore or dash", "request_id");
   const head = { shadow_only: true, action: body.enabled ? "enable" : "disable", request_id: body.request_id };
-  const a = await ask(env, (stub) => stub.command({ type: "feature", request_id: "admin:" + body.request_id, enabled: body.enabled }));
+  const cmd=clientAction(body,true);
+  if(!cmd)return bad("Server-owned fields are not accepted","unknown_field");
+  const a = await ask(env, (stub) => stub.command(cmd));
   const rc = !a.fail && isObj(a.r.receipt) ? a.r.receipt : null;
   if (!rc) return J({ ...head, applied: false, reason: "unavailable", retryable: true, detail: a.fail ? a.fail : code(a.r.detail), error: "shadow unavailable" }, 503);
   if (rc.ok !== true && NOT_AN_OUTCOME.includes(rc.code)) return J({ ...head, applied: false, reason: rc.code, retryable: true, error: "shadow not ready" }, 503);
@@ -265,8 +291,8 @@ export async function timedGrants(env, body, logLocked) {
   for (const k of Object.keys(body)) if (!known.includes(k)) return bad(`${body.action} does not take this field`, "unknown_field"); // the name is never echoed
   for (const k of spec.req) if (!Object.prototype.hasOwnProperty.call(body, k)) return bad(`${body.action} needs this field`, k);
   for (const k of [...spec.req, ...spec.opt]) if (Object.prototype.hasOwnProperty.call(body, k) && !FIELD_OK[k](body[k], body)) return bad("this field has the wrong form", k);
-  const cmd = { type: body.action, request_id: "admin:" + body.request_id, actor_ref: "admin" };
-  for (const k of [...spec.req, ...spec.opt]) if (Object.prototype.hasOwnProperty.call(body, k)) cmd[k] = body[k];
+  const cmd=clientAction(body);
+  if(!cmd)return bad("Server-owned fields are not accepted","unknown_field");
   const head = { shadow_only: true, action: body.action, request_id: body.request_id };
   const a = await ask(env, (stub) => stub.command(cmd)); // answers only after the object's transaction
   const rc = !a.fail && isObj(a.r.receipt) ? a.r.receipt : null;

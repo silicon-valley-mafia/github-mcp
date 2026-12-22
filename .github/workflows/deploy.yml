@@ -183,6 +183,7 @@ jobs:
           POLICY_COPY: ${{ vars.POLICY_COPY }}
           POLICY_FOLLOW: ${{ vars.POLICY_FOLLOW }}
           TIMED_SHADOW_RECONCILE_BATCH: ${{ vars.TIMED_SHADOW_RECONCILE_BATCH }}
+          TIMED_HISTORY_DAYS: ${{ vars.TIMED_HISTORY_DAYS }}
           PC_PROVIDER: ${{ vars.PC_PROVIDER }}
           PC_CALL_TIMEOUT_S: ${{ vars.PC_CALL_TIMEOUT_S }}
           PC_AUDIT_INBOX: ${{ vars.PC_AUDIT_INBOX }}
@@ -245,7 +246,7 @@ jobs:
           extra=()
           # A fixed allowlist, no eval or word splitting. JSON stays a single CLI argument.
           for v in ADMIN_LOGIN_MODE PROFILES DEFAULT_TIER MCP_ALLOWED_ORIGINS OWNER_ALIASES \
-            TIMED_SHADOW_MIRROR TIMED_SHADOW_SAMPLE TIMED_SHADOW_COHORT TIMED_SHADOW_RECONCILE_BATCH \
+            TIMED_SHADOW_MIRROR TIMED_SHADOW_SAMPLE TIMED_SHADOW_COHORT TIMED_SHADOW_RECONCILE_BATCH TIMED_HISTORY_DAYS \
             POLICY_COPY POLICY_FOLLOW PC_PROVIDER PC_CALL_TIMEOUT_S PC_AUDIT_INBOX PC_INBOX_ARCHIVE \
             PC_INBOX_ARCHIVE_TARGETS PC_INBOX_ARCHIVE_DAYS PC_INBOX_REPO LOG_KEEP_REPO \
             STORAGE_VIEW_MIN STORAGE_WATCH STORAGE_ROLLOVER STORAGE_EVERY_MIN STORAGE_WARN_MB STORAGE_FULL_MB \
@@ -281,6 +282,7 @@ jobs:
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
           E2E_TUNNEL_KEY: ${{ secrets.E2E_TUNNEL_KEY }}
           MCP_SIGNING_KEY: ${{ secrets.MCP_SIGNING_KEY }}
+          TIMED_FINGERPRINT_KEY: ${{ secrets.TIMED_FINGERPRINT_KEY }}
           MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
           ADMIN_MASTER_PASSWORD: ${{ secrets.ADMIN_MASTER_PASSWORD }}
           PC_CONNECTIONS: ${{ secrets.PC_CONNECTIONS }}
@@ -301,6 +303,7 @@ jobs:
           fi
           # Optional, Worker only. Do not remove a separately provisioned Worker binding.
           if [ -n "$MCP_SIGNING_KEY" ]; then printf '%s' "$MCP_SIGNING_KEY" | npx --yes wrangler@4.169.1 secret put MCP_SIGNING_KEY; fi
+          if [ -n "$TIMED_FINGERPRINT_KEY" ]; then printf '%s' "$TIMED_FINGERPRINT_KEY" | npx --yes wrangler@4.169.1 secret put TIMED_FINGERPRINT_KEY; fi
           printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4.169.1 secret put MCP_GH_PAT
           # Optional: master password for the admin page (TODO #76 Part B). Removed from the Worker when the secret is removed.
           if [ -n "$ADMIN_MASTER_PASSWORD" ]; then printf '%s' "$ADMIN_MASTER_PASSWORD" | npx --yes wrangler@4.169.1 secret put ADMIN_MASTER_PASSWORD

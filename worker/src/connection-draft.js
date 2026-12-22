@@ -4,9 +4,9 @@ export function pageBuild(env) {
   return typeof id === 'string' && /^[a-zA-Z0-9._-]+$/.test(id) ? id : 'local-editor-2';
 }
 // Self-contained: the admin HTML embeds this same implementation.
-export function connectionDraft(formatApp, storage = () => globalThis.sessionStorage) {
+export function connectionDraft(formatApp, storage = () => globalThis.sessionStorage, revisionOf = () => undefined) {
   const latest = new Map(), outcomes = new Map();
-  let generation = 0, current = null, base;
+  let generation = 0, current = null, base, revision;
   function freeze(value) {
     if (value && typeof value === 'object') {
       for (const child of Object.values(value)) freeze(child);
@@ -14,7 +14,8 @@ export function connectionDraft(formatApp, storage = () => globalThis.sessionSto
     }
     return value;
   }
-  function open(id, profile) {
+  function open(id, profile, rev=revisionOf(id)) {
+    revision=rev;
     generation++;
     current = id;
     base = profile && freeze(JSON.parse(JSON.stringify(profile)));
@@ -23,7 +24,7 @@ export function connectionDraft(formatApp, storage = () => globalThis.sessionSto
   const key = id => 'admin:connection-draft:v1:' + id;
   function remember(fields, exactExpiry, historyAt) {
     if (!current || !base) return false;
-    const raw = JSON.stringify({id:current, base, fields, exactExpiry, historyAt});
+    const raw = JSON.stringify({id:current, base, fields, exactExpiry, historyAt,revision});
     drafts.set(current, raw);
     try { storage().setItem(key(current), raw); return true; }
     catch { return false; }
@@ -40,7 +41,7 @@ export function connectionDraft(formatApp, storage = () => globalThis.sessionSto
           (item.exactExpiry != null && (typeof item.exactExpiry !== 'string' || !Number.isFinite(Date.parse(item.exactExpiry)))) ||
           (item.historyAt != null && typeof item.historyAt !== 'string')) return null;
       item.stale=!equal(item.base,profile);
-      if(!item.stale)open(id,profile);
+      if(!item.stale)open(id,profile,item.revision);
       drafts.set(id,raw);
       return item;
     } catch { return null; }
@@ -113,5 +114,5 @@ export function connectionDraft(formatApp, storage = () => globalThis.sessionSto
     return true;
   }
   return {open, remember, restore, saved, discard, clearAll, equal, takeField, edit(){ generation++; }, submit, owns, differences, verify, outcomes,
-    latest:ticket=>latest.get(ticket.id)===ticket, get base(){return base;}};
+    latest:ticket=>latest.get(ticket.id)===ticket, get base(){return base;}, get revision(){return revision;}};
 }

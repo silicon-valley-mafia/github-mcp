@@ -3,6 +3,7 @@
 name = "timed-shadow-probe"
 main = "probe.js"
 compatibility_date = "2026-11-01"
+compatibility_flags = ["nodejs_compat"]
 
 [[durable_objects.bindings]]
 name = "TIMED_SHADOW"

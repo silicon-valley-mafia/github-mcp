@@ -26,7 +26,7 @@ import { parseListed, listedExtras, DEFAULT_LISTED } from "./listing.js";
 import { restoreFor, applyRestore, dismissRestore, applyIdleLimit, idleInfo, resetRow } from "./oauth.js";
 import { RUNNER_SETTINGS, RUNNER_SETTING_NAMES, WORKER_SCOPED_SETTINGS, canonicalRunnerSetting, TIMED_MIRROR_SETTINGS, TIMED_MIRROR_SETTING_NAMES, settingsTable } from "./runner-settings.js";
 import { noteLifecycle, mirrorOn } from "./timed-mirror.js"; // 3d: post-commit lifecycle mirror (sync, off by default, never awaited)
-import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
+import { timedAdminOn, timedStatus, timedPreview, timedGrants, timedFeature, hasTimedTrustFields, TIMED_STATUS_PATH, TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH } from "./timed-admin.js"; // 3e: shadow-only diagnostics (exist only while the mirror is on)
 import { REPO_SETTINGS, REPO_SETTING_NAMES, canonicalRepoSetting, configuredAuditBranch, rolledOver, repoOptions } from "./repo-settings.js";
 import {connectionDraft,pageBuild} from './connection-draft.js';
 import {roles,registry,historyKey,unique,eq,validRepo} from './storage-roles.js';
@@ -585,6 +585,13 @@ async function readBody(request) { try { const t = await readCapped(request.body
   }
 }
 
+// Classic is authoritative. Never use a potentially lagging shadow counter
+// to authorize a live edit. Bind each row, not the entire bulk snapshot.
+function connectionRevision(data,id) {
+  if(!Object.hasOwn(data.connections,id))return "absent";
+  const history=data.history?.[id];
+  return sha256hex(JSON.stringify([id,data.connections[id],history?.length,history?.[0]?.profile]));
+}
 async function connectionsView(env, clientKeys, snapshot) {
   const data = snapshot ?? (await seedExistingKeys(env, clientKeys(env))).data;
   const present = new Set();
@@ -605,6 +612,7 @@ async function connectionsView(env, clientKeys, snapshot) {
     if (oauth) { try { idle = await idleInfo(env, data, id); } catch {} } // display only
     rows.push({ id, present: false, stored: true, profile, history: historyFor(data, id), ...(oauth ? { oauth: true, via } : {}), ...(idle ? { idle } : {}), ...(restore ? { restore } : {}) });
   }
+  await Promise.all(rows.map(async row=>{row.row_rev=await connectionRevision(data,row.id);}));
   return { rows, seeded: data.seeded || null, updated_at: data.updated_at || null, paused: data.paused || null, code_guard: codeGuardOf(data, env),
     presets: data.presets && typeof data.presets === "object" ? data.presets : {}, builtin_presets: BUILTIN_PRESETS, preset_notes: PRESET_NOTES };
 }
@@ -971,6 +979,7 @@ async function handleAdminLocked(request, env, path, deps) {
     if (request.method === 'GET') return j({ defaults });
     if (request.method !== 'POST') return notFound();
     if (!postBody || typeof postBody !== 'object' || Array.isArray(postBody)) return j({ error: 'Invalid preview' }, 400);
+    if(hasTimedTrustFields(postBody))return j({error:"Server-owned fields are not accepted"},400);
     const { id, base, profile } = postBody;
     if (!/^[a-f0-9]{16}$/.test(id) || !base || !profile || typeof profile !== 'object') return j({ error: 'Invalid preview' }, 400);
     const data = await loadProfiles(env);
@@ -982,7 +991,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const invalid = parseWorkflowWrites(profile.workflow_writes) === undefined || parseExtraTokens(profile.extra_tokens) === undefined ||
       parseTokenAccess(profile.token_access) === undefined || parseFullAppPolicy(profile.full_app) === undefined ||
       parseIdleDays(profile.oauth_idle_days) === undefined || tokenAccessProblem(profile);
-    return j({ current, stored: Object.hasOwn(data.connections, id), after: normalizeProfile(profile, current.tier), assessment, invalid: !!invalid });
+    return j({ current, row_rev:await connectionRevision(data,id), stored: Object.hasOwn(data.connections, id), after: normalizeProfile(profile, current.tier), assessment, invalid: !!invalid });
   }
   if (path === '/admin/manifest-post' && request.method === 'GET') return manifestHandoff();
   if(path==='/admin/api/pc-fallback') {
@@ -1089,7 +1098,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const row = rows.find(item => item.id === id);
     if (!row) return j({ error: "Agent not found" }, 404);
     // Old history records may carry unrecognized fields. Never spread them.
-    return j({ ...summary(row), profile: row.profile,
+    return j({ ...summary(row), profile: row.profile, row_rev:row.row_rev,
       history: row.history.map(({ at, reason, profile }) => ({
         at: typeof at === "string" ? at : null, reason: scrubEvent(reason || ""), profile: normalizeProfile(profile)
       })) });
@@ -1305,6 +1314,7 @@ async function handleAdminLocked(request, env, path, deps) {
 
   if (path === "/admin/api/connection" && request.method === "POST") {
     const b = postBody;
+    if(hasTimedTrustFields(b))return j({error:"Server-owned fields are not accepted"},400);
     if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
     // Check both preconditions before seeding or touching stored policy.
     if (!b.restore && !b.dismiss_restore && (b.reset || b.profile)) {
@@ -1335,7 +1345,12 @@ async function handleAdminLocked(request, env, path, deps) {
     {
       const original=normalizeProfile(b.base,before.tier);
       const changed=Object.keys(before).filter(k=>JSON.stringify(original[k])!==JSON.stringify(before[k]));
-      if (changed.length) return j({error:'this connection was changed since you opened it. Review the differences before saving.',code:'stale',current:before,changed},409);
+      // Older API clients supply the complete base instead of an opaque token.
+      // Both checks must pass when both are supplied.
+      const rev=await connectionRevision(data,b.id);
+      if (changed.length || (b.expected_row_rev!==undefined && b.expected_row_rev!==rev) ||
+          (b.base_rev!==undefined && b.base_rev!==rev))
+        return j({error:'This connection changed. Reload or review the differences before saving.',code:'stale',current:before,row_rev:rev,changed},409);
     }
     if (b.reset) {
       const keep = await resetRow(env, data, b.id); // G13: a live OAuth sign-in stays listed (and reachable by the stop)
@@ -1681,7 +1696,9 @@ async function handleAdminLocked(request, env, path, deps) {
       quotaSettings: quotaSettings(env),
       ...(env.CF_ANALYTICS_TOKEN ? {cloudflare: cfQuota} : {}),
       alerts: [...cfQuota.alerts, ...adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
-        ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null))],
+        ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null)),
+        ...(env.TIMED_FINGERPRINT_KEY!==undefined && (typeof env.TIMED_FINGERPRINT_KEY!=='string' || env.TIMED_FINGERPRINT_KEY.trim().length<32)
+          ? [{level:'warn',text:'TIMED_FINGERPRINT_KEY is blank or shorter than 32 characters. Timed shadow uses the legacy checksum.'}] : [])],
       rerun_dropped: rcfg.on ? { checked_at: (rerunState && rerunState.checked_at) || null, total: (rerunState && Number(rerunState.total)) || 0,
         log: ((rerunState && rerunState.log) || []).slice(0, 10), last: (rerunState && rerunState.last) || null } : { off: true },
       last_handover: s.last_handover || null,
@@ -2109,7 +2126,7 @@ function expiryInput(ev){if(ev.target.dataset.k==='expires_at')exactExpiry=undef
 $('cp').addEventListener('input',expiryInput);
 $('cp').addEventListener('change',expiryInput);
 const editorBuild=${JSON.stringify(buildId)};
-const editor=(${connectionDraft.toString()})(fapT);
+const editor=(${connectionDraft.toString()})(fapT,undefined,id=>rowsById[id]?.row_rev);
 let listGeneration=0;
 // Keep only the selected ID on this navigation entry, never the form contents.
 function selectDraft(id){
@@ -2139,7 +2156,7 @@ function restoreDraft(box,id,profile){
   if(!draft){editor.discard(id);return}
   const expiry=draft.exactExpiry===undefined?localToIso(draft.fields.expires_at):draft.exactExpiry;
   if(editor.equal(current,draft.fields)&&expiry===profile.expires_at){editor.discard(id);return}
-  if(draft.stale)editor.open(id,draft.base);
+  if(draft.stale)editor.open(id,draft.base,draft.revision);
   for(const el of box.querySelectorAll('[data-k]')){
     const value=draft.fields[el.dataset.k];
     if(el.type==='checkbox')el.checked=value;else el.value=value;
@@ -2165,14 +2182,14 @@ function showOutcomes(){
     el.textContent=text;
   }
 }
-function conflictView(box,id,mine,theirs,reason){
+function conflictView(box,id,mine,theirs,reason,revision=rowsById[id]?.row_rev){
   const fields=editor.differences(editor.base,mine,theirs);
   const section=document.createElement('fieldset'),title=document.createElement('legend');
   section.dataset.conflicts='';title.textContent='Review changes';section.append(title,reason);
   box.querySelector('[data-conflicts]')?.remove();box.querySelector('.bar').before(section);
   const pending=new Set(fields);
   function resolved(){
-    editor.open(id,theirs);dirty=true;delete box.dataset.ok;section.remove();keepDraft(box);
+    editor.open(id,theirs,revision);dirty=true;delete box.dataset.ok;section.remove();keepDraft(box);
     box.querySelector('.m').textContent='Review your draft, then press Save.';
   }
   if(!fields.length){resolved();return}
@@ -2362,6 +2379,7 @@ if(a==="reset"){const rr=rowsById[id]||{};const ac=assessChange("connection.rese
 if(a==="noexp"){exactExpiry=null;g("expires_at").value="";edited();return}
 const body=a==="restore"?{id,restore:true}:a==="dismiss"?{id,dismiss_restore:true}:a==="reset"?{id,reset:true,base:editor.base}:{id,profile:rf(),base:editor.base,...(tr.dataset.fh?{from_history:tr.dataset.fh}:{})};
 if(body.reset||body.profile)body.page_build=editorBuild;
+if(body.reset||body.profile)body.expected_row_rev=editor.revision;
 let acInfo="";if(a==="save"){const rr=rowsById[id]||{};const ac=assessChange("connection.save",editor.base||{},body.profile,{tiers,now:Date.now(),defaultTier:defTier,oauth:!!rr.oauth,fullAppOn:faOnNow()});const by=(l)=>ac.items.filter((x)=>x.level===l).map((x)=>x.text);acInfo=by("info").join("; ");const key=JSON.stringify([body,ac.items]);const okd=tr.dataset.ok===key;delete tr.dataset.ok;if(!okd){const dg=by("danger"),wn=by("warn");if(dg.length){pend={tr,k:key};$("rwid").textContent=id;$("rwlist").innerHTML=dg.map((x)=>"<li><b>"+esc(x)+"</b></li>").join("");$("rwother").textContent=[wn.length?"Also in this save: "+wn.join("; "):"",acInfo?"Also: "+acInfo:""].filter(Boolean).join(" \u00b7 ");$("rwarn").style.display="block";$("rwno").focus();return}if(wn.length&&!confirm("This save gives connection "+id+" MORE access:\\n- "+wn.join("\\n- ")+(acInfo?"\\n\\nAlso: "+acInfo:"")+"\\n\\nSave anyway?"))return}}
 const ticket=editor.submit(id);
 const report=(text,html)=>{
@@ -2381,7 +2399,8 @@ if(!res||res.s>=500||res.s===408||!res.d||res.s===200&&res.d.ok!==true){
     editor.saved(ticket);
     if(editor.owns(ticket)){
       selectDraft(null);dirty=false;tr.querySelector('[data-restored-draft]').hidden=true;
-      editor.open(id,check.d.rows.find(row=>row.id===id).profile);msg('saved (read-back).');
+      const checked=check.d.rows.find(row=>row.id===id);
+      editor.open(id,checked.profile,checked.row_rev);msg('saved (read-back).');
     }
     report('saved (read-back).');return;
   }
@@ -2409,7 +2428,15 @@ if(s===409&&d.code==='page_outdated'){
   report('page outdated - reload. Draft kept. Copy your changes before reloading.');return;
 }
 report('Not saved: '+(d.error||('HTTP '+s)));
-if(s===409&&d.code==='stale'&&d.current&&editor.owns(ticket))conflictView(tr,id,body.profile||rf(),d.current,d.error);
+if(s===409&&d.code==='stale'&&d.current&&editor.owns(ticket)){
+  if(d.changed?.length)conflictView(tr,id,body.profile||rf(),d.current,d.error,d.row_rev);
+  else if(Array.isArray(d.changed)&&d.row_rev){
+    editor.open(id,d.current,d.row_rev);
+    delete tr.dataset.ok;keepDraft(tr);
+    const text='row changed elsewhere with no visible difference — press Save again';
+    editor.outcomes.set(id,text);showOutcomes();msg(esc(text));
+  }
+}
 });
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{clearEditorSession();await api("/admin/logout",{});load()};

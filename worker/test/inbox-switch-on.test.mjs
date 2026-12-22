@@ -11,7 +11,7 @@ const workflow=read('../../.github/workflows/deploy.yml');
 const deploy=workflow.split('- name: "Deploy Worker"')[1].split('- name: "Upload Worker secrets"')[0];
 const upload=workflow.split('- name: "Upload Worker secrets"')[1].split('- name: "Health check"')[0];
 const bindings=new Set(['PC_HUB','PC_INBOX','TIMED_SHADOW','POLICY_BOOK']);
-const secrets=new Set(['PC_CONNECTIONS','GH_APP_ID','GH_APP_PRIVATE_KEY']);
+const secrets=new Set(['PC_CONNECTIONS','GH_APP_ID','GH_APP_PRIVATE_KEY','TIMED_FINGERPRINT_KEY']);
 const names=deploy.match(/for v in ([\s\S]*?); do/)[1].replaceAll('\\','').trim().split(/\s+/);
 const target='[{"role":"pc_inbox","auth":"app"}]';
 

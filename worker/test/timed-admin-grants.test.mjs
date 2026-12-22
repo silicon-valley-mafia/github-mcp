@@ -175,6 +175,11 @@ test("3e-2 on: request_id and every guard are required; unknown fields (profile,
   const ok = { action: "start", request_id: "req-00000001", id: g.id, generation: g.generation, base_rev: g.base_rev, stop_epoch: g.stop_epoch, patch: { tier: "read-write" } };
   const without = (k) => { const o = { ...ok }; delete o[k]; return o; };
   const cases = [
+    [{...ok,provenance:"server_merge"},"unknown_field"],
+    [{...ok,directory:{source:"oauth_directory"}},"unknown_field"],
+    [{...ok,edit:{kind:"replace"}},"unknown_field"],
+    ...[{actor_ref:"import"},{directory:{source:"oauth_directory"}},{edit:{kind:"replace",provenance:"server_merge"}},{nested:[{provenance:"server_merge"}]}]
+      .map(patch=>[{...ok,patch},"unknown_field"]),
     [[], undefined], ["x", undefined], [{}, "action"], [{ ...ok, action: "stop" }, "action"], [{ ...ok, action: "enable_feature" }, "action"], [{ ...ok, action: "permanent_edit" }, "action"],
     [without("request_id"), "request_id"], [{ ...ok, request_id: "short" }, "request_id"], [{ ...ok, request_id: "mirror:reset:x:1" }, "request_id"], [{ ...ok, request_id: 12345678 }, "request_id"],
     [without("generation"), "generation"], [without("base_rev"), "base_rev"], [without("stop_epoch"), "stop_epoch"], [without("patch"), "patch"], [without("id"), "id"],

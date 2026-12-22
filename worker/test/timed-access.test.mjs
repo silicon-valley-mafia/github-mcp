@@ -37,15 +37,15 @@ const start = (extra = {}) => ({ type: "start", request_id: "r-start", id: ID, g
 const started = (now = T0, extra = {}, s = world()) => run(s, [[start(extra), now]]);
 const ctxOf = (state, id = ID, now) => ({ now, stop_epoch: state.stop_epoch, generation: state.rows[id].generation, policy_rev: state.rows[id].policy_rev, connection_id: id, stop_active: state.stop_active, feature_enabled: state.feature_enabled });
 const eff = (state, now, id = ID) => admit(state, id, now);
-const form = (p, rid = "r-edit", extra = {}) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "owned", fields: p, form: true }, ...extra });
-const partial = (fields, rid = "r-edit", extra = {}) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "owned", fields }, ...extra });
+const form = (p, rid = "r-edit", extra = {}) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, base_rev:1, edit: { kind: "owned", fields: p, form: true }, ...extra });
+const partial = (fields, rid = "r-edit", extra = {}) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, base_rev:1, edit: { kind: "owned", fields }, ...extra });
 // everything except the receipts map (a refusal may add its own receipt, nothing else)
 const core = (s) => JSON.stringify({ ...s, receipts: undefined });
 
 // ---------- limits ----------
 test("limits (owner Q1/Q6): defaults, configurable, no duration ceiling, high named code ceilings", () => {
-  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: null, max_active: 20, hard_max_active: 50, add_repos_max: 50, bulk_rows: 50, receipt_days: 7, reconcile_batch: 20 });
-  assert.deepEqual(LIMIT_CEILINGS, { ADD_REPOS_CEILING: 1000, MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, RECONCILE_BATCH_CEILING: 1000 });
+  assert.deepEqual(DEFAULT_LIMITS, { default_minutes: 60, min_minutes: 1, max_total_minutes: null, max_active: 20, hard_max_active: 50, add_repos_max: 50, bulk_rows: 50, receipt_days: 7, history_days:30, reconcile_batch: 20 });
+  assert.deepEqual(LIMIT_CEILINGS, { ADD_REPOS_CEILING: 1000, MAX_ACTIVE_CEILING: 1000, HARD_MAX_ACTIVE_CEILING: 1000, BULK_ROWS_CEILING: 1000, RECEIPT_DAYS_CEILING: 30, HISTORY_DAYS_CEILING:365, RECONCILE_BATCH_CEILING: 1000 });
   assert.ok(Object.isFrozen(LIMIT_CEILINGS));
   assert.deepEqual(resolveLimits(), DEFAULT_LIMITS);
   assert.deepEqual(resolveLimits({ max_total_minutes: 480, max_active: 5, default_minutes: 30 }), { ...DEFAULT_LIMITS, max_total_minutes: 480, max_active: 5, default_minutes: 30 });
@@ -395,6 +395,30 @@ test("expire: only when due; == deadline is due; late cron records ended_at (dea
 });
 
 // ---------- permanent edits (M4) ----------
+test("S6d: inherited tier, pattern counts and fault classification preserve the permanent fallback",()=>{
+  assert.equal(validatePatch({tier:"read-write"},{enabled:true},{now:T0,default_tier:"full"}).ok,false);
+  const tooMany=validatePatch({repos:["team/docs","org/a","org/b"]},BASE,{now:T0,max_repos:1});
+  assert.match(tooMany.error,/entries.*patterns/);
+  const faults=[];
+  const broken={get state(){throw new TypeError("private diagnostic")}};
+  const r=timedDecision(BASE,broken,{...ctxOf(world(),ID,T0),onFault:kind=>faults.push(kind)});
+  assert.equal(r.profile,BASE);
+  assert.equal(r.reason,"invalid");
+  assert.deepEqual(faults,["TypeError"]);
+});
+test("S6d: a missing or stale revision cannot edit a row or settle its active grant",()=>{
+  const {state}=started();
+  for(const guard of [{},{expected_row_rev:2},{base_rev:2},{expected_row_rev:1,base_rev:2}]){
+    const edit=partial({tier:"full"});delete edit.base_rev;
+    const r=applyTimed(state,{...edit,...guard},{now:T0+MIN});
+    assert.equal(r.receipt.ok,false);
+    assert.match(r.receipt.error,/reload/i);
+    assert.equal(core(r.state),core(state));
+    assert.deepEqual(r.events,[]);
+  }
+  const edit=partial({tier:"full"});delete edit.base_rev;
+  assert.ok(applyTimed(state,{...edit,expected_row_rev:1},{now:T0+MIN}).receipt.ok);
+});
 test("permanent_edit (M4): rename of a sparse raw row keeps opaque top-level + nested members; form save keeps them; client extras never installed", () => {
   const raw = { tier: "read-only", label: "Ana", repos: ["team/docs"], grant_ext: { until: "x" }, full_app: { max_risk: 2, allow: [], deny: [], future_member: "keep" } };
   const s = emptyState({ feature_enabled: true }); s.rows[ID] = rowFrom(raw);
@@ -425,26 +449,26 @@ test("permanent_edit (M4): inherited vs stored rows with equal policy; a no-op k
   s.rows[ID2] = rowFrom({ ...normalizeProfile({}) }); // explicitly stored, same effective policy
   assert.deepEqual(s.rows[ID].profile, s.rows[ID2].profile);
   const noop = { kind: "owned", fields: normalizeProfile({}), form: true };
-  let { state, receipts, events } = run(s, [[{ type: "permanent_edit", request_id: "n1", id: ID, generation: 1, edit: noop }, T0], [{ type: "permanent_edit", request_id: "n2", id: ID2, generation: 1, edit: noop }, T0]]);
+  let { state, receipts, events } = run(s, [[{ type: "permanent_edit", request_id: "n1", id: ID, generation: 1, base_rev:1, edit: noop }, T0], [{ type: "permanent_edit", request_id: "n2", id: ID2, generation: 1, base_rev:1, edit: noop }, T0]]);
   assert.equal(receipts[0].noop, true);
   assert.deepEqual(state.rows[ID], s.rows[ID], "inherited row stays inherited: stored:false, raw null, same revisions");
   assert.deepEqual(state.rows[ID2], s.rows[ID2], "stored row unchanged too");
   assert.deepEqual(events, []);
   // a deliberate legacy explicit save may create an override - modelled separately
-  ({ state, receipts } = run(s, [[{ type: "permanent_edit", request_id: "n3", id: ID, generation: 1, edit: { ...noop, create_override: true } }, T0]]));
+  ({ state, receipts } = run(s, [[{ type: "permanent_edit", request_id: "n3", id: ID, generation: 1, base_rev:1, edit: { ...noop, create_override: true } }, T0]]));
   assert.equal(state.rows[ID].stored, true);
   assert.equal(receipts[0].permission, false);
   // inherited policy resolves against the CURRENT default tier, not the row's previous tier
   const s2 = emptyState({ feature_enabled: true, default_tier: "read-write" }); s2.rows[ID] = rowFrom({ tier: "full", label: "x" });
-  ({ state } = run(s2, [[{ type: "permanent_edit", request_id: "n4", id: ID, generation: 1, edit: { kind: "owned", fields: { label: "y" }, form: true } }, T0]]));
+  ({ state } = run(s2, [[{ type: "permanent_edit", request_id: "n4", id: ID, generation: 1, base_rev:1, edit: { kind: "owned", fields: { label: "y" }, form: true } }, T0]]));
   assert.equal(state.rows[ID].profile.tier, "read-write");
   // full replacement needs trusted provenance
-  assert.equal(applyTimed(s, { type: "permanent_edit", request_id: "n5", id: ID, generation: 1, edit: { kind: "replace", raw: { tier: "full" } } }, { now: T0 }).receipt.code, "untrusted_replace");
-  const rep = applyTimed(s, { type: "permanent_edit", request_id: "n6", id: ID, generation: 1, edit: { kind: "replace", raw: { tier: "full", opaque: 1 }, provenance: "server_merge" } }, { now: T0 });
+  assert.equal(applyTimed(s, { type: "permanent_edit", request_id: "n5", id: ID, generation: 1, base_rev:1, edit: { kind: "replace", raw: { tier: "full" } } }, { now: T0 }).receipt.code, "untrusted_replace");
+  const rep = applyTimed(s, { type: "permanent_edit", request_id: "n6", id: ID, generation: 1, base_rev:1, edit: { kind: "replace", raw: { tier: "full", opaque: 1 }, provenance: "server_merge" } }, { now: T0 });
   assert.deepEqual(rep.state.rows[ID].raw_base, { tier: "full", opaque: 1 });
   assert.equal(rep.events[0].full_replace, true);
   // a raw profile instead of a typed edit is refused
-  assert.equal(applyTimed(s, { type: "permanent_edit", request_id: "n7", id: ID, generation: 1, profile: { tier: "full" } }, { now: T0 }).receipt.code, "bad_edit");
+  assert.equal(applyTimed(s, { type: "permanent_edit", request_id: "n7", id: ID, generation: 1, base_rev:1, profile: { tier: "full" } }, { now: T0 }).receipt.code, "bad_edit");
   // version-aware guard honoured
   assert.equal(applyTimed(s, { type: "permanent_edit", request_id: "n8", id: ID, generation: 1, edit: noop, expected_row_rev: 9 }, { now: T0 }).receipt.code, "stale_row");
 });
@@ -883,7 +907,7 @@ test("R3: contradictory row copies and two active records for one (connection, g
 });
 
 // ---------- round D (gaOA01 re-review R4-R6) ----------
-const paths = (p, rid = "r-path", extra = {}) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "owned", paths: p }, ...extra });
+const paths = (p, rid = "r-path", extra = {}) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, base_rev:1, edit: { kind: "owned", paths: p }, ...extra });
 const RISKY = { tier: "read-only", label: "Ana", repos: ["team/docs"], full_app: { max_risk: 3, allow: ["perm:issues"], deny: ["delete-*"], note: "opaque" } };
 const riskyWorld = () => { const s = world(); s.rows[ID] = rowFrom(RISKY); return s; };
 
@@ -931,7 +955,7 @@ test("R4: partial nested path vs explicit replacement vs whole-form omission (lo
   assert.equal(e.receipts[0].permission, false);
   // a path edit and a whole-form save cannot be mixed; a path and a whole-field edit of the same field cannot either
   for (const edit of [{ kind: "owned", paths: { "full_app.max_risk": 2 }, form: true, fields: {} }, { kind: "owned", fields: { full_app: "off" }, paths: { "full_app.max_risk": 2 } }]) {
-    const r = run(s0, [[{ type: "permanent_edit", request_id: "r-mix", id: ID, generation: 1, edit }, T0]]);
+    const r = run(s0, [[{ type: "permanent_edit", request_id: "r-mix", id: ID, generation: 1, base_rev:1, edit }, T0]]);
     assert.equal(r.receipts[0].ok, false);
     assert.equal(core(r.state), core(s0));
   }
@@ -950,7 +974,7 @@ test("R4: owned inputs validated BEFORE normalization like classic; a refused va
     [paths({ "full_app.max_risk": 9 }), "invalid_field", "full_app"], [paths({ "full_app.allow": ["BAD PATTERN"] }), "invalid_field", "full_app"],
     [paths({ "full_app.note": "x" }), "not_owned", "paths"], [paths({ "tier.x": 1 }), "not_owned", "paths"], [paths({ __proto__x: 1 }), "not_owned", "paths"],
     [form({ ...RISKY, expires_at: "garbage" }), "invalid_field", "expires_at"],
-    [{ type: "permanent_edit", request_id: "r-rep", id: ID, generation: 1, edit: { kind: "replace", provenance: "server_merge", raw: { ...RISKY, expires_at: "garbage" } } }, "invalid_field", "expires_at"],
+    [{ type: "permanent_edit", request_id: "r-rep", id: ID, generation: 1, base_rev:1, edit: { kind: "replace", provenance: "server_merge", raw: { ...RISKY, expires_at: "garbage" } } }, "invalid_field", "expires_at"],
   ];
   for (const [action, code, field] of rows) {
     const r = run(s0, [[action, T0 + MIN]]);
@@ -1134,7 +1158,7 @@ test("R4e: all paths of one edit compose against ONE candidate (both key orders 
 
 test("R4e: trusted whole-row replacement runs the same token-pin consistency check as classic; no echo of unknown path text", () => {
   const s0 = world();
-  const rep = (raw, rid = "r-rep") => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "replace", provenance: "server_merge", raw } });
+  const rep = (raw, rid = "r-rep") => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, base_rev:1, edit: { kind: "replace", provenance: "server_merge", raw } });
   for (const [ta, tc] of [[["reserve"], "user"], [["main"], "reserve"]]) {
     const r = run(s0, [[rep({ ...RISKY, token_access: ta, token_choice: tc }), T0]]);
     assert.equal(r.receipts[0].code, "invalid_field");
@@ -1221,6 +1245,18 @@ test("R1e: reset of a live OAuth row keeps a non-empty label VERBATIM (no cut); 
 
 // ---------- step 2b (owner answers 2026-12-17) ----------
 const DAY = 1440 * MIN;
+test("S6d: model drops historical bodies without making old request IDs reusable",()=>{
+  const limits={history_days:10,receipt_days:1};
+  const end={type:"end",id:ID,generation:1,grant_id:`tg_${ID}_1_1`,grant_rev:1,request_id:"done"};
+  const first=run(world(),[[start(),T0],[end,T0],[{type:"reconcile"},T0+10*DAY]],limits);
+  assert.ok(first.state.grants[end.grant_id]);
+  assert.ok(first.state.receipts.done.tombstone);
+  const pruned=run(first.state,[[{type:"reconcile"},T0+11*DAY+1]],limits).state;
+  assert.deepEqual(pruned.grants,{});
+  assert.deepEqual(pruned.receipts,{});
+  assert.equal(applyTimed(pruned,start(),{now:T0+12*DAY}).receipt.code,"request_expired");
+  assert.equal(checkLimits({history_days:366}).ok,false);
+});
 const isoAt = (ms) => new Date(ms).toISOString();
 const RESTRICTED_RAW = {
   tier: "read-only", label: "R", repos: ["team/docs"], allow_tools: ["get_*"], deny_tools: ["delete_*", "merge_*"], write_branches: ["dev"],
@@ -1954,7 +1990,7 @@ test("2b-7 blocker 5: expires_at is ONLY null or a date string - false / 0 / '' 
   const st = g.state, gid = g.receipts[0].grant_id;
   assert.equal(st.rows[ID].profile.expires_at, END);
   const BAD = [false, 0, "", 1, -1, true, NaN, {}, { at: END }, [END], undefined];
-  const rep = (raw, rid) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, edit: { kind: "replace", provenance: "server_merge", raw } });
+  const rep = (raw, rid) => ({ type: "permanent_edit", request_id: rid, id: ID, generation: 1, base_rev:1, edit: { kind: "replace", provenance: "server_merge", raw } });
   for (const v of BAD) {
     const tag = String(v) + " " + typeof v;
     // 1. edits: partial, whole form, trusted replace -> invalid_field, nothing changes, expiry kept, grant still runs
