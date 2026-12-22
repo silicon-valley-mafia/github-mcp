@@ -16,7 +16,7 @@ export function e2eRead(msg) {
 }
 
 const digest=value=>createHash('sha256').update(value).digest();
-export function withE2eReads(next,{key,runnerKey,runId}) {
+export function withE2eReads(next,{key,runnerKey,runId,hasTool}) {
   const enabled=!!key && !!runnerKey && key!==runnerKey && /^\d{1,20}$/.test(runId);
   const expected=digest(key||'');
   return async (req,res)=>{
@@ -42,7 +42,7 @@ export function withE2eReads(next,{key,runnerKey,runId}) {
     }
     let msg;
     try {msg=JSON.parse(Buffer.concat(parts).toString())} catch {return refuse()}
-    if(!e2eRead(msg))return refuse();
+    if(!e2eRead(msg) || hasTool?.(msg.params.name)!==true)return refuse();
     // Rebuild only the authorized RPC. No caller-supplied policy, unwrap,
     // workflow, task, audit, token or code-guard header survives. The normal
     // internal handler still runs memory, queue and tool-level checks.

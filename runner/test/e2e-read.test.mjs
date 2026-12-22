@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {withE2eReads} from '../e2e-read.mjs';
+import {baseEffect} from '../../worker/src/profiles.js';
 import {createHandler} from '../aggregator.mjs';
 import {withCallContext} from '../call-context.mjs';
 import {provision} from '../../scripts/provision-e2e-key.mjs';
@@ -19,7 +20,7 @@ async function request(name,args,options={}){
     result.called=true;
     result.headers=inner.headers;
     for await(const part of inner)result.rpc=JSON.parse(part.toString());
-  },{key,runnerKey,runId,...options.config});
+  },{key,runnerKey,runId,hasTool:()=>true,...options.config});
   await gate(req,{writeHead(code){result.status=code},end(text){result.body=JSON.parse(text)}});
   return result;
 }
@@ -69,6 +70,17 @@ test('only marked authenticated reads reach the pipeline, without caller policy 
   }
   assert.deepEqual((await request('',{},{url:'/status',verb:'GET'})).body,{run_id:runId});
 });
+test('missing catalogue and unknown names fail closed even for read-like prefixes',async()=>{
+  assert.equal(baseEffect('unknown_tool'),'write');
+  for(const name of ['get_unknown','read_unknown','list_unknown','search_unknown']){
+    assert.equal(baseEffect(name),'read');
+    for(const hasTool of [undefined,()=>false]){
+      const r=await request(name,{},{config:{hasTool}});
+      assert.equal(r.status,403);
+      assert.ok(!r.called);
+    }
+  }
+});
 test('ordinary traffic remains on the original authenticated pipeline',async()=>{
   const req={headers:{'x-runner-key':runnerKey}};
   await withE2eReads(incoming=>assert.equal(incoming,req),{key,runnerKey,runId})(req,{});
@@ -79,12 +91,18 @@ test('real runner RPC handler receives reads only; rejected calls never reach ei
     list_files:async()=>{invoked.push('custom');return {files:[]}},
     append_text:async()=>{invoked.push('write');return {}}
   },callOfficialImpl:async(_url,_token,msg)=>{
-    if(msg.method==='tools/list')return {result:{tools:[{name:'get_me',inputSchema:{type:'object',properties:{}}}]}};
+    if(msg.method==='tools/list')return {id:msg.id,result:{tools:[{name:'get_me',inputSchema:{type:'object',properties:{}}}]}};
     invoked.push(msg.params.name);
     return {jsonrpc:'2.0',id:msg.id,result:{content:[{type:'text',text:'fixture'}]}};
   }});
-  const ingress=withE2eReads(withCallContext(handler.http),{key,runnerKey,runId});
-  for(const [name,status] of [['list_files',200],['get_me',200],['append_text',403],['delete_file',403]]){
+  const ingress=withE2eReads(withCallContext(handler.http),{key,runnerKey,runId,hasTool:handler.hasTool});
+  assert.equal(handler.hasTool('get_me'),false);
+  // Populate discovery exactly as runner registration does.
+  await handler.http({method:'POST',url:'/mcp',headers:{'x-runner-key':runnerKey},
+    async *[Symbol.asyncIterator](){yield Buffer.from(JSON.stringify({id:2,jsonrpc:'2.0',method:'tools/list'}))}},
+    {writeHead(){},end(){}});
+  assert.equal(handler.hasTool('get_me'),true);
+  for(const [name,status] of [['list_files',200],['get_me',200],['get_unknown',403],['append_text',403],['delete_file',403]]){
     const body=Buffer.from(JSON.stringify({id:1,jsonrpc:'2.0',method:'tools/call',params:{name,arguments:{}}}));
     let code;
     await ingress({method:'POST',url:'/mcp',headers:auth,async *[Symbol.asyncIterator](){yield body}},
@@ -92,6 +110,9 @@ test('real runner RPC handler receives reads only; rejected calls never reach ei
     assert.equal(code,status);
   }
   assert.deepEqual(invoked,['custom','get_me']);
+  handler.refreshDiscovery([{name:'get_replacement'}]);
+  assert.equal(handler.hasTool('get_me'),false);
+  assert.equal(handler.hasTool('get_replacement'),true);
 });
 test('mocked provisioning is repo-scoped, 32 bytes, stdin only and never overwrites',async()=>{
   const env={GITHUB_REF:'refs/heads/main',GITHUB_REPOSITORY:'fixture/repo',GH_APP_ID:'1',GH_APP_PRIVATE_KEY:'fixture'};
