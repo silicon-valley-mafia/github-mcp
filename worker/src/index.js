@@ -1243,6 +1243,7 @@ async function handleMcp(request, env, ctx) {
   if (method === 'tools/call') {
     const connectionId=conn ? String(conn.id) : await keyId(clientKey);
     auditExtra = { ...auditExtra, 'x-mcp-conn': connectionId };
+    if (params?.name === 'server_info' && (!conn || conn.profile.tier === 'full')) auditExtra['x-mcp-info-owner'] = '1';
     if (env.QUEUE_SHARE_MAX) auditExtra['x-mcp-queue-share'] = String(env.QUEUE_SHARE_MAX);
   }
   if (unwrapped) {
@@ -1716,7 +1717,7 @@ async function handleHealth(request, env, ctx) {
     return json({ok:true, [slot+'_run_id']:r?.run_id ? String(r.run_id) : null,
       ...(await runnerSaverOn(env) ? {cf_quota_saver:true} : {})});
   }
-  const detailed = (await clientKeyOk(request, env)) || (await runnerKeyOk(request, env));
+  const detailed = await runnerKeyOk(request, env);
   if (detailed) return json(await healthBody(env, true));
   if (healthMemo && healthMemo.kv === (env.__rawState || env.STATE) && Date.now() - healthMemo.at < HEALTH_MEMO_MS) return json(healthMemo.body);
   const body = await healthBody(env, false);

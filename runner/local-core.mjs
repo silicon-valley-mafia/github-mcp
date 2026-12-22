@@ -96,7 +96,12 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
     if (policy?.headers) Object.assign(headers, policy.headers);
     // Even with rules and audit off, bind Git sessions to the authenticated
     // transport (HTTP key hash, PC connection or single stdio client).
-    if(msg.method==='tools/call') headers['x-mcp-conn'] ??= conn;
+    if(msg.method==='tools/call') {
+      headers['x-mcp-conn'] ??= conn;
+      // The PC relay carries no authenticated Worker tier.
+      if(conn.startsWith('pc:')) delete headers['x-mcp-info-owner'];
+      else if(!serve.localRules && msg.params?.name==='server_info') headers['x-mcp-info-owner']='1';
+    }
     if (ev) headers["x-audit"] = Buffer.from(JSON.stringify([ev]), "utf8").toString("base64url");
     const x = fakeExchange(JSON.stringify(msg), headers);
     let r;

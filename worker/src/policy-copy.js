@@ -135,6 +135,13 @@ export async function policyArchive(env,action,body) {
 }
 
 // Only admin.js calls this, after a fresh session check and the JSON/CSRF checks.
+export async function policyRevision(env) {
+  try {
+    const {revision} = await book(env).status();
+    if (Number.isSafeInteger(revision)) return revision;
+  } catch {}
+  return 'unavailable';
+}
 export async function policyControl(env,action,body,clientKeys) {
   const refused={ok:false,error:'Compare copies again before continuing.'};
   if (!followOn(env) || body?.confirm!==action) return refused;

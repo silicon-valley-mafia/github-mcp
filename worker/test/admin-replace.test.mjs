@@ -41,6 +41,43 @@ test('replace: one token-store write, same identity, policy and routing', async 
   assert.ok(!writes.at(-1).includes(replacement));
 });
 
+test('token HTTP: GitHub validation precedes the state lease',async t=>{
+  const {handleAdmin,sha256hex}=await import('../src/admin.js');
+  const cookie='1'.repeat(64), ops=[], data=new Map();
+  data.set('admin',JSON.stringify({enabled:true,sessions:[{h:await sha256hex(cookie),exp:Date.now()+60000}]}));
+  const env={RUNNER_KEY:'isolated test encryption key',PROFILE_SNAPSHOTS:'off',STATE:{
+    get:async(k,type)=>type==='json'?JSON.parse(data.get(k)??'null'):data.get(k),
+    put:async(k,v)=>{if(k===EXTRA_KV)ops.push('save');data.set(k,v);},delete:async k=>data.delete(k)
+  },AUTH_GUARD:{idFromName:x=>x,get:()=>({fetch:async(_,init)=>{
+    const {op}=JSON.parse(init.body);
+    if(op==='lock'||op==='unlock')ops.push(op);
+    return Response.json({token:'fixture',has:false});
+  }})}};
+  t.mock.method(globalThis,'fetch',async()=>{ops.push('validate');return Response.json({login:'friend'});});
+  const path='/admin/api/tokens';
+  const r=await handleAdmin(new Request('https://test.invalid'+path,{method:'POST',
+    headers:{cookie:'gm_admin='+cookie,'content-type':'application/json','x-admin':'1'},
+    body:JSON.stringify({...change,action:'add'})}),env,path,{});
+  assert.equal(r.status,200);
+  assert.deepEqual(ops,['validate','lock','save','unlock']);
+});
+
+test('token preflight: validate once and recheck live name and account',async()=>{
+  const {env,writes}=await fixture();
+  const prepare=body=>extraAdmin(env,body,{prepare:true,fetchImpl:github('Friend')});
+  const commit=(body,proof)=>extraAdmin(env,body,{...proof,fetchImpl:async()=>assert.fail('validation repeated')});
+  const add={...change,action:'add',name:'other'};
+  const rotation=await prepare(change), addition=await prepare(add);
+  assert.ok(rotation.verified && addition.verified);
+  assert.ok((await commit(add,addition)).ok);
+  assert.equal((await commit(add,addition)).status,409);
+  const live=JSON.parse(writes.at(-1));
+  live.tokens[0].account='different'; writes.push(JSON.stringify(live));
+  assert.equal((await commit(change,rotation)).status,400);
+  live.tokens.shift(); writes.push(JSON.stringify(live));
+  assert.equal((await commit(change,rotation)).status,404);
+});
+
 test('replace: refusal never writes or destroys the previous value', async () => {
   const {env,run,writes} = await fixture();
   const count = writes.length;
