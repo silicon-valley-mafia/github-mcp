@@ -371,11 +371,11 @@ Rules:
 Every write tool accepts an optional `idempotency_key` (any unique string, e.g. a UUID, no spaces, max 200 chars).
 Use it when a write might be repeated, above all after a timeout, where you cannot tell whether the first call landed:
 
-- Repeat with the **same key and the same arguments** only after checking the destination. A retained successful result can be replayed (`_meta.idempotent_replay: true`). The cache is process-local (defaults: 86,400,000 ms and 2,000 entries); handover, restart, expiry or eviction can allow the write again. `download_folder` accepts a key for `save_to` writes.
+- Hosted `/mcp` writes require an explicit `idempotency_key` for deduplication. Reuse the key and arguments across restarts and handover. Unkeyed calls always run independently, even with identical JSON-RPC IDs. The server issues no session ID. `download_folder` accepts a key for `save_to` writes.
 - Same key with **different arguments**: `IDEMPOTENCY_CONFLICT`. Use a new key for a different write.
-- A repeat that arrives while the first call is still running waits for it.
-- If the first call **failed**, nothing is remembered: the repeat really runs.
-- Keys are remembered while the runner is up (up to 24 h). After the runner restarts, a repeated key runs again, so for multi-hour gaps check the result (e.g. `list_commits`) before repeating.
+- A retained reply can be replayed (`_meta.idempotent_replay: true`). After handover or eviction, a completed write returns its original result digest (`_meta.result_sha256`), not the lost payload. Verify details at the destination. `IDEMPOTENCY_IN_PROGRESS` means still running or uncertain; respect `Retry-After` and `retry_after_s`. Never assume a timeout or an expired receipt means nothing ran.
+- An unfinished claim expires after 3 minutes. Success starts a 15-minute receipt. `OUTCOME_UNKNOWN` and `IDEMPOTENCY_OUTCOME_UNKNOWN` keep the original claim across handover. Other tool and JSON-RPC errors and known non-admission release it. `IDEMPOTENCY_UNAVAILABLE` means this attempt did not forward. Verify uncertain outcomes before retrying.
+- Standalone runners still have only the process-local cache (defaults: 86,400,000 ms and 2,000 entries). See [receipt costs](HOSTING.md#hosted-write-receipts).
 
 ## Retryable errors
 

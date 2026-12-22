@@ -117,7 +117,7 @@ export function oldLogRepos(env,current='') {
 }
 import { uploadDir, scratchRoot } from "./paths.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
-import { makeIdempotencyStore, withIdempotency } from "./idempotency.mjs";
+import { makeIdempotencyStore, withIdempotency, replayRoute } from "./idempotency.mjs";
 import { makeShaper } from "./shaping.mjs";
 import { makeListFiles, useListFilesV2 } from "./list-files.mjs";
 import { makePager } from "./pager.mjs";
@@ -700,6 +700,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       task.then(ok=>{res.writeHead(ok?204:409);res.end();},()=>{res.writeHead(503);res.end();});
       return;
     }
+    replayRoute(req);
     filed(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} });
   })
     .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
