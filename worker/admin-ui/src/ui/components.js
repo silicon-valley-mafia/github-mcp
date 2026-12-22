@@ -14,7 +14,9 @@ export function action(text, handler, kind = "") {
 }
 export function link(text, path) {
   const anchor = element("a", text);
-  anchor.href = path;
+  // Explicit classic actions must not redirect back to this same section.
+  anchor.href = document.body.dataset.ui==="new" && /^\/admin(?:\/(?:overview|all|apps|commands|connections|tokens|server|maintenance|usage))?\/?(?:[?#]|$)/.test(path)
+    ? path.replace("/admin","/admin/classic") : path;
   return anchor;
 }
 export function appearance() {

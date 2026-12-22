@@ -14,7 +14,7 @@ export function nextAsset(path) {
   } });
 }
 
-export function nextPage(signedIn, mode, nonce, build = '') {
+export function nextPage(signedIn, mode, nonce, build = '', newUi = false, retire = false) {
   const safeBuild = String(build).replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll("'", '&#39;');
   const js = assets.find(asset => asset.name === 'app.js');
   const css = assets.find(asset => asset.name === 'app.css');
@@ -33,7 +33,7 @@ export function nextPage(signedIn, mode, nonce, build = '') {
     <script nonce="${nonce}">try{const mode=localStorage.getItem("admin-theme");if(mode==="dark"||mode==="light")document.documentElement.dataset.theme=mode}catch{}</script>
     <link nonce="${nonce}" rel="stylesheet" href="${url(css)}">
     <script nonce="${nonce}" type="module" src="${url(js)}" ${chunks}></script></head>
-    <body data-build="${signedIn ? safeBuild : ''}">${signedIn ? '<svg aria-hidden="true" width="0" height="0" hidden></svg><main></main>' : login}
+    <body data-build="${signedIn ? safeBuild : ''}"${signedIn ? ` data-ui="${newUi?'new':'classic'}"${retire?' data-retire="yes"':''}` : ''}>${signedIn ? '<svg aria-hidden="true" width="0" height="0" hidden></svg><main></main>' : login}
     <noscript>Enable JavaScript to use this page.</noscript></body></html>`;
   return new Response(html, { headers: {
     'Content-Type': 'text/html; charset=utf-8',

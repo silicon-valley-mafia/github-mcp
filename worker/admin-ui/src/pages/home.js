@@ -35,6 +35,7 @@ function quota(view) {
 
 export function dashboard() {
   const root = element("div");
+  if(document.body.dataset.retire==="yes")root.append(element("p","Classic page can be retired - you decide.","banner"));
   const refresh = action("Refresh", load);
   const body = element("div");
   body.setAttribute("aria-live", "polite");

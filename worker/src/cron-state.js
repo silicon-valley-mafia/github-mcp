@@ -78,7 +78,8 @@ export async function cronOperation(state,b) {
 // as the existing guard document. No KV fallback writes or new schedule.
 export async function recentSettings(env,doc) {
   if (!env.AUTH_GUARD) return null;
-  if (doc) return rpc(env,'cron_write','runtime_settings',{updated_at:doc.updated_at,values:doc.values});
+  if (doc) return rpc(env,'cron_write','runtime_settings',{updated_at:doc.updated_at,values:doc.values,
+    ...(doc.adminUiSince ? {adminUiSince:doc.adminUiSince} : {})});
   const {value}=await rpc(env,'cron_read','runtime_settings');
   const age=Date.now()-Date.parse(value?.updated_at);
   return age>=0 && age<120000 && value?.values ? value : null;

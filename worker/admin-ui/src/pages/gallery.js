@@ -1,6 +1,6 @@
 import { action, chips, demoStates, element, reviewBar, segments, undoToast } from "../ui/components.js";
 
-export function gallery() {
+export function galleryPage() {
   const examples = element("div");
   let changes = 0;
   const feedbackBox = element("div");

@@ -1,6 +1,6 @@
 # Quick start: clone, set up and run
 
-When admin is enabled, try `/admin/next` for [the read-only preview](ADMIN.md#new-admin-page-adminnext-in-progress). Continue using `/admin` for changes.
+When admin is enabled, `/admin` opens classic by default. Try `/admin/next` with the same login. To opt in, review and save `ADMIN_UI=new` in Server settings. `/admin/classic` stays available. See [bookmarks and switching back](ADMIN.md#default-admin-page).
 
 > Last reviewed: 2026-12-12 (full re-check against the live system).
 
