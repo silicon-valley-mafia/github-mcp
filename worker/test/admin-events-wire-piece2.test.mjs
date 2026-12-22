@@ -233,6 +233,21 @@ test("B4: a caller of /admin/control cannot give a restore label; only a real re
   assert.equal(settingsSource("restore save:real-save_1"), "restore save:real-save_1", "the label a real restore makes is still a known one");
 });
 
+test('S5d-02 week viewer caps oversized pages at 100 and keeps the next cursor',async()=>{
+  const {env,cookie}=await setup(),g=github();
+  globalThis.fetch=g.fetch;
+  assert.equal((await save(env,cookie)).s,200);await eventsIdle();
+  const path='events/2026/W51.jsonl';
+  g.files.set(path,{text:Array.from({length:101},(_,seq)=>JSON.stringify({
+    at:'2026-12-16T10:00:00.000Z',text:'row',seq:seq+1
+  })+'\n').join('')});
+  const page=async query=>(await raw(env,`/admin/api/events?path=${path}&${query}`,{method:'GET',cookie})).d;
+  const first=await page('limit=101');
+  assert.equal(first.events.length,100);
+  assert.deepEqual(first,await page('limit=100'));
+  assert.equal((await page('before='+first.next)).events.length,1);
+});
+
 test("B4: the viewer's cursor is a position made by the server; nothing from the file comes back in it; every event is on exactly one page", async () => {
   const { env, cookie } = await setup();
   const g = github();

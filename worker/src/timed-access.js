@@ -342,7 +342,9 @@ const RAISE_RULES = {
     // the decision counts DISTINCT entries only (stored duplicates never change it); PATCH_PAYLOAD_MAX is an absolute
     // input-size guard, independent of the permanent list
     const room = lcSet(b[k]).size + PATCH_LIST_MAX;
-    const raw = listVal(v, PATCH_PAYLOAD_MAX);
+    // Preserve a full copy of a duplicate-heavy permanent list plus its
+    // additions (2b-6). Duplicates never increase the distinct limit.
+    const raw = listVal(v, Math.min(PATCH_PAYLOAD_MAX, Math.max(room * 2, b[k].length + PATCH_LIST_MAX)));
     const l = raw && dedupe(raw);
     if (!l || l.length > room || (k === "repos" && l.some((r) => r.includes("..")))) return ["bad_value", `${k}: the current entries plus up to ${PATCH_LIST_MAX} more`];
     if (!b[k].length) return ["not_restricted", `${k} is not restricted; nothing to raise`];
@@ -350,7 +352,8 @@ const RAISE_RULES = {
     return strictSuper(l, b[k]) ? { value: l } : ["not_a_raise", `${k} must keep every current entry and add at least one`];
   }])),
   deny_tools: (v, b) => {
-    const raw = listVal(v, PATCH_PAYLOAD_MAX);
+    const room = lcSet(b.deny_tools).size + PATCH_LIST_MAX;
+    const raw = listVal(v, Math.min(PATCH_PAYLOAD_MAX, room * 2));
     const l = raw && dedupe(raw);
     if (!l) return ["bad_value", "deny_tools: a list of patterns"];
     if (!b.deny_tools.length) return ["not_restricted", "nothing is denied"];

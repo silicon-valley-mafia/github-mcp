@@ -10,6 +10,140 @@ async function fixture(t) {
   const p=publisher(t,kv),seed=await p.book.seed(kv.value);
   return {...p,kv,writes,seed,activate:async()=>assert.equal((await p.book.setMode('book',seed.digest)).ok,true)};
 }
+test('F2 abandoned Stop blocks at 59999 ms and permits a save at 60000 ms across restart',bookOptions,async t=>{
+  const {book,activate,seed,reopen,writes}=await fixture(t);await activate();
+  let now=1800000000000;
+  t.mock.method(Date,'now',()=>now);
+  await book.writerRead(true);
+  now+=59999;
+  const next=reopen();
+  assert.equal((await next.commit(seed.digest,doc(1),'app')).code,'fenced');
+  assert.deepEqual(writes,[]);
+  now++;
+  assert.equal((await next.commit(seed.digest,doc(2),'app')).published,true);
+  assert.deepEqual(writes,[doc(2)]);
+});
+
+test('F2 completed Stop stamp outlives the preparation lease and fences retry and save',bookOptions,async t=>{
+  const {book,activate,seed,reopen,writes}=await fixture(t);await activate();
+  let now=1800000000000;
+  t.mock.method(Date,'now',()=>now);
+  await book.writerRead(true);
+  assert.equal(await book.markStop(new Date(now).toISOString()),true);
+  now+=120000;
+  const next=reopen();
+  assert.equal((await next.retry()).fenced,true);
+  assert.equal((await next.commit(seed.digest,doc(1),'app')).code,'fenced');
+  assert.deepEqual(writes,[]);
+});
+
+test('S5e-05 Stop between live read and publication wins even when the read returns old bytes',bookOptions,async t=>{
+  const {book,activate,seed,kv,writes,reopen}=await fixture(t);await activate();
+  const at='2026-12-22T00:00:00Z';
+  const stop=JSON.stringify({connections:{},paused:{at,ids:[]},policy_stop:at});
+  let arrived,release;
+  const read=new Promise(r=>arrived=r), held=new Promise(r=>release=r);
+  const get=kv.get;
+  kv.get=async()=>{const old=kv.value;kv.get=get;arrived();await held;return old;};
+  const save=book.commit(seed.digest,doc(1),'connection');
+  await read;
+  const barrier=book.markStop(at);
+  kv.value=stop;
+  release();
+  assert.equal((await save).committed,false);assert.equal(await barrier,true);
+  assert.deepEqual(writes,[]);
+  assert.equal(kv.value,stop);
+  // A stale replica must not clear the durable interlock on retry.
+  kv.value=doc(0);
+  const next=reopen();
+  await next.retry();
+  assert.deepEqual(writes,[]);
+  kv.value=stop;
+  assert.equal(JSON.parse((await next.writerRead()).text).paused.at,at);
+});
+
+test('S5e-05 a Stop missed by the first KV read is caught immediately before put',bookOptions,async t=>{
+  const {book,activate,seed,kv,writes}=await fixture(t);await activate();
+  const at='2026-12-22T00:00:00Z';
+  const get=kv.get;
+  kv.get=async()=>{kv.get=get;kv.value=JSON.stringify({connections:{},paused:{at,ids:[]},policy_stop:at});return doc(0);};
+  await book.commit(seed.digest,doc(1),'connection');
+  assert.deepEqual(writes,[]);
+  await book.retry();
+  assert.equal(JSON.parse(kv.value).paused.at,at);
+});
+
+test('S5e-05 Stop intent interrupts an in-progress outbox retry before the Worker receives its snapshot',bookOptions,async t=>{
+  const {book,activate,seed,kv,writes}=await fixture(t);await activate();
+  const put=kv.put;
+  kv.put=async()=>{throw Error('offline');};
+  await book.commit(seed.digest,doc(1),'connection');kv.put=put;
+  let release,entered;
+  const started=new Promise(r=>entered=r), get=kv.get;
+  kv.get=()=>{kv.get=get;entered();return new Promise(r=>release=r);};
+  const retry=book.retry();await started;
+  const env=writerScope({STATE:kv},()=>book);
+  const stopping=loadForWrite(env,true);
+  release(doc(0));await retry;
+  const data=await stopping;
+  assert.deepEqual(writes,[]);
+  data.paused={at:new Date().toISOString(),ids:[]};
+  await policyTxn(env,'stop',data);
+  assert.deepEqual(writes,[JSON.stringify(data)]);
+});
+
+test('S5e-05 Stop marks before commit and suppresses retry of a pending grant',bookOptions,async t=>{
+  const {book,activate,seed,kv,writes}=await fixture(t);await activate();
+  const env=writerScope({STATE:kv},()=>book);
+  const put=kv.put;
+  kv.put=async()=>{throw Error('offline');};
+  assert.ok((await book.commit(seed.digest,doc(1),'connection')).publish_pending);
+  kv.put=put;
+  const data=await loadForWrite(env,true);
+  data.paused={at:new Date().toISOString(),ids:[]};
+  const commit=book.commit.bind(book);
+  book.commit=async(...args)=>{
+    await book.retry();
+    assert.deepEqual(writes,[]);
+    return commit(...args);
+  };
+  await policyTxn(env,'stop',data);
+  assert.deepEqual(writes,[JSON.stringify(data)]);
+  assert.equal((await book.writerRead()).fenced,false);
+});
+
+test('S5e-07 hung read expires after 10 s; late result cannot resume the queue item',bookOptions,async t=>{
+  const {book,activate,kv,seed,writes}=await fixture(t);await activate();
+  t.mock.timers.enable({apis:['setTimeout']});
+  let release,entered;
+  const started=new Promise(r=>entered=r), get=kv.get;
+  kv.get=()=>{kv.get=get;entered();return new Promise(r=>release=r);};
+  const failed=assert.rejects(book.commit(seed.digest,doc(1),'guard'),/timeout/);
+  await started;
+  const next=book.commit(seed.digest,doc(2),'app');
+  t.mock.timers.tick(10000);await failed;
+  assert.ok((await next).published);
+  release(doc(0));await book.retry();
+  assert.deepEqual(writes,[doc(2)]);
+});
+
+test('S5e-07 timed-out put retains order and blocks another write until settlement',bookOptions,async t=>{
+  const {book,activate,kv,seed,writes}=await fixture(t);await activate();
+  t.mock.timers.enable({apis:['setTimeout']});
+  let release,entered;
+  const started=new Promise(r=>entered=r), put=kv.put.bind(kv);
+  kv.put=(k,v)=>{entered();return new Promise(r=>release=()=>r(put(k,v)));};
+  const first=book.commit(seed.digest,doc(1),'guard');
+  await started;
+  const blocked=assert.rejects(book.retry(),/unresolved/);
+  t.mock.timers.tick(10000);
+  const saved=await first;assert.ok(saved.publish_pending);await blocked;
+  assert.deepEqual(writes,[]);
+  kv.put=put;release();await new Promise(r=>setImmediate(r));
+  assert.ok((await book.commit(saved.digest,doc(2),'app')).published);
+  assert.deepEqual(writes,[doc(1),doc(2)]);
+});
+
 test('4.5a fresh mode, durable follow, three-way flip guard and rollback',bookOptions,async t=>{
   const {book,reopen,kv,seed,writes}=await fixture(t);
   assert.equal(await book.mode(),'kv');
