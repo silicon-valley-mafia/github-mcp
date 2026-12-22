@@ -198,7 +198,8 @@ export function makeGhCli({ token, secrets: extraSecrets = null, env = process.e
       stats.calls++;
       let r;
       try {
-        r = await exec(a.args, { cwd: work, env: cenv, timeoutMs, input: a.stdin_text || "" });
+        const argv=call.checkedHead ? [...a.args.slice(0,2),'--match-head-commit',call.checkedHead,...a.args.slice(2)] : a.args;
+        r = await exec(argv, { cwd: work, env: cenv, timeoutMs, input: a.stdin_text || "" });
       } catch {
         stats.failed++;
         throw new Error('gh_run: CLI execution failed');

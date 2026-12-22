@@ -369,8 +369,8 @@ test("triageLog: Go compile errors (file.go:L:C:) count as error lines", () => {
   assert.deepEqual(t.error_lines, ["internal/app/run.go:72:5: undefined: memorylimit.Apply", "Process completed with exit code 1."]);
 });
 
-test("searchLog: default failure markers, line numbers, '>' on matches, merged context blocks", () => {
-  const r = searchLog(goLog, { context: 1, max_matches: 3, offset: 27 });
+test("searchLog: default failure markers, line numbers, '>' on matches, merged context blocks", async () => {
+  const r = await searchLog(goLog, { context: 1, max_matches: 3, offset: 27 });
   assert.equal(r.searched_from, 27);
   assert.equal(r.pattern, "(failure markers)");
   assert.equal(r.matches, 3);
@@ -381,31 +381,31 @@ test("searchLog: default failure markers, line numbers, '>' on matches, merged c
   });
   assert.deepEqual(r.blocks[1].lines, ["33: time=x level=DEBUG msg=\"noise 4\"", "34> FAIL", "35: FAIL\tTDrive/internal/app\t7.194s"]);
   assert.equal(r.next_offset, 35); // the 4th match, not shown
-  const r2 = searchLog(goLog, { context: 0, offset: r.next_offset });
+  const r2 = await searchLog(goLog, { context: 0, offset: r.next_offset });
   assert.ok(r2.blocks.some((b) => b.lines.some((l) => /> FAIL\tTDrive\/internal\/app/.test(l))));
   assert.equal(r2.next_offset, null);
 });
 
-test("searchLog: own pattern (+ ignore_case), paging, bad / oversized pattern refused", () => {
-  const r = searchLog(goLog, { pattern: "openmedia", ignore_case: true, context: 0, max_matches: 10 });
+test("searchLog: own pattern (+ ignore_case), paging, bad / oversized pattern refused", async () => {
+  const r = await searchLog(goLog, { pattern: "openmedia", ignore_case: true, context: 0, max_matches: 10 });
   assert.equal(r.matches, 10);
   assert.equal(r.next_offset, 12); // line 12 is the 11th OpenMedia line (line 1 is the group marker)
-  const r2 = searchLog(goLog, { pattern: "openmedia", ignore_case: true, context: 0, max_matches: 200, offset: r.next_offset });
+  const r2 = await searchLog(goLog, { pattern: "openmedia", ignore_case: true, context: 0, max_matches: 200, offset: r.next_offset });
   assert.equal(r2.matches, 15);
   assert.equal(r2.next_offset, null);
-  assert.equal(searchLog(goLog, { pattern: "nothing-like-this" }).matches, 0);
-  assert.throws(() => searchLog(goLog, { pattern: "(" }), /bad pattern/);
-  assert.throws(() => searchLog(goLog, { pattern: "x".repeat(301) }), /1-300 characters/);
-  assert.throws(() => searchLog(goLog, { pattern: "" }), /1-300/);
+  assert.equal((await searchLog(goLog, { pattern: "nothing-like-this" })).matches, 0);
+  await assert.rejects(() => searchLog(goLog, { pattern: "(" }), /bad pattern/);
+  await assert.rejects(() => searchLog(goLog, { pattern: "x".repeat(301) }), /1-300 characters/);
+  await assert.rejects(() => searchLog(goLog, { pattern: "" }), /1-300/);
 });
 
-test("searchLog: the reply stops at 600 shown lines and next_offset resumes at the first match not shown", () => {
+test("searchLog: the reply stops at 600 shown lines and next_offset resumes at the first match not shown", async () => {
   const big = Array.from({ length: 5000 }, (_, i) => (i % 10 === 0 ? `Error: e${i}` : `line ${i}`)).join("\n");
-  const r = searchLog(big, { context: 10, max_matches: 200 });
+  const r = await searchLog(big, { context: 10, max_matches: 200 });
   const shown = r.blocks.reduce((n, b) => n + b.lines.length, 0);
   assert.ok(shown <= CI_LIMITS.replyLinesMax, String(shown));
   assert.ok(r.next_offset && r.next_offset > 1);
-  const again = searchLog(big, { context: 10, max_matches: 200, offset: r.next_offset });
+  const again = await searchLog(big, { context: 10, max_matches: 200, offset: r.next_offset });
   assert.ok(again.blocks[0].lines.some((l) => l.startsWith(`${r.next_offset}>`)), "the first match not shown comes first next time");
 });
 

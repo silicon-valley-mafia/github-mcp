@@ -263,7 +263,9 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (c.effect !== "read") {
       // baOC02 rounds 13-14: fork sync / fork / template copy bring in another repository's files (workflows included)
       if (pathMatches(COPY_API_RE, req.path) && !workflowsAllowed()) fail("syncing a fork, forking or copying a template can bring in workflow files from another repository; it needs workflow writes ON for this connection (owner: admin page -> workflows)");
-      const wf = await checkApiWorkflows(ghFor(t.token), { ...call, write: true }, req.body);
+      const body=req.body ?? {};
+      const wf = await checkApiWorkflows(ghFor(t.token), { ...call, write: true }, body);
+      if(body.sha)req.body=body;
       if (wf) fail(wf);
     }
     stats.runs++;

@@ -18,6 +18,7 @@
 // Writing a new piece to a spent upload makes it unspent again.
 import fs from "node:fs";
 import path from "node:path";
+import {ensureUploads} from './paths.mjs';
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 
 export function uploadConfig(env = process.env) {
@@ -33,6 +34,7 @@ const MB = 1048576;
 const show = (v) => (v === Infinity ? "off" : v);
 
 function entries(root) {
+  ensureUploads(root);
   let names = [];
   try { names = fs.readdirSync(root); } catch { return []; }
   const out = [];
@@ -90,6 +92,7 @@ export function touchUpload(dir, now = Date.now()) {
 
 // Deletes uploads idle longer than idleMs (never when UPLOAD_IDLE_MS=off). Returns how many were deleted.
 export function sweepUploads(root, { env = process.env, now = Date.now() } = {}) {
+  ensureUploads(root);
   const cfg = uploadConfig(env);
   // markers whose upload is gone
   try { for (const f of fs.readdirSync(root)) { const m = /^([a-f0-9]{16,64})\.spent$/.exec(f); if (m && !fs.existsSync(path.join(root, m[1]))) fs.rmSync(path.join(root, f), { force: true }); } } catch {}
@@ -106,10 +109,7 @@ export function sweepUploads(root, { env = process.env, now = Date.now() } = {})
 
 export function freeMb(root, statfs = fs.statfsSync) {
   try {
-    fs.mkdirSync(root, { recursive: true, mode: 0o700 });
-    // TODO 376b step 2 review (baOC02): uploads may sit in a shared temp folder (/tmp); only the runner user may read
-    // them (the git user, and anyone else on the machine, may not).
-    try { if (process.platform !== "win32" && (fs.statSync(root).mode & 0o077)) fs.chmodSync(root, 0o700); } catch {}
+    ensureUploads(root);
     const s = statfs(root);
     return Math.floor((Number(s.bavail) * Number(s.bsize)) / MB);
   } catch { return null; }

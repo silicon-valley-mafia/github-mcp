@@ -195,7 +195,7 @@ export function ignoreMatch(ignore, name) {
   return ignore.some((p) => p.includes("*") ? globMatch(p, name) : p === name);
 }
 
-export function searchLog(text, { pattern, ignore_case, context, max_matches, offset } = {}) {
+export async function searchLog(text, { pattern, ignore_case, context, max_matches, offset } = {}) {
   let re = FAILURE_RE;
   if (pattern !== undefined) {
     if (typeof pattern !== "string" || !pattern || pattern.length > CI_LIMITS.patternMax) throw new Error(`pattern must be a regular expression of 1-${CI_LIMITS.patternMax} characters`);
@@ -211,7 +211,7 @@ export function searchLog(text, { pattern, ignore_case, context, max_matches, of
   // Bug hunt 2026-12-13: the caller's pattern runs under a time limit (safe-regex.mjs); a runaway regex such as
   // (a+)+$ used to freeze the whole runner, every connection, while it ran.
   let i = lines.length;
-  for (const f of regexRunner().lines(re, start ? lines.slice(start) : lines)) {
+  for (const f of await regexRunner().lines(re, start ? lines.slice(start) : lines)) {
     if (hits.length >= max) { i = f.i + start; break; }
     hits.push(f.i + start);
   }
@@ -433,7 +433,7 @@ export function makeCiTools({ gh, writeGh = gh, sleep = (ms) => new Promise((r) 
           }
           throw new Error(`${fin} but GitHub has no log for it: logs expire after the repository's retention period or were deleted.${said} Nothing was read.`);
         }
-        return { job_id: id, ...searchLog(Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf && buf.data !== undefined ? buf.data : buf), a) };
+        return { job_id: id, ...await searchLog(Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf && buf.data !== undefined ? buf.data : buf), a) };
       },
       async wait_for_checks(a = {}) {
         checkRepo(a.owner, a.repo);

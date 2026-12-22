@@ -471,9 +471,38 @@ export function denyPathsHeader(profile) {
   return l.length ? encodeURIComponent(JSON.stringify(l)) : "";
 }
 
-export function glob(pattern, value) {
-  const re = new RegExp("^" + String(pattern).split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "is");
-  return re.test(String(value));
+// Match the old non-Unicode /is canonicalization, one UTF-16 unit at a time.
+function foldGlob(s) {
+  return String(s).replace(/[^\x00-\x40\x5b-\x60\x7b-\x7f]/g,c=>{
+    const u=c.toUpperCase();
+    return u.length!==1 || (c.charCodeAt(0)>127 && u.charCodeAt(0)<128) ? c : u;
+  });
+}
+export function glob(pattern,value) {
+  const parts=foldGlob(pattern).split('*'),s=foldGlob(value);
+  if(parts.length===1)return parts[0]===s;
+  const first=parts[0],last=parts.at(-1),end=s.length-last.length;
+  if(first.length>end || !s.startsWith(first) || !s.endsWith(last))return false;
+  // KMP for interior literals: never rescan a consumed prefix, even when
+  // an almost-matching literal overlaps itself many times.
+  let pos=first.length;
+  for(let n=1;n<parts.length-1;n++){
+    const p=parts[n];
+    if(!p)continue;
+    const back=new Uint32Array(p.length);
+    for(let i=1,j=0;i<p.length;i++){
+      while(j && p[i]!==p[j])j=back[j-1];
+      if(p[i]===p[j])j++;
+      back[i]=j;
+    }
+    let j=0;
+    while(pos<end && j<p.length){
+      while(j && s[pos]!==p[j])j=back[j-1];
+      if(s[pos++]===p[j])j++;
+    }
+    if(j!==p.length)return false;
+  }
+  return true;
 }
 const anyGlob = (patterns, v) => patterns.some((p) => glob(p, v));
 export function profileAllowsRepo(repos, full) {

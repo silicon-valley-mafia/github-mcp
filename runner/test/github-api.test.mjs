@@ -57,7 +57,7 @@ test("refused calls never reach GitHub", async () => {
 
 test("plain call: method, query, body, accept pass through; verbosity slims", async () => {
   const { gh, calls } = fakeGh(() => ({ status: 201, data: { id: 1, node_id: "X", url: "https://api.github.com/x", html_url: "https://github.com/x", author: { login: "me", avatar_url: "a", site_admin: false } } }));
-  const api = makeGithubApi({ gh, env: ENV });
+  const api = makeGithubApi({ gh:(m,p,...rest)=>p.endsWith('/git/ref/tags/v1')?{status:200,data:{object:{sha:'abc'}}}:gh(m,p,...rest), env: ENV });
   const r = await api.tools.github_api({ method: "post", path: "/repos/me/r/releases?draft=1", query: { a: 1, b: true }, body: { tag_name: "v1" }, verbosity: "lean" });
   assert.equal(calls[0].method, "POST");
   assert.equal(calls[0].url, "/repos/me/r/releases?draft=1&a=1&b=true");

@@ -72,7 +72,7 @@ test("merging a PR that changes workflows is refused unless the connection may; 
   assert.match(bad, /merging pull request #1 would change files under \.github\/workflows\/ .*off limits.*Nothing was changed/);
   assert.equal(await runWithContext({ workflows: true }, () => checkPullMergeWorkflows(gh, "me", "r", 1)), null);
   assert.equal(await checkPullMergeWorkflows(gh, "me", "r", 2), null, "main changed workflows after the branch point, the PR did not");
-  assert.equal(await checkPullMergeWorkflows(gh, "me", "r", 99), null, "missing PR: GitHub answers 404 itself");
+  assert.equal(await checkPullMergeWorkflows(gh, "me", "r", 99), 'pull request not found');
   const stats = { checked: 0, refused: 0, last: null };
   await checkMergeWorkflows(gh, "me", "r", "main", "feat", "x", stats);
   assert.equal(stats.refused, 1);
@@ -87,6 +87,14 @@ test("official merge_pull_request goes through the guard", async () => {
   const g = makeOfficialWriteGuard(repo(base()), { checked: 0, refused: 0, last: null });
   assert.match(await g("merge_pull_request", { owner: "me", repo: "r", pullNumber: 1 }), /pull request #1/);
   assert.equal(await g("merge_pull_request", { owner: "me", repo: "r", pullNumber: 2 }), null);
+});
+
+test('S4 unrelated branch compares workflow tree against default',async()=>{
+  const gh=repo({...base(),bases:{}});
+  const check=c=>checkRefWorkflows(gh,'me','r','heads/orphan',h(c),null);
+  assert.equal(await check('b'),null);
+  assert.ok(!gh.calls.some(p=>p.includes('/compare/')));
+  assert.match(await check('c'),/would change .*not on main/);
 });
 
 test("ref moves: allowed for content already in the repo, refused for new workflow content", async () => {

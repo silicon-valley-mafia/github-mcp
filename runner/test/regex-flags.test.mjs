@@ -26,10 +26,10 @@ test("the converted pattern means the same: (?i)X behaves like /X/i", () => {
   assert.equal(re.test("decrypt only"), false);
 });
 
-test("search_job_log: (?i) pattern works instead of 'bad pattern: Invalid group'", () => {
-  const r = searchLog("line one\nERROR: Boom happened\nok", { pattern: "(?i)error: boom" });
+test("search_job_log: (?i) pattern works instead of 'bad pattern: Invalid group'", async () => {
+  const r = await searchLog("line one\nERROR: Boom happened\nok", { pattern: "(?i)error: boom" });
   assert.equal(r.matches, 1);
-  assert.throws(() => searchLog("x", { pattern: "a(?i)b" }), /bad pattern/, "a group later in the pattern still reports the RegExp error");
+  await assert.rejects(() => searchLog("x", { pattern: "a(?i)b" }), /bad pattern/, "a group later in the pattern still reports the RegExp error");
 });
 
 test("patch_text regex edit: (?i) works and merges with flags; (?i) alone is a clear error", () => {

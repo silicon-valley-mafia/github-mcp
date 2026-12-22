@@ -10,6 +10,7 @@
 //                    %LOCALAPPDATA%\github-mcp; macOS ~/Library/Application Support/github-mcp; others
 //                    $XDG_STATE_HOME/github-mcp or ~/.local/state/github-mcp.
 import os from "node:os";
+import fs from 'node:fs';
 import path from "node:path";
 
 export const APP_DIR_NAME = "github-mcp";
@@ -22,6 +23,23 @@ export function osTemp(platform = process.platform, tmpdir = os.tmpdir()) {
 
 export function scratchRoot(env = process.env, { platform = process.platform, tmpdir = os.tmpdir() } = {}) {
   return clean(env.MCP_SCRATCH_DIR) || clean(env.RUNNER_TEMP) || osTemp(platform, tmpdir);
+}
+
+export function ensureUploads(root,uid=process.getuid?.(),env=process.env,builtin=uploadDir({})){
+  root=path.resolve(root);
+  if(clean(env.UPLOAD_DIR) || clean(env.MCP_SCRATCH_DIR) || root!==path.resolve(builtin)){
+    try {
+      fs.mkdirSync(root,{recursive:true,mode:0o700});
+      if(process.platform!=='win32')fs.chmodSync(root,0o700);
+    } catch {} // Owner-selected links and mounted volumes are best effort.
+    return root;
+  }
+  fs.mkdirSync(root,{recursive:true,mode:0o700});
+  const st=fs.lstatSync(root);
+  if(!st.isDirectory() || st.isSymbolicLink() || (uid!==undefined && st.uid!==uid))
+    throw Error('Unsafe upload directory: expected a real directory owned by the runner');
+  if(uid!==undefined && (st.mode&0o077))fs.chmodSync(root,0o700);
+  return root;
 }
 
 export function uploadDir(env = process.env, { platform = process.platform, tmpdir = os.tmpdir() } = {}) {

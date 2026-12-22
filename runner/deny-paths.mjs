@@ -34,10 +34,8 @@ export function denyPathsHeader(list) {
   return encodeURIComponent(JSON.stringify(list));
 }
 
-export function glob(pattern, value) {
-  const re = new RegExp("^" + String(pattern).split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*") + "$", "is");
-  return re.test(String(value));
-}
+import {glob} from '../worker/src/profiles.js';
+export {glob};
 
 export function canonPath(v) {
   let x = String(v).replace(/\\/g, "/");
