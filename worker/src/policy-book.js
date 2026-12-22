@@ -2,6 +2,8 @@ import { policyDigests } from './policy-digest.js';
 // Private comparison store. No access to Worker bindings, KV or alarms.
 // Slice UTF-8 bytes, not JS characters. Decode once, after joining the blobs.
 export const PART_BYTES = 256 * 1024;
+// Match the maximum KV value. Bound the allocation as well as the hash.
+const MAX_BYTES = 25 * 1024 * 1024;
 async function sha256(bytes) {
   const hash = await crypto.subtle.digest('SHA-256', bytes);
   return Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('');
@@ -80,7 +82,9 @@ export class PolicyBookCore {
   }
   async #write(baseDigest, text, seed, operation = null, onCommit) {
     if (typeof text !== 'string' || /[\uD800-\uDFFF]/u.test(text)) throw new TypeError('Expected well-formed policy text');
+    if (text.length > MAX_BYTES) throw new RangeError('Policy exceeds 25 MiB');
     const bytes = new TextEncoder().encode(text);
+    if (bytes.length > MAX_BYTES) throw new RangeError('Policy exceeds 25 MiB');
     const digest = await sha256(bytes);
     // Never trust a head read before hashing: another RPC may have won.
     const { sql } = this.#storage;

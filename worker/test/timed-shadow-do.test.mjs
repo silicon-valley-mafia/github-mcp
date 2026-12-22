@@ -116,6 +116,27 @@ function bookTest(name, run) {
     await run(reopen(), reopen, storage.db);
   });
 }
+bookTest('S5d-03 policy text caps UTF-8 bytes before hashing',async book=>{
+  const max=25*1024*1024;
+  const text='x'.repeat(max-2)+'é';
+  assert.ok((await book.commit(null,text)).committed);
+  const hash=crypto.subtle.digest;
+  let calls=0;
+  try {
+    crypto.subtle.digest=(...args)=>{calls++;return hash.apply(crypto.subtle,args);};
+    await assert.rejects(book.commit(null,text+'a'),/25 MiB/);
+    assert.equal(calls,0);
+  } finally { crypto.subtle.digest=hash; }
+});
+
+test('S5d-04 invalid connection IDs do not reach storage',()=>{
+  const storage=shimStorage(), core=new TimedShadow({storage},{},{now:()=>T0});
+  let calls=0;
+  storage.sql.exec=()=>{calls++;throw Error('unexpected lookup');};
+  for(const id of [null,'bad',ID+'0',[ID]])assert.equal(core.read(id).detail,'no_identity');
+  assert.equal(calls,0);
+});
+
 bookTest('unseeded version 0, verbatim document, stale refusal and monotone version', async (book,reopen) => {
   assert.deepEqual(await book.read(), {text:null,digest:null,version:0});
   const text = '\ufeff { "connections": { "abcdef0123456789": {"z":1.0, "old":"\\u0041"} } }\r\n';

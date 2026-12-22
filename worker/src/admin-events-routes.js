@@ -469,7 +469,7 @@ export async function eventsGet(env, url, opts = {}) {
     if (r.changed) return { status: 502, body: { error: `read ${path}: the file is being changed right now; try again` } };
     if (r.error) return { status: 502, body: { error: clean(r.error), ...(r.too_big ? { too_big: true, size: r.size, max: WEEK_FILE_MAX } : {}) } };
     if (r.missing) return { status: 404, body: { error: `no such week file: ${path}` } };
-    const page = parseWeek(r.text, { limit, canonical: true, ...(before === undefined ? {} : { tail: before }) });
+    const page = parseWeek(r.text, { limit: Math.min(limit, PARSE_LIMIT), canonical: true, ...(before === undefined ? {} : { tail: before }) });
     page.next = page.more ? `o${page.left}` : null; // a position (how many older events are left), nothing from the file
     delete page.left;
     return { status: 200, body: { path, key: week.key, size: r.size, rev: cfg.rev, ...page, events: page.events.map((e) => ({ at: e.at, text: clean(e.text, 4000), seq: e.seq })) } };

@@ -1156,6 +1156,7 @@ export class TimedShadowCore {
   // it must be a fully valid elevation (identity, versions, interval, liveness at issuance, canonical patch, terms
   // hash). Any failure - or any error anywhere - is "unavailable" with no grant, row or decision fields, at every instant.
   read(connection_id) {
+    if (typeof connection_id !== 'string' || !CONN_ID.test(connection_id)) return unavailable("no_identity");
     try {
       const now = this.clock();
       const L = this.#load({ rowIds: [connection_id], grants: String(connection_id) });
