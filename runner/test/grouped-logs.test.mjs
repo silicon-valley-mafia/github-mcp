@@ -366,6 +366,26 @@ test('N5 malformed journal is quarantined once and valid records still drain',as
   assert.deepEqual(alerts,[{count:1,ids:[name.slice(0,-5)]}]);
 });
 
+test('restart counts UTF-8 bytes despite missing or non-finite sizes and still flushes early',async t=>{
+  for(const size of ['',',"size":1e999',',"size":null',',"size":-1',',"size":"1"']){
+    const f=fixture(t),w=f.open();
+    w.audit.add([{...event,path:'界'.repeat(200)}]);
+    const base=path.join(f.root,'log-journal'),dir=path.join(base,fs.readdirSync(base)[0]);
+    const file=path.join(dir,fs.readdirSync(dir)[0]),row=JSON.parse(fs.readFileSync(file));
+    delete row.size;
+    const raw=JSON.stringify(row).slice(0,-1)+size+'}';
+    fs.writeFileSync(file,raw);
+    const restarted=f.open();
+    restarted.configure({LOG_BATCH_KB:1});
+    assert.equal(restarted.audit.size(),1);
+    assert.ok(Buffer.byteLength(raw)<1024);
+    restarted.audit.add([{...event,path:'界'.repeat(100)}]);
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.equal(restarted.metrics().written,2,size);
+    assert.equal(restarted.metrics().journal_pending,0);
+  }
+});
+
 test('D2 rate response below 10 percent stretches cadence until reset',t=>{
   const f=fixture(t),logs=[],w=f.open({log:m=>logs.push(m)});
   const rate=n=>w.observe(new Headers({'x-ratelimit-remaining':String(n),'x-ratelimit-limit':'5000','x-ratelimit-reset':'60'}));

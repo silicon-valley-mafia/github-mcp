@@ -98,6 +98,8 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
         continue;
       }
       seq=Math.max(seq,Number(name.split('-')[0]));
+      // The serialized bytes are authoritative, even if size is missing or stale.
+      row.size=Buffer.byteLength(raw);
       remember(row);
     }
     if(invalid.length){
