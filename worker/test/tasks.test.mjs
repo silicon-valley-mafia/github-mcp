@@ -104,6 +104,7 @@ test("task flow: CreateTaskResult at once -> working -> runner report -> complet
   assert.equal(t.pollIntervalMs, 3000);
   assert.equal(runs().length, 1);
   assert.equal(runs()[0].headers["x-mcp-task"], t.taskId, "the runner is told the task id");
+  assert.equal(Number(runs()[0].headers['x-mcp-deadline-ms']),Date.parse(t.createdAt)+TASK_STALE_MS);
   let g = await modern(env, "tasks/get", { taskId: t.taskId });
   assert.equal(g.body.result.resultType, "complete");
   assert.equal(g.body.result.status, "working");

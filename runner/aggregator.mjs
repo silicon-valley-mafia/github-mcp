@@ -183,6 +183,7 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       try {
         res = await fetchImpl(target, {
           ...(opts.signal ? { signal: opts.signal } : {}),
+          ...(Number.isFinite(opts.until) ? {until:opts.until} : {}),
           method, headers, body: rawBody ? opts.rawBody : body === undefined ? undefined : JSON.stringify(body),
         });
       } catch (e) {
@@ -1523,6 +1524,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
         if (ifcLabel) { try { const l = await ifcLabel(params.name, params.arguments || {}, out); if (l) result._meta = { ...result._meta, ifc: l }; } catch {} }
         return { jsonrpc: "2.0", id, result };
       } catch (e0) {
+        if(e0?.code==='QUEUE_TIMEOUT' && Number.isSafeInteger(e0.retry_after_s))
+          return {jsonrpc:'2.0',id,result:{isError:true,_meta:{retry_after_s:e0.retry_after_s},content:[{type:'text',text:e0.message}]}};
         if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:e0.message}]}};
         let e = e0;
         // 404, or GitHub's 422 "No commit found for SHA: x" (wait_for_checks / commit reads on a missing branch)
@@ -1635,7 +1638,9 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
     refreshDiscovery(local) { routes.refresh(local); },
     async http(req, res) {
       const send = (status, obj) => {
-        res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store" });
+        const retry=obj?.result?.isError && obj.result._meta?.retry_after_s;
+        res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store",
+          ...(Number.isSafeInteger(retry)&&retry>0?{'retry-after':String(retry)}:{}) });
         res.end(obj === undefined ? "" : JSON.stringify(obj));
       };
       if (!keyEqual(req.headers["x-runner-key"] || "", runnerKey)) return send(401, { error: "unauthorized" });

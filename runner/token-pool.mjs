@@ -13,6 +13,9 @@
 // than 10 minutes are left (background refresh, so current() never waits).
 import crypto from "node:crypto";
 import {conditionalRest} from './conditional.mjs';
+import {pacingContext} from './call-context.mjs';
+import {writeLane} from './write-lane.mjs';
+import {graphqlIsWrite} from '../worker/src/profiles.js';
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
 import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea, noteRequest } from "./call-context.mjs";
@@ -133,8 +136,55 @@ export function maskInActions(token, env = process.env, write = (s) => process.s
   return true;
 }
 
+function paceWrites(send,now,timers) {
+  const lanes=new Map();
+  return async (url,init,maintenance)=>{
+    if(maintenance || ['audit','logs','tail','handover','housekeeping'].includes(internalArea()))return send(url,init);
+    const method=(init.method||'GET').toUpperCase();
+    let write=!['GET','HEAD','OPTIONS'].includes(method);
+    if(method==='POST' && url===API+'/graphql'){
+      let query;
+      try {query=JSON.parse(init.body).query} catch {}
+      if(typeof query==='string' && !graphqlIsWrite(query))write=false;
+    }
+    const key=()=>crypto.createHash('sha256').update(init.headers.authorization).digest('hex');
+    const laneFor=()=>{
+      const id=key();
+      let lane=lanes.get(id);
+      if(!lane)lanes.set(id,lane=writeLane(now,timers));
+      return lane;
+    };
+    const {deadline,disconnect}=pacingContext();
+    // The transport and operation can both impose deadlines. Only use
+    // the default forward budget when neither supplied an absolute limit.
+    const limits=[deadline,init.deadline,init.until].filter(Number.isFinite);
+    const until=limits.length ? Math.min(...limits) : now()+110000;
+    for(const [id,l] of lanes)if(l.idle())lanes.delete(id);
+    const lane=write?laneFor():null;
+    if(lane)await lane.acquire(url,method,until,init.signal,disconnect);
+    try {
+      if(lane)lane.check(until,init.signal,disconnect);
+      const r=await send(url,init);
+      if(r.status===429 || (lane && r.status===403)){
+        const text=await r.clone().text().catch(()=>'');
+        // #125: ordinary permission refusals also carry hourly reset headers.
+        if(r.status===429 || isRateLimited(r.status,r.headers,text)){
+          const ra=headerOf(r.headers,'retry-after'),at=now();
+          const retry=Number(ra)>0 ? at+Number(ra)*1000 : Date.parse(ra);
+          const reset=Number(headerOf(r.headers,'x-ratelimit-reset'))*1000;
+          const until=Number.isFinite(retry)&&retry>at ? retry :
+            /retry after\s*\d/i.test(text) ? at+secondaryRetrySeconds(text)*1000 :
+            Number.isFinite(reset)&&reset>at ? reset : at+secondaryRetrySeconds(text)*1000;
+          (lane||laneFor()).limit(until);
+        }
+      }
+      return r;
+    } finally {lane?.release()}
+  };
+}
+
 export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "", appInstallationId = "", env = process.env,
-  fetchImpl = fetch, now = () => Date.now(), log = () => {}, extras = null, mask = maskInActions } = {}) {
+  fetchImpl = fetch, now = () => Date.now(), timers = globalThis, log = () => {}, extras = null, mask = maskInActions } = {}) {
   // #131 extras (runner/extra-tokens.mjs): PATs of other accounts, chosen per repository before the reserve logic.
   const src = (name, kind, token) => ({ name, kind, token, enabled: !!token, reason: token ? null : "not configured",
     login: null, remaining: null, limit: null, resetAt: 0, exhaustedUntil: 0, expiresAt: 0, patExpiry: null });
@@ -143,11 +193,7 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   // use a different credential from the initial choice. Never expose tokens.
   const responseKinds = new WeakMap();
   const rest=conditionalRest(fetchImpl);
-  async function fetchWithKind(url, init, kind) {
-    const response = await rest.request(url, init);
-    responseKinds.set(response, kind);
-    return response;
-  }
+  const dispatch=paceWrites(rest.request,now,timers);
   const kindOf = (source, token) => source?.kind === "app" || String(token).startsWith("ghs_") ? "app" : "pat";
   if (reservePat) sources.push(src("reserve_pat", "pat", reservePat));
   if (appId || appKey) {
@@ -480,7 +526,12 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // fetch wrapper for makeGh: puts the chosen token in, records the rate-limit headers, and repeats a request that
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
     credentialKind: response => responseKinds.get(response),
-    async fetch(url, init = {}) {
+    async fetch(url, init = {}, {maintenance=false}={}) {
+      async function fetchWithKind(url, init, kind) {
+        const response = await dispatch(url,init,maintenance);
+        responseKinds.set(response,kind);
+        return response;
+      }
       // Route hints and credential selection below operate on plain records.
       if (init.headers instanceof Headers || Array.isArray(init.headers))
         init={...init,headers:Object.fromEntries(new Headers(init.headers))};
