@@ -1,5 +1,6 @@
 // One private WakeLock object per principal, distinct from wake and storage
 // coordinators. No request, key, credential or result bytes reach storage.
+const CLAIM = 3 * 60_000;
 const TTL = 15 * 60_000;
 const hex = /^[a-f0-9]{64}$/;
 const encoder = new TextEncoder();
@@ -13,31 +14,27 @@ function canonical(_,value) {
 }
 
 export async function receipt(storage,request) {
-  const {keys,fingerprint,owner,op,result,route}=await request.json();
-  if (!Array.isArray(keys) || !keys.length || keys.length>2 || !keys.every(k=>hex.test(k)) ||
+  const {key,fingerprint,owner,op,result,route}=await request.json();
+  if (!hex.test(key) ||
       !hex.test(fingerprint) || !hex.test(owner) || !hex.test(route) || !['claim','finish','release'].includes(op) ||
       (op==='finish' && !hex.test(result))) return Response.json({error:'invalid'}, {status:400});
   const answer=await storage.transaction(async tx=>{
     const now=Date.now();
-    const names=keys.map(k=>'w:'+k);
-    const existing=await tx.get(names);
+    const name='w:'+key;
+    const row=await tx.get(name);
     if (op==='claim') {
-      for (const name of names) {
-        const row=existing.get(name);
-        if (!row || row.until<=now) continue;
+      if (row && row.until>now) {
         if (row.fingerprint!==fingerprint) return {kind:'conflict'};
         return {kind:'duplicate',owner:row.owner,result:row.result,local:row.route===route};
       }
-      const row={owner,fingerprint,route,until:now+TTL};
-      await tx.put(Object.fromEntries(names.map(k=>[k,row])));
-      if (await storage.getAlarm()===null) await storage.setAlarm(row.until);
+      await tx.put(name,{owner,fingerprint,route,until:now+CLAIM});
+      if (await storage.getAlarm()===null) await storage.setAlarm(now+CLAIM);
       return {kind:'run',owner};
     }
-    // A tardy acknowledgement cannot release or finish a replacement.
-    for (const [key,row] of existing) {
-      if (row.owner!==owner || row.result) continue;
-      if (op==='release') await tx.delete(key);
-      else await tx.put(key,{...row,result});
+    // Neither a late acknowledgement nor a release can replace a new claim.
+    if (row?.owner===owner && !row.result && row.until>now) {
+      if (op==='release') await tx.delete(name);
+      else await tx.put(name,{...row,result,until:now+TTL});
     }
     return {kind:'ok'};
   });
@@ -63,17 +60,17 @@ export function sweepReceipts(storage) {
   });
 }
 
-export async function claimWrite(env,principal,id,{name,arguments:args},generation) {
+export async function claimWrite(env,principal,{name,arguments:args},generation) {
   const {idempotency_key:key,...rest}=args || {};
+  if (key===undefined) return;
   const fingerprint=await hash(JSON.stringify([name,rest],canonical));
-  const keys=[await hash(JSON.stringify(['request',principal,id,fingerprint]))];
-  if (key!==undefined) keys.unshift(await hash(JSON.stringify(['key',principal,String(key)])));
+  const identity=await hash(JSON.stringify(['key',principal,String(key)]));
   const owner=await hash(crypto.randomUUID()),route=await hash(generation || 'unregistered');
   const ns=env.WRITE_RECEIPTS;
   const object=ns.idFromName('write:'+principal);
   const send=async(op,result)=>{
     const r=await ns.get(object).fetch('https://receipts/write',{
-      method:'POST',body:JSON.stringify({keys,fingerprint,owner,op,result,route}),
+      method:'POST',body:JSON.stringify({key:identity,fingerprint,owner,op,result,route}),
       signal:AbortSignal.timeout(5000)
     });
     if (!r.ok) throw Error('Receipt unavailable');
@@ -87,7 +84,7 @@ export async function claimWrite(env,principal,id,{name,arguments:args},generati
   return {...claim, async settle(result,refused=false) {
     if (claim.kind!=='run') return;
     try {
-      if (refused) await send('release');
+      if (refused || result?.isError) await send('release');
       else if (result && !result.isError) await send('finish',await hash(JSON.stringify(result)));
     } catch { /* The original durable claim remains authoritative. */ }
   }};

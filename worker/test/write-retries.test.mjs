@@ -8,7 +8,7 @@ import {makeQueue,queueConfig,withQueue} from '../../runner/queue.mjs';
 async function fixture(t,maxPending=200) {
   _resetMemory();
   const counts={executions:0,do:0,get:0,put:0}, waits=[], rows=new Map();
-  let generation=1, serve, object, lose=false, refuse=false, alarm=null, hold;
+  let generation=1, serve, object, lose=false, refuse=false, alarm=null, hold, arrived, expected, failure;
   const storage={
     async get(k){return Array.isArray(k)?new Map(k.filter(x=>rows.has(x)).map(x=>[x,rows.get(x)])):rows.get(k);},
     async put(k,v){if(typeof k==='string')rows.set(k,v);else for(const [a,b] of Object.entries(k))rows.set(a,b);},
@@ -35,8 +35,15 @@ async function fixture(t,maxPending=200) {
     _resetMemory();
     object=new WakeLock({storage});
     if(serve&&!handover)return;
-    if(handover){generation++;hold=null;}
+    if(handover)generation++;
     const queue=makeQueue(queueConfig({QUEUE:'on',QUEUE_CONCURRENCY:'2',QUEUE_MAX_PENDING:String(maxPending)}));
+    const store=idem.makeIdempotencyStore();
+    const run=queue.run.bind(queue);
+    queue.run=(...args)=>{
+      const queued=run(...args);
+      if(arrived && --expected===0)arrived(queue.stats());
+      return queued;
+    };
     serve=idem.withIdempotency(withQueue(async(req,res)=>{
       let raw='';for await(const chunk of req)raw+=chunk;
       const {id}=JSON.parse(raw);
@@ -44,8 +51,11 @@ async function fixture(t,maxPending=200) {
       if(hold)await hold;
       await new Promise(resolve=>setImmediate(resolve));
       res.writeHead(200,{'content-type':'application/json'});
-      res.end(JSON.stringify({jsonrpc:'2.0',id,result:{content:[{type:'text',text:'private result'}]}}));
-    },queue),idem.makeIdempotencyStore());
+      const out=failure || {result:{content:[{type:'text',text:'private result'}]}};
+      failure=null;
+      res.end(JSON.stringify({jsonrpc:'2.0',id,...out}));
+    },queue),store);
+    serve.stats=store.stats;
   }
   restart();
   t.mock.method(globalThis,'fetch',async(url,init)=>{
@@ -60,20 +70,27 @@ async function fixture(t,maxPending=200) {
     if(lose){lose=false;throw new DOMException('fixture lost response','TimeoutError');}
     return response;
   });
-  async function call(id,args={},name='create_issue',key=env.MCP_KEY) {
+  async function call(id,args={},name='create_issue',key=env.MCP_KEY,headers={}) {
     const request=new Request('https://fixture.workers.dev/mcp',{method:'POST',
-      headers:{authorization:'Bearer '+key,'content-type':'application/json'},
+      headers:{...headers,authorization:'Bearer '+key,'content-type':'application/json'},
       body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name,arguments:{owner:'o',repo:'r',title:'private input',...args}}})});
     const res=await worker.fetch(request,env,{waitUntil:p=>waits.push(p)});
     const m=await res.json();
     assert.equal(m.id,id,JSON.stringify(m));
-    return {result:m.result,delay:res.headers.get('retry-after')};
+    return {result:m.result,error:m.error,delay:res.headers.get('retry-after')};
   }
   return {call,restart,counts,env,rows,drain:()=>Promise.all(waits),evict:()=>{serve=null;restart();},
-    pause:()=>{let release;hold=new Promise(r=>release=r);return release;},
+    stats:()=>serve.stats(),fail:reply=>{failure=reply;},
+    pause:n=>{
+      expected=n;
+      let release;
+      hold=new Promise(r=>release=r);
+      return {release,ready:new Promise(r=>arrived=r)};
+    },
     lose:()=>{lose=true;},refuse:()=>{refuse=true;},sweep:()=>object.alarm()};
 }
 
+const keyedArgs={idempotency_key:'fixture-write'};
 for(const handover of [false,true])for(const keyed of [false,true]){
   test(`bulk retries: ${handover?'runner handover':'isolate restart'} / ${keyed?'explicit key':'request ID'}`,async t=>{
     const f=await fixture(t), n=50;
@@ -86,23 +103,29 @@ for(const handover of [false,true])for(const keyed of [false,true]){
     const repeats=await burst(true);await f.drain();
     const duplicates=f.counts.executions-n;
     t.diagnostic(JSON.stringify({before,total:f.counts,duplicates}));
-    assert.equal(duplicates,0);
-    assert.equal(before.do,2*n);
-    assert.equal(f.counts.do,3*n);
+    assert.equal(duplicates,keyed?0:n);
+    assert.equal(before.do,keyed?2*n:0);
+    assert.equal(f.counts.do,keyed?3*n:0);
+    assert.equal(f.counts.get,before.get*2);
+    if(!keyed) {
+      assert.equal(f.rows.size,0);
+      assert.equal(f.stats().stored,0);
+      for(const {result} of repeats)assert.ok(!result.isError && !result._meta);
+    }
     assert.equal(f.counts.put,0);
     assert.doesNotMatch(JSON.stringify([...f.rows]),/private|fixture|create_issue/);
-    for(const {result,delay} of repeats)assert.ok(result._meta?.idempotent_replay || (result.isError && Number(delay)>0));
+    if(keyed)for(const {result,delay} of repeats)assert.ok(result._meta?.idempotent_replay || (result.isError && Number(delay)>0));
   });
 }
 
 test('handover with 50 admitted calls still draining on the first runner',async t=>{
-  const f=await fixture(t), release=f.pause();
+  const f=await fixture(t), {ready,release}=f.pause(50);
   const burst=offset=>Promise.all(Array.from({length:50},(_,i)=>f.call(i+offset,{idempotency_key:'held-'+i})));
   const first=burst(0);
   try {
-    for(let i=0;i<500 && (f.rows.size!==100 || !f.counts.executions);i++)await new Promise(r=>setImmediate(r));
-    assert.equal(f.rows.size,100);
-    assert.ok(f.counts.executions>0 && f.counts.executions<50);
+    // Same repo: one holder and 49 waiters before switching runners.
+    assert.equal((await ready).waiting,49);
+    assert.equal(f.rows.size,50);
     f.restart(true);
     const retries=await burst(50);
     for(const {result,delay} of retries) {
@@ -118,9 +141,9 @@ test('handover with 50 admitted calls still draining on the first runner',async 
 test('lost reply then handover: no second execution and a matching retry hint',async t=>{
   const f=await fixture(t);
   f.lose();
-  assert.match((await f.call(1)).result.content[0].text,/^OUTCOME_UNKNOWN/);
+  assert.match((await f.call(1,keyedArgs)).result.content[0].text,/^OUTCOME_UNKNOWN/);
   f.restart(true);
-  const {result,delay}=await f.call(1);
+  const {result,delay}=await f.call(1,keyedArgs);
   assert.match(result.content[0].text,/^IDEMPOTENCY_IN_PROGRESS/);
   assert.equal(String(JSON.parse(result.content[0].text.split('\n').at(-1)).retry_after_s),delay);
   assert.equal(f.counts.executions,1);
@@ -131,7 +154,7 @@ test('a same-generation runner with an empty reply cache cannot execute a replay
   const args={idempotency_key:'private',labels:['a','b']};
   await f.call(1,args);
   f.evict();
-  for(const [id,a] of [[2,args],[1,{labels:args.labels}]]) {
+  for(const [id,a] of [[2,args],[1,args]]) {
     const {result}=await f.call(id,a);
     assert.match(result._meta.result_sha256,/^[a-f0-9]{64}$/);
     assert.equal(f.counts.executions,1);
@@ -140,12 +163,12 @@ test('a same-generation runner with an empty reply cache cannot execute a replay
 
 test('current profile is checked before a replay, even after restart',async t=>{
   const f=await fixture(t);
-  await f.call(1);
+  await f.call(1,keyedArgs);
   f.restart();
   const calls=f.counts.do, get=f.env.STATE.get;
   f.env.PROFILES='on';
   f.env.STATE.get=async(k,...args)=>k==='profiles'?{seeded:true,connections:{}}:get(k,...args);
-  const denied=await f.call(1);
+  const denied=await f.call(1,keyedArgs);
   assert.match(denied.result.content[0].text,/^PERMISSION_DENIED/);
   assert.equal(f.counts.do,calls);
   assert.equal(f.counts.executions,1);
@@ -153,16 +176,19 @@ test('current profile is checked before a replay, even after restart',async t=>{
 
 test('runner queue refusals can retry the same ID after capacity returns',async t=>{
   const f=await fixture(t,0);
-  const burst=await Promise.all(Array.from({length:20},(_,i)=>f.call(i)));
+  const {ready,release}=f.pause(20);
+  const pending=Array.from({length:20},(_,i)=>f.call(i,{idempotency_key:'queue-'+i}));
+  await ready;release();
+  const burst=await Promise.all(pending);
   const refused=burst.findIndex(x=>x.result.isError);
   assert.ok(refused>=0);
   assert.match(burst[refused].result.content[0].text,/^QUEUE_FULL/);
   const before=f.counts.executions;
-  assert.ok(!(await f.call(refused)).result.isError);
+  assert.ok(!(await f.call(refused,{idempotency_key:'queue-'+refused})).result.isError);
   assert.equal(f.counts.executions,before+1);
 });
 
-test('concurrent retries, aliases, conflict and independent callers',async t=>{
+test('concurrent keyed retries, conflict and independent callers',async t=>{
   const f=await fixture(t),args={idempotency_key:'same'};
   const replies=await Promise.all(Array.from({length:50},(_,i)=>f.call(i,args)));
   assert.equal(f.counts.executions,1);
@@ -181,10 +207,10 @@ test('concurrent retries, aliases, conflict and independent callers',async t=>{
 test('no forwarding on receipt failure; reads and dry runs need no receipt',async t=>{
   const f=await fixture(t);
   f.env.WRITE_RECEIPTS.get=()=>{throw Error('offline');};
-  assert.match((await f.call(1)).result.content[0].text,/^IDEMPOTENCY_UNAVAILABLE/);
+  assert.match((await f.call(1,keyedArgs)).result.content[0].text,/^IDEMPOTENCY_UNAVAILABLE/);
   assert.equal(f.counts.executions,0);
-  await f.call(2,{},'get_me');
-  await f.call(3,{dry_run:true},'commit_files');
+  await f.call(2,keyedArgs,'get_me');
+  await f.call(3,{...keyedArgs,dry_run:true},'commit_files');
   assert.equal(f.counts.executions,2);
 });
 
@@ -192,14 +218,14 @@ test('trusted pre-admission refusal releases claim; expiry and cleanup are bound
   let now=Date.now();t.mock.method(Date,'now',()=>now);
   const f=await fixture(t);
   f.refuse();
-  assert.match((await f.call(1)).result.content[0].text,/^RUNNER_BUSY/);
+  assert.match((await f.call(1,keyedArgs)).result.content[0].text,/^RUNNER_BUSY/);
   assert.equal(f.rows.size,0);
-  await f.call(1);
+  await f.call(1,keyedArgs);
   now+=899999;f.restart(true);
-  await f.call(1);
+  await f.call(1,keyedArgs);
   assert.equal(f.counts.executions,1);
   now++;
-  await f.call(1);
+  await f.call(1,keyedArgs);
   assert.equal(f.counts.executions,2);
   now+=900000;await f.sweep();
   assert.equal(f.rows.size,0);
@@ -209,14 +235,14 @@ test('PC offline releases; successful PC receipt prevents another dispatch',asyn
   const f=await fixture(t);
   f.env.PC_PROVIDER='on';
   f.env.PC_CONNECTIONS=JSON.stringify({home:{principal:await keyId(f.env.MCP_KEY),sha256:'a'.repeat(64)}});
-  await f.call(1);
+  await f.call(1,keyedArgs);
   assert.equal(f.rows.size,0);
   let calls=0;
   f.env.PC_HUB={idFromName:k=>k,get:()=>({fetch:async()=>{
     calls++;return Response.json({jsonrpc:'2.0',id:1,result:{content:[]}});
   }})};
-  await f.call(1);f.restart();
-  assert.ok((await f.call(1)).result._meta.idempotent_replay);
+  await f.call(1,keyedArgs);f.restart();
+  assert.ok((await f.call(1,keyedArgs)).result._meta.idempotent_replay);
   assert.equal(calls,1);
 });
 
@@ -224,7 +250,7 @@ test('late release cannot erase a newer claim; alarm pages remove expired rows',
   let now=Date.now();t.mock.method(Date,'now',()=>now);
   const f=await fixture(t);
   const {claimWrite}=await import('../src/write-receipts.js');
-  const claim=id=>claimWrite(f.env,'fixture',id,{name:'create_issue',arguments:{}},'runner');
+  const claim=id=>claimWrite(f.env,'fixture',{name:'create_issue',arguments:{idempotency_key:String(id)}},'runner');
   const old=await claim(1);
   now+=900000;
   assert.equal((await claim(1)).kind,'run');
@@ -234,4 +260,58 @@ test('late release cannot erase a newer claim; alarm pages remove expired rows',
   now+=900000;
   await f.sweep();assert.equal(f.rows.size,2);
   await f.sweep();assert.equal(f.rows.size,0);
+});
+
+for(const scenario of ['new session','always ID 1','different args','two connections']) {
+  test('unkeyed: '+scenario+' executes both writes without a receipt or runner cache',async t=>{
+    const f=await fixture(t), key=f.env.MCP_KEY, other='bulk-idem-fixture-two';
+    f.env.MCP_KEY+=','+other;
+    for(let i=0;i<2;i++) {
+      const headers=scenario==='new session'?{'Mcp-Session-Id':'client-'+i}:{};
+      const args=scenario==='different args'?{title:'item '+i}:{};
+      const r=await f.call(1,args,'create_issue',scenario==='two connections'&&i?other:key,headers);
+      assert.ok(!r.result.isError && !r.result._meta);
+    }
+    assert.equal(f.counts.executions,2);
+    assert.equal(f.counts.do,0);
+    assert.equal(f.stats().stored,0);
+  });
+}
+
+for(const [kind,reply] of [['tool',{result:{isError:true,content:[]}}],['JSON-RPC',{error:{code:-32602,message:'bad arguments'}}]]) {
+  test(kind+' error releases the claim immediately',async t=>{
+    const f=await fixture(t);
+    f.fail(reply);
+    const first=await f.call(1,keyedArgs);
+    assert.ok(first.error || first.result.isError);
+    assert.equal(f.rows.size,0);
+    f.restart(true);
+    await f.call(2,keyedArgs);
+    assert.equal(f.counts.executions,2);
+  });
+}
+
+test('full_app owner refusal precedes the claim',async t=>{
+  const f=await fixture(t);
+  const r=await f.call(1,{...keyedArgs,account:'outside',command:'create-an-issue'},'full_app');
+  assert.match(r.result.content[0].text,/PERMISSION_DENIED.*ALLOWED_OWNERS/);
+  assert.equal(f.counts.do,0);
+  assert.equal(f.counts.executions,0);
+});
+
+test('abandoned claim expires at three minutes; success lives 15 minutes from finish',async t=>{
+  let now=Date.now();t.mock.method(Date,'now',()=>now);
+  const f=await fixture(t);
+  f.lose();await f.call(1,keyedArgs);f.restart(true);
+  now+=179999;
+  assert.equal((await f.call(2,keyedArgs)).delay,'5');
+  now++;
+  const {ready,release}=f.pause(1);
+  const retry=f.call(3,keyedArgs);
+  await ready;now+=5000;release();await retry;
+  assert.equal(f.counts.executions,2);
+  f.restart(true);now+=899999;
+  assert.ok((await f.call(4,keyedArgs)).result._meta.idempotent_replay);
+  now++;await f.call(5,keyedArgs);
+  assert.equal(f.counts.executions,3);
 });

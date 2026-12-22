@@ -371,10 +371,10 @@ Rules:
 Every write tool accepts an optional `idempotency_key` (any unique string, e.g. a UUID, no spaces, max 200 chars).
 Use it when a write might be repeated, above all after a timeout, where you cannot tell whether the first call landed:
 
-- Hosted `/mcp` writes have a **15-minute** receipt from first admission, including across Worker restarts, wake and runner handover. Keep the same key and arguments. Without a key, repeat the same JSON-RPC ID (including type), tool and arguments. Use fresh IDs and keys for distinct writes. Reads and recognized previews do not claim a write. `download_folder` accepts a key for `save_to` writes.
+- Hosted `/mcp` writes require an explicit `idempotency_key` for deduplication. Reuse the key and arguments across restarts and handover. Unkeyed calls always run independently, even with identical JSON-RPC IDs. The server issues no session ID. `download_folder` accepts a key for `save_to` writes.
 - Same key with **different arguments**: `IDEMPOTENCY_CONFLICT`. Use a new key for a different write.
 - A retained reply can be replayed (`_meta.idempotent_replay: true`). After handover or eviction, a completed write returns its original result digest (`_meta.result_sha256`), not the lost payload. Verify details at the destination. `IDEMPOTENCY_IN_PROGRESS` means still running or uncertain; respect `Retry-After` and `retry_after_s`. Never assume a timeout or an expired receipt means nothing ran.
-- Known queue and tunnel non-admission releases the claim. An ambiguous failure retains it. `IDEMPOTENCY_UNAVAILABLE` means this attempt did not forward. Never change keys to bypass a pending write.
+- An unfinished claim expires after 3 minutes. Success starts a 15-minute receipt. Tool errors, JSON-RPC errors and known non-admission release the claim. `IDEMPOTENCY_UNAVAILABLE` means this attempt did not forward. Verify uncertain outcomes before retrying.
 - Standalone runners still have only the process-local cache (defaults: 86,400,000 ms and 2,000 entries). See [receipt costs](HOSTING.md#hosted-write-receipts).
 
 ## Retryable errors

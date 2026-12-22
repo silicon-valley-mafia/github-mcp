@@ -18,7 +18,7 @@ export const ARG_SCHEMA = {
   type: "string",
   description:
     "Optional. Any unique string (e.g. a UUID) for this exact write. If you repeat the call with the same key and the " +
-    "same arguments, the process-local reply cache defaults to 24 hours and 2,000 entries. Hosted Worker receipts protect retries across handover for 15 minutes. Verify uncertain writes.",
+    "same arguments, the process-local reply cache defaults to 24 hours and 2,000 entries. Hosted keyed writes have a 3-minute claim and a 15-minute receipt after success. Verify uncertain writes.",
 };
 
 // Canonical JSON (sorted keys) so the same arguments always hash the same.
@@ -184,20 +184,18 @@ export function withIdempotency(next, store) {
       return cap.finish(() => send(res, out.status, out.headers, out.body));
     }
 
-    const attempt=req.headers?.['x-mcp-write-attempt'];
-    const args = msg?.method==='tools/call' && (msg.params?.arguments ?? (attempt ? {} : null));
-    if (!args || typeof args !== "object" || (args[ARG] === undefined && !attempt)) return httpHandler(replay(raw), res);
+    const args = msg && msg.method === "tools/call" && msg.params && msg.params.arguments;
+    if (!args || typeof args !== "object" || args[ARG] === undefined) return httpHandler(replay(raw), res);
     // #83 item 30: a dry run writes nothing, so it must not take the key (the real call that follows may use it).
     // A folder read has no effect to remember. Never retain its ZIP slice
     // or reserve a key that may subsequently be used for save_to.
     // A profile may have narrowed since an earlier diagnostics call.
-    if (msg.params.name === 'server_info' || (!attempt && args.dry_run === true) || (msg.params.name === 'download_folder' && !isWriteTool('download_folder', args))) {
+    if (msg.params.name === 'server_info' || args.dry_run === true || (msg.params.name === 'download_folder' && !isWriteTool('download_folder', args))) {
       const { [ARG]: _k, ...plain } = args;
       return httpHandler(replay(Buffer.from(JSON.stringify({ ...msg, params: { ...msg.params, arguments: plain } }))), res);
     }
 
-    const implicit=args[ARG]===undefined;
-    const key = String(implicit ? attempt : args[ARG]);
+    const key = String(args[ARG]);
     // low list: per connection (x-mcp-conn from the Worker), so two connections never share a key
     const scope = String(req.headers && req.headers["x-mcp-conn"] || "").slice(0, 100);
     const id = msg.id;
@@ -207,15 +205,12 @@ export function withIdempotency(next, store) {
 
     const { [ARG]: _drop, ...rest } = args;
     const name = String(msg.params.name || "");
-    const b = store.begin(scope + (implicit?'\nrequest\n':'\n') + key, argsHash(name, rest),only);
+    const b = store.begin(scope + "\n" + key, argsHash(name, rest),only);
     if (b.kind==='miss' || (only && b.kind==='unknown')) return miss();
     if (b.kind === "conflict") {
       return toolErr(`IDEMPOTENCY_CONFLICT: ${ARG} "${key}" was already used with different arguments or another tool. Use a new key for a different write. Nothing was read or changed.`);
     }
-    if (b.kind === "busy") {
-      res.setHeader?.('x-mcp-not-admitted','1');
-      return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`, b.seconds);
-    }
+    if (b.kind === "busy") return toolErr(`IDEMPOTENCY_BUSY (retryable): too many keyed calls are running at once. Wait a few seconds and repeat the same call. Nothing was read or changed.`, b.seconds);
     if (b.kind === "unknown") return toolErr(`IDEMPOTENCY_OUTCOME_UNKNOWN: the first call with ${ARG} "${key}" ended without a clear result, so the change MAY have been made. Check the current state; if it is not there, retry with a NEW key. This call did nothing.`);
     // A repeat may inspect the original job, never restart an unconfirmed save.
     if (b.kind === 'poll') {
