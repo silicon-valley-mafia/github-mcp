@@ -101,6 +101,28 @@ async function main() {
   meta.tools_listed = all.length;
   const has = (n) => all.includes(n);
 
+  // Keep the real Worker path visible even with maximum tunnel sampling.
+  // Disabled App access is a valid refusal, never retry without dry_run.
+  if (process.env.E2E_LEDGER && process.env.E2E_LANE!=='worker') {
+    await t('Worker authentication refusal',async()=>{
+      const response=await fetch(`${W}/mcp`,{method:'POST',headers:{'content-type':'application/json','x-mcp-test':'1'},
+        body:JSON.stringify({jsonrpc:'2.0',id:++id,method:'ping'}),redirect:'error',signal:AbortSignal.timeout(20000)});
+      await response.body?.cancel();
+      ok(response.status===401,'missing credentials must be refused');
+    });
+    await t('github',async()=>{await call('github',{tool:'get_me',arguments:{}})},{label:'Worker prefix get_me'});
+    await t('full_app',async()=>{
+      const reply=await rpc('tools/call',{name:'full_app',arguments:{
+        command:'get-a-repository',params:{owner:O,repo:R},dry_run:true}});
+      const reason=reply.error?.message||reply.result?.content?.[0]?.text||'';
+      if(reply.error || reply.result?.isError){
+        ok(/PERMISSION_DENIED|disabled|not enabled|not configured|switched off|not allowed/i.test(reason),'unexpected App refusal');
+        return 'Worker refused App access';
+      }
+      ok(reply.result?.content?.length,'missing dry-run result');
+    });
+  }
+
   // ---------------- context / users ----------------
   await t("get_me", async () => (await call("get_me")).login);
   await t("get_teams", async () => { await call("get_teams"); }, { soft: true });

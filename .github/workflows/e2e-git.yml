@@ -5,6 +5,11 @@ name: "dev: test - git sessions"
 on:
   workflow_dispatch:
     inputs:
+      lane:
+        description: "Hybrid, full Worker, or maximum eligible tunnel coverage"
+        type: choice
+        options: [hybrid, worker, tunnel]
+        default: hybrid
       repo:
         description: "Throwaway repository (same owner) the test may write to"
         default: "mcp-tool-sandbox"
@@ -22,6 +27,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: custom-github-mcp
+    env:
+      E2E_LANE: ${{ inputs.lane || 'hybrid' }}
+      E2E_WORKER_SAMPLE: ${{ vars.E2E_WORKER_SAMPLE }}
+      E2E_WORKER_BUDGET: ${{ vars.E2E_WORKER_BUDGET || 150 }}
+      E2E_LEDGER: ${{ github.workspace }}/.e2e-counts-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -43,9 +53,16 @@ jobs:
       - name: "Run the git sessions test"
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
+          E2E_TUNNEL_KEY: ${{ secrets.E2E_TUNNEL_KEY }}
           E2E_REPO: ${{ inputs.repo }}
-        run: node runner/e2e-git.mjs
+        run: node --import ./scripts/e2e-client.mjs runner/e2e-git.mjs
       - name: "Summary"
         if: always()
         run: |
           [ -f e2e/git-result.md ] && cat e2e/git-result.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: "Report E2E lanes and enforce Worker budget"
+        if: always()
+        env:
+          MCP_KEY: ${{ secrets.MCP_KEY }}
+          E2E_TUNNEL_KEY: ${{ secrets.E2E_TUNNEL_KEY }}
+        run: node scripts/e2e-client.mjs report

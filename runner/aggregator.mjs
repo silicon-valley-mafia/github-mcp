@@ -1622,6 +1622,11 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, shapeResult = n
 
   return {
     state,
+    // Same custom dispatch map and current local + hosted discovery as tools/list.
+    // Missing discovery is not evidence that an official tool exists.
+    hasTool(name) {
+      return custom.has(name) || !!state.officialTools?.some(t=>t.name===name);
+    },
     refreshDiscovery(local) { routes.refresh(local); },
     async http(req, res) {
       const send = (status, obj) => {

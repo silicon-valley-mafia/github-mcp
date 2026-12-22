@@ -279,6 +279,7 @@ jobs:
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
           RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+          E2E_TUNNEL_KEY: ${{ secrets.E2E_TUNNEL_KEY }}
           MCP_SIGNING_KEY: ${{ secrets.MCP_SIGNING_KEY }}
           MCP_GH_PAT: ${{ secrets.MCP_GH_PAT }}
           ADMIN_MASTER_PASSWORD: ${{ secrets.ADMIN_MASTER_PASSWORD }}
@@ -295,6 +296,9 @@ jobs:
           node ../scripts/worker-inbox-secrets.mjs sync
           printf '%s' "$MCP_KEY" | npx --yes wrangler@4.169.1 secret put MCP_KEY
           printf '%s' "$RUNNER_KEY" | npx --yes wrangler@4.169.1 secret put RUNNER_KEY
+          if [ -n "$E2E_TUNNEL_KEY" ]; then
+            printf '%s' "$E2E_TUNNEL_KEY" | npx --yes wrangler@4.169.1 secret put E2E_TUNNEL_KEY
+          fi
           # Optional, Worker only. Do not remove a separately provisioned Worker binding.
           if [ -n "$MCP_SIGNING_KEY" ]; then printf '%s' "$MCP_SIGNING_KEY" | npx --yes wrangler@4.169.1 secret put MCP_SIGNING_KEY; fi
           printf '%s' "$MCP_GH_PAT" | npx --yes wrangler@4.169.1 secret put MCP_GH_PAT
