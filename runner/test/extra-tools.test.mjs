@@ -230,6 +230,22 @@ test("grep_repo: path_regex that lets no file through -> path_note (bug hunt 202
   assert.deepEqual([out.files_scanned, out.path_note], [1, undefined]);
 });
 
+test("C1 patch_text: retry resets the regex budget spent before a ref conflict", async t => {
+  const prev=process.env.REGEX_MAX_OUTPUT_BYTES;
+  t.after(()=>{if(prev===undefined)delete process.env.REGEX_MAX_OUTPUT_BYTES;else process.env.REGEX_MAX_OUTPUT_BYTES=prev});
+  process.env.REGEX_MAX_OUTPUT_BYTES="2";
+  const cap={},routes=commitRoutes(Buffer.from("a"),cap);
+  let updates=0;
+  routes[0][2]=()=>ok({object:{sha:(updates?"d":"a").repeat(40)}});
+  routes.find(([method])=>method==="PATCH")[2]=()=>++updates===1?ok({message:"Update is not a fast forward"},422):ok({});
+  const out=await makeExtraTools({gh:fakeGh(routes)}).patch_text({
+    owner:"me",repo:"r",path:"notes.md",branch:"main",message:"m",edits:[{regex:"a",new:"abc"}]
+  });
+  assert.equal(updates,2);
+  assert.equal(out.attempts,2);
+  assert.equal(cap.bytes.toString(),"abc");
+});
+
 test("patch_text: exact replacements in one commit; wrong count writes nothing", async () => {
   const cap = {};
   const file = Buffer.from("# Notes\r\nstatus: old\r\nend\r\n");
@@ -689,19 +705,19 @@ import { searchLog } from "../ci-tools.mjs";
 const RUNAWAY = "(a+)+$";
 const EVIL = "a".repeat(40) + "!";
 
-test("safe-regex: normal patterns answer as before; a runaway one is stopped with a clear message", () => {
+test("safe-regex: normal patterns answer as before; a runaway one is stopped with a clear message", async () => {
   const rx = regexRunner(5000);
-  assert.deepStrictEqual(rx.lines(/o+/, ["foo", "bar", "zoo"]), [{ i: 0, at: 1, len: 2 }, { i: 2, at: 1, len: 2 }]);
-  assert.equal(rx.test(/^a\//, "a/b"), true);
+  assert.deepStrictEqual(await rx.lines(/o+/, ["foo", "bar", "zoo"]), [{ i: 0, at: 1, len: 2 }, { i: 2, at: 1, len: 2 }]);
+  assert.equal(await rx.test(/^a\//, "a/b"), true);
   const g = /x/g;
-  assert.equal(rx.test(g, "x"), true, "a g flag does not carry lastIndex between calls");
-  assert.equal(rx.test(g, "x"), true);
-  assert.equal(rx.lines(g, ["x", "x", "y"]).length, 2, "nor between lines");
-  assert.equal(rx.replace(/(b)/, "abc", "[$1]"), "a[b]c");
+  assert.equal(await rx.test(g, "x"), true, "a g flag does not carry lastIndex between calls");
+  assert.equal(await rx.test(g, "x"), true);
+  assert.equal((await rx.lines(g, ["x", "x", "y"])).length, 2, "nor between lines");
+  assert.equal(await rx.replace(/(b)/, "abc", "[$1]"), "a[b]c");
   const t0 = Date.now();
-  assert.throws(() => regexRunner(150).lines(new RegExp(RUNAWAY), [EVIL]), /ran for more than 0.15 s.*simplify the pattern/);
+  await assert.rejects(() => regexRunner(150).lines(new RegExp(RUNAWAY), [EVIL]), /ran for more than 0.15 s.*simplify the pattern/);
   assert.ok(Date.now() - t0 < 3000, `stopped quickly (${Date.now() - t0} ms)`);
-  assert.deepStrictEqual(regexRunner(5000).lines(/a/, ["a"]), [{ i: 0, at: 0, len: 1 }], "works again afterwards");
+  assert.deepStrictEqual(await regexRunner(5000).lines(/a/, ["a"]), [{ i: 0, at: 0, len: 1 }], "works again afterwards");
 });
 
 test("grep_repo + search_job_log: a runaway pattern fails fast instead of freezing the runner", async () => {
@@ -712,10 +728,10 @@ test("grep_repo + search_job_log: a runaway pattern fails fast instead of freezi
     const t = makeExtraTools({ gh });
     await assert.rejects(t.grep_repo({ owner: "me", repo: "r", pattern: RUNAWAY, regex: true }), /ran for more than/);
     await assert.rejects(t.grep_repo({ owner: "me", repo: "r", pattern: "a", path_regex: RUNAWAY }), /ran for more than/);
-    assert.throws(() => searchLog("ok\n" + EVIL + "\n", { pattern: RUNAWAY }), /ran for more than/);
+    await assert.rejects(() => searchLog("ok\n" + EVIL + "\n", { pattern: RUNAWAY }), /ran for more than/);
     // and ordinary searches still work under the same short budget
     assert.equal((await t.grep_repo({ owner: "me", repo: "r", pattern: "a+!", regex: true })).match_count, 1);
-    const r = searchLog("x\nerr 1\ny\nerr 2\n", { pattern: "^err", max_matches: 1, context: 0 });
+    const r = await searchLog("x\nerr 1\ny\nerr 2\n", { pattern: "^err", max_matches: 1, context: 0 });
     assert.deepEqual([r.matches, r.next_offset], [1, 4], "max_matches still stops at the next hit");
   } finally { setRegexBudget(); }
 });

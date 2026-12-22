@@ -102,12 +102,17 @@ export function globToRe(g) {
 // Bug hunt 2026-12-13: a glob such as "*a*a*a*a*a*a*a*a*a*a*a*a*b" becomes a regex that backtracks practically forever
 // on a long name of a's, and froze the whole runner (all connections). Each matcher now tests through a time-limited
 // regexRunner (safe-regex.mjs) shared by the call.
-function globList(v, what, rx) {
+async function selected(rows,inc,exc){
+  if(!rows.length || (!inc.length && !exc.length))return rows;
+  const mask=await regexRunner().filter(rows.map(e=>e.path),inc,exc);
+  return rows.filter((_,i)=>mask[i]);
+}
+function globList(v, what) {
   if (v === undefined || v === null) return [];
   const arr = Array.isArray(v) ? v : String(v).split(",");
   const out = arr.map((x) => String(x).trim()).filter(Boolean);
   if (out.length > 50 || out.some((x) => x.length > 300)) throw new Error(`${what}: at most 50 patterns of up to 300 characters`);
-  return out.map((g) => { const re = globToRe(g); return { test: (p) => rx.test(re, p) }; });
+  return out.map(g=>globToRe(g));
 }
 
 // ---------- zip (deterministic, no zip64: the folder limit keeps it far below 4 GB) ----------
@@ -252,8 +257,7 @@ export function makeFolderTools({ gh, now = () => Date.now(), cacheMaxBytes = CA
     const key = JSON.stringify([a.owner.toLowerCase(), a.repo.toLowerCase(), commit, folder, a.include || null, a.exclude || null]);
     const hit = cache.get(key);
     if (hit && now() - hit.at < CACHE_TTL_MS) { stats.cache_hits++; return hit.result; }
-    const rx = regexRunner();
-    const inc = globList(a.include, "include", rx), exc = globList(a.exclude, "exclude", rx);
+    const inc = globList(a.include, "include"), exc = globList(a.exclude, "exclude");
     const info = await repoInfo(gh, a.owner, a.repo);
     if (folder && info.bytes > BIG_REPO_BYTES) {
       const result = await collectByTree(a, commit, folder, inc, exc, info);
@@ -275,6 +279,7 @@ export function makeFolderTools({ gh, now = () => Date.now(), cacheMaxBytes = CA
     const pre = folder ? `${folder}/` : "";
     const files = [];
     let total = 0, isFile = false, sawFolder = !folder, seen = 0;
+    const rows=[];
     for (const e of untarEntries(tar)) {
       const p = e.path.split("/").slice(1).join("/"); // drop "<owner>-<repo>-<sha>/"
       if (!p) continue;
@@ -284,8 +289,9 @@ export function makeFolderTools({ gh, now = () => Date.now(), cacheMaxBytes = CA
       if (e.type === "dir") continue; // git keeps no empty folders; every folder shows up through its files
       const rel = p.slice(pre.length);
       seen++;
-      if (inc.length && !inc.some((r) => r.test(rel))) continue;
-      if (exc.some((r) => r.test(rel))) continue;
+      rows.push({path:rel,e});
+    }
+    for(const {path:rel,e} of await selected(rows,inc,exc)){
       total += e.data.length;
       if (files.length + 1 > LIMITS.files) throw new Error(`folder has more than ${LIMITS.files} files; narrow it with path / include / exclude`);
       if (total > LIMITS.folder) throw new Error(`folder is over ${LIMITS.folder} bytes; narrow it with path / include / exclude`);
@@ -308,7 +314,7 @@ export function makeFolderTools({ gh, now = () => Date.now(), cacheMaxBytes = CA
   // route (git trees list no empty folders either, so the file lists match).
   async function collectByTree(a, commit, folder, inc, exc, info) {
     const all = await folderTree(gh, a.owner, a.repo, commit, folder);
-    const entries = all.filter((e) => (!inc.length || inc.some((r) => r.test(e.path))) && !exc.some((r) => r.test(e.path)));
+    const entries=await selected(all,inc,exc);
     if (entries.length > TREE_ROUTE.files) {
       throw new Error(`folder has ${entries.length} files. The repository is about ${mb(info.bytes)}, so download_folder reads a ` +
         `folder file by file, at most ${TREE_ROUTE.files} files: narrow it with path / include / exclude`);

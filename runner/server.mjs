@@ -115,7 +115,7 @@ export function makeServerUsageReader(audit, sink, auditGh, env = process.env, l
 export function oldLogRepos(env,current='') {
   return parseHistory('audit',env.AUDIT_LOG_REPOS_OLD,current).old.slice(0,5);
 }
-import { uploadDir, scratchRoot } from "./paths.mjs";
+import { uploadDir, scratchRoot, ensureUploads } from "./paths.mjs";
 import { makeQueue, withQueue, queueConfig } from "./queue.mjs";
 import { makeIdempotencyStore, withIdempotency, replayRoute } from "./idempotency.mjs";
 import { makeShaper } from "./shaping.mjs";
@@ -152,7 +152,7 @@ const STARTED_AT = new Date().toISOString();
 // Same folder the upload tools use (aggregator.mjs UPLOAD_DIR).
 const UPLOADS_ROOT = uploadDir(); // #82 step 1: UPLOAD_DIR, else <MCP_SCRATCH_DIR or OS temp>/custom-mcp-uploads
 // TODO 376b step 2 review (baOC02): the upload folder (often under /tmp) is readable by the runner user only.
-try { fs.mkdirSync(UPLOADS_ROOT, { recursive: true, mode: 0o700 }); if (process.platform !== "win32") fs.chmodSync(UPLOADS_ROOT, 0o700); } catch {}
+ensureUploads(UPLOADS_ROOT);
 
 // #79 part 3: when this runner stops or hands over. run.sh exports RUNNER_T0 (job start, seconds) and uses the same
 // MAX_MINUTES / HANDOVER_MINUTES rules (runner/print-setting.mjs).

@@ -17,13 +17,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { childEnvBase, envGet } from "./paths.mjs";
+import {SECRET_ENV,ownSecrets} from './redact.mjs';
 
 export const RUN_COMMAND_TOOL = {
   name: "run_command",
   description:
     "Run ONE program on the computer this MCP server runs on (local mode only, switched on by its owner). Give the " +
     "program and its arguments as a list - there is no shell, so pipes, ; and && are not interpreted. Only programs the " +
-    "owner allowed (see server_info.run_command.allow) can run, inside the owner's folder, with a time limit. Returns " +
+    "owner allowed (see server_info.run_command.allow) can run, inside the owner's folder, with a time limit. Programs can still read HOME. Returns " +
     "exit_code, stdout, stderr. Example: {\"command\":\"npm\",\"args\":[\"test\"],\"cwd\":\"my-project\"}.",
   inputSchema: {
     type: "object",
@@ -89,8 +90,24 @@ function cap(s, max) {
   return s.length <= max ? { text: s, truncated: false } : { text: s.slice(0, max) + `\n[cut: ${s.length - max} more characters]`, truncated: true };
 }
 
-export function makeRunCommand({ env = process.env, cwd = process.cwd(), platform = process.platform, spawnImpl = spawn } = {}) {
+export function makeRunCommand({ env = process.env, cwd = process.cwd(), platform = process.platform, spawnImpl = spawn, secrets=()=>[] } = {}) {
   const cfg = runCommandConfig(env, cwd);
+  const dirs=childEnvBase(env,platform).PATH.split(path.delimiter).filter(Boolean).map(d=>path.resolve(cwd,d));
+  const programs=new Map();
+  function resolve(command){
+    if(programs.has(command))return programs.get(command);
+    const names=platform==='win32' && !/\.(exe|com|bat|cmd)$/i.test(command)?[command+'.exe',command+'.com',command]:[command];
+    for(const dir of dirs)for(const name of names){
+      const file=path.join(dir,name);
+      try{
+        if(!fs.statSync(file).isFile())continue;
+        fs.accessSync(file,fs.constants.X_OK);
+        programs.set(command,file);
+        return file;
+      }catch{}
+    }
+  }
+  if(cfg.enabled && cfg.allow!=='*')for(const name of cfg.allow)resolve(name);
   const stats = { calls: 0, refused: 0, timed_out: 0, failed: 0 };
   const refuse = (m) => { stats.refused++; const e = new Error(`${m}. Nothing was run.`); e.refused = true; throw e; };
 
@@ -114,14 +131,28 @@ export function makeRunCommand({ env = process.env, cwd = process.cwd(), platfor
     if (platform === "win32") { const up = envGet(env, "USERPROFILE"); if (up) childEnv.USERPROFILE = up; }
     for (const n of cfg.envNames) { const v = envGet(env, n); if (v !== undefined && !/^(MCP_|GH_|GITHUB_|RUNNER_KEY|AUDIT_LOG_TOKEN|RESERVE_PAT|EXTRA_GH_PATS)/i.test(n)) childEnv[n] = v; }
 
+    const current=secrets();
+    const hidden=new Set([...ownSecrets(env,()=>current),...current]);
+    for(const line of String(env.EXTRA_GH_PATS||'').split(/\r?\n/)){
+      const m=/^\s*[^=\s#]+\s*=\s*([^,\s]+)/.exec(line);
+      if(m)hidden.add(m[1]);
+    }
+    for(const k of [...SECRET_ENV,'GITHUB_PERSONAL_ACCESS_TOKEN','ADMIN_MASTER_PASSWORD','EXTRA_GH_PATS']){
+      const v=envGet(env,k);
+      if(v){hidden.add(v);hidden.add(v.trim())}
+    }
+    for(const k of String(env.MCP_KEY||'').split(/[\s,]+/))if(k)hidden.add(k);
+    for(const k of Object.keys(childEnv))if(hidden.has(childEnv[k]))delete childEnv[k];
     stats.calls++;
+    const executable=resolve(command);
+    if(!executable){stats.failed++;return {ran:false,error:`${command} not found on PATH`}}
     const t0 = Date.now();
     return await new Promise((resolve) => {
       let out = "", err = "", killed = false, settled = false;
       let p;
       try {
         // detached on POSIX: own process group, so a timeout stops the program AND anything it started.
-        p = spawnImpl(command, args, { cwd: where.dir, env: childEnv, stdio: ["pipe", "pipe", "pipe"], shell: false,
+        p = spawnImpl(executable, args, { cwd: where.dir, env: childEnv, stdio: ["pipe", "pipe", "pipe"], shell: false,
           windowsHide: true, detached: platform !== "win32" });
       } catch (e) {
         stats.failed++;

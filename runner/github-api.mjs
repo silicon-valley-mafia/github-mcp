@@ -280,7 +280,8 @@ export function makeGithubApi({ gh, env = process.env, maxChars = shapingConfig(
     const why = guard(call, args, env);
     if (why) { stats.refused++; throw new Error(`github_api: ${why}. Nothing was read or changed.`); }
     // #126: merges and ref moves that would bring in workflow changes (connection without workflow writes)
-    const wf = call.write ? await checkApiWorkflows(gh, call, args.body) : null;
+    const body=call.write && !Array.isArray(args.body) ? {...args.body} : args.body;
+    const wf = call.write ? await checkApiWorkflows(gh, call, body) : null;
     if (wf) { stats.refused++; throw new Error(`github_api: ${wf}`); }
     stats.calls++;
     const level = args.verbosity === undefined ? "full" : String(args.verbosity).toLowerCase();
@@ -302,7 +303,7 @@ export function makeGithubApi({ gh, env = process.env, maxChars = shapingConfig(
     }
     const query = { ...(args.query || {}) };
     if (!args.all_pages) {
-      const r = await gh(call.method, withQuery(args.path, query), args.body, opts);
+      const r = await gh(call.method, withQuery(args.path, query), args.body===undefined && !body?.sha ? undefined : body, opts);
       return { status: r.status, method: call.method, path: call.path, data: shape(r.data), ...(paths ? { fields: paths } : {}), ...miss(r.data), ...told() };
     }
     const split = args.path.indexOf('?');
