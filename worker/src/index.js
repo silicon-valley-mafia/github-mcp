@@ -82,7 +82,7 @@ import { mirrorOn, mirrorScope, flushMirror, reconcileTick, noteReconcile } from
 import { observe as tapObserve } from "./timed-tap.js"; // 3f-2: sampled tap of already-made classic decisions (shadow only, off by default)
 import { hasWriter } from './policy-writer.js';
 import { registerDeferred } from './oauth.js';
-import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, liveConns, OAUTH_LABEL } from "./oauth.js";
+import { handleOAuth, oauthBearer, oauthOn, challenge, isOAuthKey, oauthSweep, oauthSweepRecent, liveConns, OAUTH_LABEL } from "./oauth.js";
 import { runnerFetch, vpcSlot, vpcSelfTest, vpcBindings } from "./transport.js";
 import { listPrompts, getPrompt } from "./prompts.js";
 import { resourceCall, resourceResult, RESOURCE_TEMPLATES } from "./resources.js";
@@ -1902,6 +1902,10 @@ async function withSettings(env) {
 export const CRON_UNCOUNTED = [];
 let cronUncounted = CRON_UNCOUNTED;
 export function _setCronUncounted(v) { cronUncounted = Array.isArray(v) ? v : CRON_UNCOUNTED; } // tests only
+export async function scheduledOAuthSweep(env) {
+  if (await oauthSweepRecent(env)) return { skipped: 'ran recently' };
+  return withStateLock(env, (e) => oauthSweep(e));
+}
 export default {
   async fetch(request, rawEnv, ctx) {
     if (rawEnv.PC_PROVIDER === 'on' && new URL(request.url).pathname === '/pc/connect') {
@@ -2063,7 +2067,7 @@ export default {
     if (mirrorOn(env)) ctx0.waitUntil(timedReconcile(env).catch(() => {})); // 3d: bounded shadow reconcile (off by default; not a counted call)
     if (oauthOn(env)) ctx0.waitUntil(seedMetadata(env).catch(()=>{}));
     if (hasWriter(env)) ctx0.waitUntil(registerDeferred(env).catch(() => {}));
-    const sweep = withStateLock(env, (e) => oauthSweep(e)).catch(() => {});
+    const sweep = scheduledOAuthSweep(env).catch(() => {});
     ctx.waitUntil(tracking(env) ? sweep.finally(() => flushPolicy(env, ctx0)) : sweep); // rows of ended OAuth sign-ins (at most every 6 h)
     ctx.waitUntil(housekeepingTick(env, undefined, net.fetch).catch(() => {})); // weekly housekeeping.yml if GitHub's schedule missed it
     if(env.WAKE_LOCK)ctx.waitUntil(recoverStorage(env,storageCall).catch(()=>{}));

@@ -290,7 +290,7 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 | Admin, cleanup marker and snapshot marker (3/tick) | 0 | 864 | 0 | 0 | 0 | 0 |
 | Events due each tick, admin replay read every 15 min | 0 | 96 | 0 | 0 | 0 | 288 |
 | Storage recovery inspect | 0 | 0 | 0 | 0 | 0 | 288 |
-| OAuth sweep: state lock/unlock each tick, sweep stamp read each tick and written every 6 h; 4 profile and 4 KV grant reads, 4 fresh profile checks | 0 | 296 | 4 | 0 | 0 | 580 |
+| OAuth sweep: 288 stamp reads; 4 locked rechecks with lock/unlock, profile guard, profile and KV grant reads, stamp written every 6 h | 0 | 300 | 4 | 0 | 0 | 12 |
 | OAuth approved-client seeding: 288 checks, 1 daily list and 1 grant read | 0 | 1 | 0 | 0 | 1 | 288 |
 | Timed mirror: profiles + pending + remembered + deletion receipts; active list, seed and note each tick | 0 | 1,152 | 0 | 0 | 0 | 864 |
 | Weekly housekeeping and 3 schedule backstops; daily E2E slot | 0 | 1,152 | 1 | 0 | 0 | 0 |
@@ -299,10 +299,12 @@ Reference model, not a live meter: one continuously occupied slot (24 runner-hou
 | Per watched repo: 288 reads + 96 markers + 48 cron-cache reads + 4 cache refreshes in DO | 0 | 0 | 0 | 0 | 0 | 436 |
 | `registerDeferred` (writer routing off in this reference) | 0 | 0 | 0 | 0 | 0 | 0 |
 | Quota sampler, 48 opportunities inside existing cron, read and record outcome | 0 | 0 | 0 | 0 | 0 | 96 |
-| **Planning subtotal** | **3,312** | **6,873** | **5** | **0** | **1** | **up to 7,160** |
-| **Sustained saver cadence** | **2,352** | **5,913** | **5** | **0** | **1** | **up to 6,200** |
+| **Planning subtotal** | **3,312** | **6,877** | **5** | **0** | **1** | **up to 6,592** |
+| **Sustained saver cadence** | **2,352** | **5,917** | **5** | **0** | **1** | **up to 5,632** |
 
-With quota monitoring configured, a cold narrow health poll and a cold `/runner/tokens` call each add up to 1 cron-state DO read. The 30 s settings cache avoids that read on hits. The worst case adds 2,880 DO requests/day (1,440 + 1,440) to 4,280. At sustained saver cadence it adds 1,920 (480 + 1,440). If the runtime record is missing after deployment, the first cold hint loads `settings` from KV once per isolate and binding, outside the recurring totals. Subsequent misses reuse only the saver fields and still check cron-state for new saves. No manual save is needed.
+With quota monitoring configured, a cold narrow health poll and a cold `/runner/tokens` call each add up to 1 cron-state DO read. The 30 s settings cache avoids that read on hits. The worst case adds 2,880 DO requests/day (1,440 + 1,440) to 3,712. At sustained saver cadence it adds 1,920 (480 + 1,440). If the runtime record is missing after deployment, the first cold hint loads `settings` from KV once per isolate and binding, outside the recurring totals. Subsequent misses reuse only the saver fields and still check cron-state for new saves. No manual save is needed.
+
+The five-minute cron checks the OAuth cleanup timestamp before taking the state lock. Only an unambiguously recent stamp skips locking. Due, missing, unreadable, invalid, future or near-boundary stamps still go through the original locked check. Four due sweeps in 288 ticks save 568 DO requests for 4 extra KV reads, with no additional writes. Each extra locked check adds 1 KV read and a lock/unlock pair. No grant, policy or authorization decision is cached by this optimization.
 
 Worker subtotal = 3,024 HTTP + 288 scheduled. Saver rate = 2,064 HTTP + 288 scheduled. These are rates, not a forecast of 24 hours above 90%. Fixed writes fall from 393 to 5 (0.5% of 1,000), saving 388. `AUTH_GUARD` is required: `cron-state-v1` is a separate instance. Rerun and watch-list KV mirrors are written only for changed content, without timestamps; repo, cron and workflow markers are DO-only. Cold loads can read previous KV markers. Without the binding legacy local storage remains in KV.
 

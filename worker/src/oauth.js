@@ -19,7 +19,7 @@ import {scrubEvent} from './admin-events.js';
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 import {signingRoot, signingStatus} from './signing-key.js';
-import { guard, clientIp, withStateLock, safeEqual } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, clientIp, withStateLock, safeEqual, LOCK_WAIT_MS } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, bookBase, replayPolicy, pendingPrefix, queueRegistration } from './policy-writer.js';
 import { keyId, loadProfiles, loadForWrite, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
@@ -716,6 +716,22 @@ export async function registerDeferred(env) {
   if (!page.list_complete && page.cursor) await env.STATE.put(cursorKey,page.cursor);
   else if (cursor) await env.STATE.delete(cursorKey);
   await scan.ack(!!(!page.list_complete && page.cursor));
+}
+
+// The sweep timestamp is a scheduling hint, not a grant or policy. It is
+// already read from KV even inside the state lock (not a guarded DOC_KEY).
+// Only skip an idle tick here. Every possible sweep rechecks under the
+// original lock, including stale, missing, invalid and failed hint reads.
+export async function oauthSweepRecent(env) {
+  if (env.AUTH_GUARD && env.STATE && !env.__stateLocked) {
+    let last;
+    try { last = Number(await env.STATE.get('oauth_sweep_at')); } catch { /* use locked path */ }
+    const age = Date.now() - last;
+    // Let the locked path decide near the boundary: the previous call
+    // could have crossed it while waiting for an outstanding save.
+    return Number.isSafeInteger(last) && last > 0 && age >= 0 && age < SWEEP_EVERY_MS - LOCK_WAIT_MS;
+  }
+  return false;
 }
 
 export async function oauthSweep(env, now = Date.now()) {
