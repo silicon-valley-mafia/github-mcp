@@ -21,6 +21,14 @@ export function rememberBody(response,body) {
 
 const hash=s=>createHash('sha256').update(s).digest('hex');
 const MAX_BODY=512*1024, MAX_BYTES=8*1024*1024, MAX_ENTRIES=128;
+// Preserve representation metadata, never request-specific quota or auth state.
+const ENTITY=['link','etag','last-modified','content-type','content-disposition',
+  'content-language','content-location','x-github-media-type'];
+function metadata(headers) {
+  const fields=ENTITY.filter(k=>headers.has(k)).map(k=>[k,headers.get(k)]);
+  // Skip oversized metadata rather than truncating a pagination URL.
+  return fields.reduce((n,[,v])=>n+v.length,0)<=16384 ? fields : null;
+}
 
 export function conditionalRest(send) {
   const entries=new Map();
@@ -60,17 +68,19 @@ export function conditionalRest(send) {
     // reserve retries. Include all representation headers and exact query.
     const k=hash(JSON.stringify([url,[...headers],init.redirect||'follow']));
     const old=entries.get(k), epoch=generation;
-    let r=await send(url,old ? {...init,headers:{...init.headers,'if-none-match':old.tag}} : init);
+    if (old) headers.set('if-none-match',old.tag);
+    let r=await send(url,old ? {...init,headers} : init);
     if (old && r.status===304) {
       const tag=r.headers.get('etag');
       if (generation===epoch && !r.redirected && (!tag || tag===old.tag)) {
         const fresh=new Headers(r.headers);
         fresh.delete('content-encoding');
         fresh.set('content-length',String(old.size));
-        if (old.type) fresh.set('content-type',old.type);
+        for (const [name,value] of old.fields) if (!fresh.has(name)) fresh.set(name,value);
         if (entries.get(k)===old) {
           entries.delete(k);
-          if (cacheable(r)) entries.set(k,old);
+          const fields=metadata(fresh);
+          if (fields && cacheable(r)) entries.set(k,{...old,fields});
           else bytes-=old.size;
         }
         return new Response(old.body,{status:200,headers:fresh});
@@ -85,13 +95,14 @@ export function conditionalRest(send) {
     const tag=r.headers?.get?.('etag');
     if (r.status===200 && !r.redirected && tag && tag.length<=512 &&
         /^(?:W\/)?"[^"]*"$/.test(tag) && cacheable(r)) {
-      const type=r.headers.get('content-type')?.slice(0,512);
+      const fields=metadata(r.headers);
+      if (!fields) return r;
       consumers.set(r,body=>{
         const size=Buffer.byteLength(body);
         if (epoch!==generation || size>MAX_BODY) return;
         drop(k);
         while(entries.size>=MAX_ENTRIES || bytes+size>MAX_BYTES) drop(entries.keys().next().value);
-        entries.set(k,{tag,type,size,body:Buffer.from(body)});
+        entries.set(k,{tag,fields,size,body:Buffer.from(body)});
         bytes+=size;
       });
     }

@@ -3,8 +3,44 @@ import assert from 'node:assert/strict';
 import {makeGh,createHandler} from '../aggregator.mjs';
 import {makeTokenPool} from '../token-pool.mjs';
 import {runWithContext} from '../call-context.mjs';
+import {conditionalRest,responseText} from '../conditional.mjs';
 
 const path='/repos/demo/repo/contents/file';
+test('304 restores pagination and entity metadata, not stale quota or request headers',async()=>{
+  const link='<https://api.github.com/repos/demo/repo/issues?page=2>; rel="next"';
+  const entity={link,etag:'"page1"','last-modified':'Mon, 21 Dec 2026 10:00:00 GMT',
+    'content-type':'application/json','content-disposition':'inline; filename="issues.json"'};
+  const rest=conditionalRest(async(_,init)=>new Headers(init.headers).has('if-none-match')
+    ? new Response(null,{status:304,headers:{'x-ratelimit-remaining':'41'}})
+    : new Response('[]',{headers:{...entity,'x-ratelimit-remaining':'42','x-github-request-id':'old'}}));
+  const get=()=>rest.request('https://api.github.com/repos/demo/repo/issues',{headers:{authorization:'Bearer fixture'}});
+  assert.equal(await responseText(await get()),'[]');
+  const replay=await get();
+  assert.equal(replay.status,200);
+  for(const [name,value] of Object.entries(entity))assert.equal(replay.headers.get(name),value);
+  assert.equal(replay.headers.get('x-ratelimit-remaining'),'41');
+  assert.equal(replay.headers.has('x-github-request-id'),false);
+  assert.equal(await replay.text(),'[]');
+});
+
+test('Headers input survives validation without modifying caller headers, directly and through pool routing',async()=>{
+  for(const pooled of [false,true]){
+    const headers=new Headers({authorization:'Bearer fixture',accept:'application/vnd.github.raw',
+      'x-github-api-version':'2022-11-28','x-fixture':'preserved'});
+    let calls=0;
+    const send=async(_,init)=>{
+      const actual=new Headers(init.headers);
+      for(const [k,v] of headers)assert.equal(actual.get(k),v);
+      assert.equal(actual.get('if-none-match'),calls++?'"one"':null);
+      return calls===1?new Response('ok',{headers:{etag:'"one"'}}):new Response(null,{status:304});
+    };
+    const get=pooled?makeTokenPool({primary:'fixture',env:{},fetchImpl:send}).fetch:conditionalRest(send).request;
+    for(let i=0;i<2;i++)assert.equal(await responseText(await get('https://api.github.com'+path,{headers})),'ok');
+    assert.equal(headers.has('if-none-match'),false);
+    assert.equal(calls,2);
+  }
+});
+
 function fake() {
   const log=[];
   const state={tag:'W/"one"',body:'{"v":1}',headers:{}};

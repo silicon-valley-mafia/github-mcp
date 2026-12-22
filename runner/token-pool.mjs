@@ -481,6 +481,9 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
     // GitHub refused for rate limit once with the reserve (GitHub did not carry it out).
     credentialKind: response => responseKinds.get(response),
     async fetch(url, init = {}) {
+      // Route hints and credential selection below operate on plain records.
+      if (init.headers instanceof Headers || Array.isArray(init.headers))
+        init={...init,headers:Object.fromEntries(new Headers(init.headers))};
       // Live 2026-12-11 (#187 test): POST /graphql names no repository, so a GraphQL ref update for another account's
       // repo went out with the main token ("Could not resolve to a node"). Callers that know the repository send the
       // internal header x-mcp-route-repo: owner/repo (gh opts.repo); routing uses it, GitHub never sees it.
