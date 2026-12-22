@@ -85,7 +85,7 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
   }
   async function pushReport() {
     if (!base || !runnerKey || !enabled) return;
-    const body = JSON.stringify({ installations: report() });
+    const body = JSON.stringify({ app_id:String(appId), installations: report() });
     if (body === lastReport) return;
     try {
       const r = await fetchImpl(`${base}/runner/connect/status`, { method: "POST", headers: { "x-runner-key": runnerKey, "content-type": "application/json" }, body });
@@ -205,12 +205,19 @@ export function makeConnectApp({ appId = "", appKey = "", workerUrl = "", runner
     secrets() { return [...insts.values()].map((x) => x.token).filter((t) => typeof t === "string" && t.length >= 4); },
     owners() { return [...insts.values()].filter(isApproved).map((x) => x.login); },
     report,
+    rateVisible(row,repoOk,ownerOk){
+      const x=insts.get(row.installation_id);
+      if(!enabled || !x || !isApproved(x) || !mayUse(row.name) || own().has(x.login) ||
+         !ownerOk(x.login) || x.login!==row.account)return false;
+      for(const key of x.repos.keys())if(repoOk(key,row.name))return true;
+      return false;
+    },
     rateTarget(tok){return tok && rateHandle([...insts.values()].find(x=>x.token===tok));},
     rateRows(){
       const meta={kind:'connect_app_installation',app_id:appId,app_name:'Connect App'};
       if(!insts.size)return appId?[rateRow(null,{...meta,name:'connect',state:enabled?'no installations reported':'disabled'},now())]:[];
       return [...insts.values()].map(x=>rateRow(x,{...meta,name:connectName(x.login),app_name:x.appName||meta.app_name,
-        account:x.login,installation_id:x.id,state:x.suspended?'suspended':isApproved(x)?'approved':'pending'},now()));
+        account:x.login,installation_id:x.id,permissions:x.permissions,state:x.suspended?'suspended':isApproved(x)?'approved':'pending'},now()));
     },
     stats() {
       return { enabled, app_id: enabled ? String(appId) : null, ...stats, used: { ...stats.used },
@@ -228,6 +235,8 @@ export function withConnect(extras, connect) {
     get(t, k) {
       const isApp = (a) => String((a && a.name) || "").toLowerCase().startsWith("app:");
       if(k==='rateRows')return ()=>[...(t.rateRows?.()||[]),...(connect.rateRows?.()||[])];
+      if(k==='rateVisible')return (row,...args)=>row.kind==='connect_app_installation'
+        ? connect.rateVisible?.(row,...args) : t.rateVisible?.(row,...args);
       if(k==='rateTarget')return tok=>connect.rateTarget?.(tok)||t.rateTarget?.(tok);
       if (k === "useNamed") return (a) => (isApp(a) ? connect.useNamed(a) : t.useNamed(a));
       if (!connect.enabled) {

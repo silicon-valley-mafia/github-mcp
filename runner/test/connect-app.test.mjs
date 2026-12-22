@@ -58,6 +58,7 @@ test('rate: Connect reports each installation separately, including pending and 
   assert.equal(rows[1].remaining,null);
   assert.equal(rows[0].seen,true);
   assert.equal(rows[2].seen,false);
+  assert.equal(rows[2].permissions.contents,'write');
   assert.equal(w.calls.length,before);
 });
 

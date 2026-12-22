@@ -86,6 +86,7 @@ test("an admin-page App: installations, repos, per-installation token; write nee
   await x.init();
   const st = x.stats().tokens[0];
   const rate=x.rateRows();
+  assert.equal(rate[1].permissions.contents,'read');
   assert.deepEqual(rate.map(r=>r.installation_id),['11','12','13']);
   assert.deepEqual(rate.map(r=>r.runner_calls_last_hour),[1,1,0]);
   assert.equal(rate[1].seen,false);

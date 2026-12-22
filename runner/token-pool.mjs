@@ -13,10 +13,10 @@
 // than 10 minutes are left (background refresh, so current() never waits).
 import crypto from "node:crypto";
 import {conditionalRest} from './conditional.mjs';
-import {countedFetch,countRate,sampleRate,rateRow,rateSummary,rateHandle} from './rate.mjs';
+import {countedFetch,countRate,sampleRate,rateRow,rateSummary,rateHandle,publicRate} from './rate.mjs';
 import {pacingContext} from './call-context.mjs';
 import {writeLane} from './write-lane.mjs';
-import {graphqlIsWrite} from '../worker/src/profiles.js';
+import {graphqlIsWrite,profileAllowsRepo,glob} from '../worker/src/profiles.js';
 import { parseRunnerSetting } from "../worker/src/runner-settings.js";
 import { repoOfUrl } from "./extra-tokens.mjs";
 import { tokenChoice, noteExtraTokenUsed, tokenAccess, internalArea, noteRequest } from "./call-context.mjs";
@@ -405,12 +405,18 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       inst = String(hit.id);
       s.account=hit.account?.login || hit.account?.slug;
       s.appName=hit.app_slug;
+      s.permissions=hit.permissions;
+      s.selection=hit.repository_selection;
+      s.installations=list.map(i=>({id:String(i.id),account:i.account?.login||i.account?.slug,permissions:i.permissions,app_name:i.app_slug}));
       appInstallationId = inst;
       s.login = hit.account ? `${hit.account.login} (installation ${inst})` : `installation ${inst}`;
     }
     const r = await fetchImpl(`${API}/app/installations/${inst}/access_tokens`, { method: "POST", headers: h });
     if (r.status !== 201) throw new Error(`minting an installation token: HTTP ${r.status}`);
     const d = await r.json();
+    s.permissions=d.permissions||s.permissions;
+    s.selection=d.repository_selection||s.selection;
+    s.repos=Array.isArray(d.repositories)?d.repositories.map(r=>String(r.full_name||'').toLowerCase()).filter(Boolean):[];
     s.account ||= d.account?.login || d.repositories?.[0]?.owner?.login;
     s.token = d.token; s.expiresAt = Date.parse(d.expires_at) || now() + 3600000;
     try { mask(s.token, env); } catch { /* masking must never stop minting */ }
@@ -460,14 +466,56 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
   }
 
   const pool = {
+    visibleRate(scope){
+      const access=tokenAccess(),choice=scope.pin==='auto'?tokenChoice():scope.pin;
+      const owners=new Set(String(env.ALLOWED_OWNERS||'').toLowerCase().split(/[\s,]+/).filter(Boolean));
+      const ownerOk=login=>!!login && owners.has(login.toLowerCase()) &&
+        scope.repos.every(group=>!group.length||group.some(p=>glob(p.split('/')[0],login)));
+      const repoOk=(key,name)=>{
+        const [owner,repo]=key.split('/');
+        if(!owners.has(owner)||!scope.repos.every(group=>profileAllowsRepo(group,key)))return false;
+        const rule=extras?.ruleFor?.(owner,repo);
+        return choice!=='auto'||!rule?.only || rule.token===name;
+      };
+      // When one layer supplies a finite set, intersect those exact
+      // repositories with every other layer and any exclusive routes.
+      const finite=scope.repos.find(g=>g.length&&g.every(p=>!p.includes('*')));
+      const reachable=(name,account)=>finite
+        ? finite.some(p=>(!account||p.split('/')[0].toLowerCase()===account.toLowerCase())&&repoOk(p.toLowerCase(),name))
+        : !scope.repos.some(g=>g.length)||[...owners].some(ownerOk);
+      const all=pool.rate().identities;
+      const visible=all.filter(row=>{
+        if(row.kind==='app' || (row.kind==='pat' && ['primary','reserve_pat'].includes(row.name))){
+          if(row.state!=='enabled')return false;
+          // A PAT can be a collaborator; its login need not own the
+          // repositories. Never disclose a login outside the owner's scope.
+          if(row.name==='primary')return access.main && choice!=='reserve' && reachable('main');
+          if(!access.reserve || choice==='user'||switchAt()<0)return false;
+          if(!reachable('reserve',row.kind==='app'?row.account:null))return false;
+          if(row.kind==='app'){
+            if(!row.installation_id || !ownerOk(row.account))return false;
+            const app=byName('app');
+            if(app.selection==='selected' && scope.repos.some(g=>g.length))
+              return app.repos?.some(k=>repoOk(k,'reserve'))===true;
+          }
+          return true;
+        }
+        return choice==='auto' && extras?.rateVisible?.(row,repoOk,ownerOk,scope.fullApp)===true;
+      });
+      const report=publicRate(visible);
+      for(const row of report.identities)if(row.kind==='pat' && !ownerOk(row.account))row.account=null;
+      return report;
+    },
     noteDispatch(tok){countRate(target(tok),now());return pool.nameOf(tok);},
-    rate(){
+    rate({inventory=false}={}){
       const t=now(),rows=[];
       for(const s of sources){
         const app=s.kind==='app';
-        const meta={name:s.name,kind:s.kind,account:app?s.account:s.login,state:s.enabled?'enabled':'disabled',
-          ...(app?{app_id:appId,app_name:s.appName||env.GH_APP_SLUG||'Reserve App',installation_id:appInstallationId}:{})};
+        const meta={name:s.name,kind:s.kind,account:app?(s.account||env.GH_APP_ACCOUNT):s.login,state:s.enabled?'enabled':'disabled',
+          ...(app?{app_id:appId,app_name:s.appName||env.GH_APP_SLUG||'Reserve App',installation_id:appInstallationId,permissions:s.permissions}:{})};
         rows.push(rateRow(s,meta,t));
+        if(inventory)for(const i of s.installations||[])if(i.id!==String(appInstallationId))
+          rows.push(rateRow(null,{...meta,...i,installation_id:i.id,state:'not selected'},t));
       }
       return rateSummary(rows.concat(extras?.rateRows?.()||[]));
     },
@@ -493,7 +541,12 @@ export function makeTokenPool({ primary, reservePat = "", appId = "", appKey = "
       const ap = byName("app");
       if (ap && ap.enabled) { try { await mintApp(ap); } catch (e) { ap.reason = String(e.message || e); } }
       for (const s of sources) if (s.enabled && s.token) { try { await rateLimit(s); } catch {} }
-      if (extras) { try { await extras.init({ primaryAccount: sources[0].login }); } catch {} }
+      if (extras) {
+        extras.setReserveReport?.(()=>pool.rate({inventory:true}).identities.filter(r=>r.kind==='app').map(
+          ({name,kind,account,app_id,app_name,installation_id,permissions,state})=>
+            ({name,kind,account,app_id,app_name,installation_id,permissions,state})));
+        try { await extras.init({ primaryAccount: sources[0].login }); } catch {}
+      }
       return pool.stats();
     },
     // Background upkeep (every 60 s): refresh the app token and the remaining counts (/rate_limit costs nothing).

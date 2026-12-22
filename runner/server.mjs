@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
-import { withCallContext, infoOwner, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
+import { withCallContext, infoOwner, infoScope, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig, logCommit } from "./log-keeper.mjs";
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
@@ -194,7 +194,7 @@ export const INFO_TOOL = {
   description:
     "Identify this MCP server: returns server = \"custom-github-mcp\", runner version, the commit it runs, when it " +
     "started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same " +
-    "tool names. Full access also shows rate: GitHub core calls per hour, calls left, reset and this runner's last hour by identity. Costs no GitHub API call.",
+    "tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.",
   inputSchema: { type: "object", properties: {}, additionalProperties: false },
 };
 
@@ -443,15 +443,35 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
       const { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused } = uploadStats(UPLOADS_ROOT);
       const { peak_pct, refused: memRefused, restarts } = memory?.stats() || {};
       const http = extras.find(x=>x?.tool?.name==='http')?.stats?.();
-      return { ...identity(), uploads: { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused },
+      const scope=infoScope();
+      return { ...identity(), rate:scope && pool?.visibleRate ? pool.visibleRate(scope) : rateSummary([]),
+        uploads: { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused },
         memory: { peak_pct, refused:memRefused, restarts }, gh_cli:ghC.stats(),
         ...(http ? {http:{enabled:http.enabled}} : {}), own_tools: names };
     }
     return ownerInfo();
   };
+  const ownerRate = () => {
+    const report=pool?.rate?.()??rateSummary([]);
+    // Installation administration belongs on the authenticated admin page.
+    return {...report,identities:report.identities.map(({installation_id,permissions,...row})=>row)};
+  };
+  const ownerTokens=()=>{
+    const tokens=pool?pool.stats():{reserve:'not set up'};
+    if(tokens.sources)tokens.sources=tokens.sources.map(s=>s.kind==='app'
+      ? {...s,account:s.account?.replace(/(?:^| \()installation \d+\)?$/,'')||null}:s);
+    if(infoScope()){
+      delete tokens.repo_rules;
+      delete tokens.repo_rule_errors;
+      if(tokens.extra?.tokens)tokens.extra.tokens=tokens.extra.tokens.map(({scope,owners,...t})=>t);
+    }
+    const connect=tokens.extra?.connect_app;
+    if(connect?.installations)connect.installations=connect.installations.map(({id,...item})=>item);
+    return tokens;
+  };
   const ownerInfo = () => ({
     ...identity(),
-    rate:pool?.rate?.()??rateSummary([]),
+    rate:ownerRate(),
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }) => ({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }))(audit.stats()) : { enabled: false, sink: "off" }),
       ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
@@ -485,7 +505,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     uploads: uploadStats(UPLOADS_ROOT),
     memory: memory ? memory.stats() : { enabled: false },
     lifecycle: lifecycle(),
-    tokens: { ...(pool ? pool.stats() : { reserve: "not set up" }), choice: { argument: "token: auto | user | reserve", ...tokenChoiceStats } },
+    tokens: { ...ownerTokens(), choice: { argument: "token: auto | user | reserve", ...tokenChoiceStats } },
     redaction: red.stats(),
     ifc_labels: ifcL.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
@@ -503,7 +523,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // version / started_at / max_minutes (#135): the admin page status panel shows them (no secrets).
   const startedAt = new Date().toISOString();
   let watchdog;
-  const extraStatus = () => ({ ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
+  const extraStatus = includeRate => ({ ...(includeRate && pool?.rate ? {rate:pool.rate({inventory:true})} : {}),
+    ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
     version: SERVER_VERSION, started_at: startedAt, max_minutes: Number(process.env.MAX_MINUTES) || null,
     ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}),
     ...(heartbeat ? { heartbeat: heartbeat.stats() } : {}), ...(liveLog ? { live_log: liveLog.stats() } : {}) });

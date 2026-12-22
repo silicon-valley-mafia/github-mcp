@@ -63,14 +63,25 @@ export function rateRow(record,meta,now){
   const reset=m.reset?m.reset*1000:null;
   const limit=m.limit??null,remaining=reset && reset<=now?null:m.remaining??null;
   const used=reset && reset<=now?null:m.used??(remaining!==null&&limit!==null?Math.max(0,limit-remaining):null);
+  const permissions=meta.permissions && Object.fromEntries(Object.entries(meta.permissions)
+    .filter(([k,v])=>/^[a-z][a-z0-9_]{0,80}$/.test(k)&&['read','write','admin'].includes(v)));
   return {name:meta.name,kind:meta.kind,account:meta.account||null,seen:m.seen!=null,
     ...(meta.app_id?{app_id:String(meta.app_id),installation_id:meta.installation_id?String(meta.installation_id):null,
-      app_name:meta.app_name||null}:{}),
+      app_name:meta.app_name||null,permissions:permissions||null}:{}),
     ...(meta.state?{state:meta.state}:{}),
     limit,remaining,used_this_hour:used,reset_at:reset?new Date(reset).toISOString():null,
     minutes_to_reset:reset?Math.max(0,Math.ceil((reset-now)/60000)):null,
     runner_calls_last_hour:[...m.seconds.values()].reduce((a,b)=>a+b,0),
     observed_at:m.seen!=null?new Date(m.seen).toISOString():null};
+}
+// Filter before aggregating. Never return private metadata or another
+// connection's activity through the restricted diagnostic.
+export function publicRate(rows){
+  const {totals}=rateSummary(rows);
+  const identities=rows.map(({name,kind,account,seen,limit,remaining,used_this_hour,reset_at,minutes_to_reset})=>
+    ({name,kind,account,seen,limit,remaining,used_this_hour,reset_at,minutes_to_reset}));
+  delete totals.runner_calls_last_hour;
+  return {resource:'core',identities,totals};
 }
 export function rateSummary(identities){
   // Two PATs for the same login (or a user token for it) share a bucket.

@@ -398,6 +398,14 @@ export function parseTokenAccess(v) {
   return out;
 }
 // Header x-mcp-token-access for the runner: "*" = all of the server's own tokens, "-" = neither, else main/reserve.
+// Internal server_info visibility only. Keep each policy layer separate:
+// joining patterns into one list would turn intersection into union.
+export function rateScopeHeader(profiles,fullApp=null) {
+  try {
+    const text=encodeURIComponent(JSON.stringify({repos:profiles.map(p=>p.repos),fullApp}));
+    return text.length<=8192?text:"-";
+  } catch { return "-"; }
+}
 export function tokenAccessHeader(profile) {
   const a = profile ? profile.token_access : "default";
   if (!Array.isArray(a)) return "*";

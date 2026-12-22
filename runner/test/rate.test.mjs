@@ -70,7 +70,7 @@ test('actual server_info exposes rates without new GitHub requests; status stays
     let response;
     await h.http({async *[Symbol.asyncIterator](){},method:'GET',url:'/status',headers:{'x-runner-key':runnerKey,...(admin?{'x-mcp-admin-rate':'1'}:{})}},
       {writeHead(s){assert.equal(s,200)},end(text){response=JSON.parse(text)}});
-    assert.equal(response.rate,undefined);
+    assert.deepEqual(response.rate,admin?pool.rate():undefined);
   }
   assert.equal(calls,before);
   assert.doesNotMatch(JSON.stringify(result.rate),/test-token|fixture-runner-key/);

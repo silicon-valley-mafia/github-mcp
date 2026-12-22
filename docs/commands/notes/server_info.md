@@ -2,11 +2,11 @@
 
 To check which server and version answered, the runner's health (uploads, memory, queue, audit log), the token in use and its remaining rate limit, or the list of this server's own tools. Use it first when several GitHub connectors are attached to one client.
 
-On an owner/full connection, `rate.identities` lists the primary and reserve PATs, the reserve App, Connect installations, extra PATs and Apps (including the App selected for full commands), and signed-in App users. `tokens.sources` and `tokens.extra` remain available. Restricted connections receive the reduced diagnostics without identities.
+On an owner/full connection, `rate.identities` lists the primary and reserve PATs, the reserve App, Connect installations, extra PATs and Apps (including the App selected for full commands), and signed-in App users. `tokens.sources` and `tokens.extra` remain available. Other connections receive only permitted rate rows and totals computed from those rows, not server-wide totals. The Worker or local rules supply the scope, never tool arguments. Token access, identity pins, repository filters, installation approvals and token classes apply. A missing trusted scope returns no rows. Restricted results omit installation IDs, permission and repository lists, and runner-wide usage counters.
 
 `limit`, `remaining`, `used_this_hour`, `reset_at` (UTC) and `minutes_to_reset` describe the last observed GitHub REST core window. `runner_calls_last_hour` is a separate rolling 60-minute count of observed requests in this runner process, including retries, upkeep with installation or user credentials, and one call per official MCP tool dispatch. Subrequests inside GitHub's hosted service, git and CLI subprocesses are not visible. A new runner starts its counters at zero. No new GitHub requests are made for these fields.
 
-`rate.totals` sums known values, counting a shared user account or installation only once for quota. Compare `known_remaining` with `buckets` for coverage. `seen: false` means no core quota sample was observed for that identity. Unknown values and expired balances are `null`, not zero. The runner's own count can still be known. Each identity resets independently. App and installation IDs come from existing configuration and discovery responses.
+`rate.totals` sums known values, counting a shared user account or installation only once for quota. Compare `known_remaining` with `buckets` for coverage. `seen: false` means no core quota sample was observed for that identity. Unknown values and expired balances are `null`, not zero. The runner's own count can still be known. Each identity resets independently. Use the authenticated admin Apps inventory for installation IDs and permissions.
 
 ## Example call
 

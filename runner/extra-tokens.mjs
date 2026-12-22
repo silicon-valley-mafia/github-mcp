@@ -111,7 +111,7 @@ export function cleanGroups(g) {
 export function makeExtraTokens({ primary = "", envText = "", env = process.env, workerUrl = "", runnerKey = "",
   fetchImpl = fetch, now = () => Date.now(), log = () => {}, local = false, jwt = appJwt, mask = maskInActions } = {}) {
   const list = new Map(); // name -> record
-  let primaryMeter;
+  let primaryMeter,reserveReport;
   function rateTarget(tok){
     if(!tok)return;
     for(const r of list.values()){
@@ -132,14 +132,14 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const meta={name:r.name,kind:'extra_app',app_id:r.appId,app_name:r.slug||r.name};
       const installations=new Map((r.inventory||r.seen||[]).map(x=>[x.id,x]));
       for(const x of r.insts.values())if(!installations.has(x.id))installations.set(x.id,{id:x.id,account:x.login});
-      if(!installations.size)rows.push(rateRow(r,{...meta,account:r.owner,state:'no installations reported'},t));
+      if(!installations.size)rows.push(rateRow(r,{...meta,account:r.owner,permissions:r.permissions,state:'no installations reported'},t));
       for(const item of installations.values()){
         const x=r.insts.get(item.id);
         rows.push(rateRow(x,{...meta,account:item.account,installation_id:item.id,
-          state:item.suspended?'suspended':stillApproved(r,x)?'approved':'pending'},t));
+          permissions:item.permissions||x?.perms,state:item.suspended?'suspended':stillApproved(r,x)?'approved':'pending'},t));
       }
       for(const [login,u] of r.users)rows.push(rateRow(u,{...meta,kind:'app_user',account:login,state:'signed in'},t));
-      if(installations.size && r.jwtUsed)rows.push(rateRow(r,{...meta,kind:'app_jwt',account:r.owner,state:'App-level'},t));
+      if(installations.size && r.jwtUsed)rows.push(rateRow(r,{...meta,kind:'app_jwt',account:r.owner,permissions:r.permissions,state:'App-level'},t));
     }
     return rows;
   }
@@ -202,7 +202,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     if (a.status === 401) { r.enabled = false; r.reason = "GitHub rejected the App ID / private key (key deleted or App removed?)"; return; }
     if (a.status !== 200) { r.reason = `GET /app: HTTP ${a.status}`; return; }
     const ad = await a.json().catch(() => ({}));
-    r.slug=ad?.slug;r.owner=ad?.owner?.login;
+    r.slug=ad?.slug;r.owner=ad?.owner?.login;r.permissions=ad?.permissions;
     r.login = ad && ad.slug ? `${ad.slug}[bot]` : `app-${r.appId}`;
     const all = [];
     for (let page = 1; page <= 10; page++) {
@@ -225,6 +225,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const approved = ok.has(`${id}:${login}`);
       const row = { id, account: login, type: i.target_type === "Enterprise" ? "Enterprise" : i.account && i.account.type === "Organization" ? "Organization" : "User",
         repository_selection: i.repository_selection === "all" ? "all" : "selected", repos: null, approved, suspended: !!i.suspended_at };
+      row.permissions=i.permissions;
       seen.push(row);
       if (!approved || i.suspended_at) continue;
       const old = r.insts.get(id);
@@ -481,18 +482,38 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   async function pushStatus() {
     if (!workerUrl || !runnerKey) return;
     const tokens = statusBody();
-    const key = JSON.stringify(tokens);
+    // Keep only static metadata in the existing report; live rate changes
+    // must not cause KV writes, even on a busy runner.
+    const reserve=reserveReport?.()||[];
+    const key = JSON.stringify([tokens,reserve]);
     if (key === lastStatus) return;
     try {
       const r = await fetchImpl(String(workerUrl).replace(/\/+$/, "") + "/runner/tokens/status", {
         method: "POST", headers: { "x-runner-key": runnerKey, "content-type": "application/json" },
-        body: JSON.stringify({ tokens, env_errors: envErrors.slice(0, 20) }),
+        body: JSON.stringify({ tokens, env_errors: envErrors.slice(0, 20),...(reserve.length?{reserve}:{}) }),
       });
       if (r.status === 200 || r.status === 404) { lastStatus = key; stats.status_posts = (stats.status_posts || 0) + (r.status === 200 ? 1 : 0); }
     } catch {}
   }
 
   const api = {
+    rateVisible(row,repoOk,ownerOk,fullApp){
+      const r=list.get(row.name);
+      if(!r?.enabled || !r.login)return false;
+      if(row.kind==='pat' && r.kind!=='app'){
+        for(const key of r.repos.keys())if(repoOk(key,r.name)&&!accessOf(r,key,false).problem)return true;
+        return false;
+      }
+      if(row.kind!=='extra_app'||r.kind!=='app'||!ownerOk(row.account))return false;
+      const x=r.insts.get(row.installation_id);
+      if(!stillApproved(r,x)||x.login!==row.account||row.state!=='approved')return false;
+      const command=fullApp?.name===r.name && fullApp.owners?.includes(x.login);
+      for(const [key,entry] of r.repos){
+        if(entry.inst!==x.id||!repoOk(key,r.name))continue;
+        if(command || !accessOf(r,key,false).problem)return true;
+      }
+      return false;
+    },
     async init({ primaryAccount = null } = {}) {
       primaryLogin = primaryAccount;
       const p = parseEnvTokens(envText);
@@ -589,7 +610,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     ruleFor(owner, repo) { return matchRule(workerRules || envRules.rules, owner, repo); },
     internalToken() { return workerInternal !== null ? workerInternal : String(env.INTERNAL_TOKEN || ""); },
     ruleErrors() { return workerRules ? [] : envRules.errors; },
-    rateRows,rateTarget,setPrimaryMeter(handle){primaryMeter=handle;},
+    rateRows,rateTarget,setPrimaryMeter(handle){primaryMeter=handle;},setReserveReport(read){reserveReport=read;},
     noteReply,
     names() { return [...list.keys()]; },
     nameOf(tok) {

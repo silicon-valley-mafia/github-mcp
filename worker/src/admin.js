@@ -65,7 +65,7 @@ function storageRows(env,vars,live,audit) {
       ready:!!(env.PC_PROVIDER!=='on' && current && eq(active?.repo,current) && !storage?.rollover?.pending && !storage?.off)};
   });
 }
-import { adminAlerts, statusView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
+import { adminAlerts, statusView, rateView, handoverSlot, wideningChanges, riskyChanges, HANDOVER_GAP_MS, BUILTIN_PRESETS, PRESETS_MAX, presetFields, applyPreset, PRESET_NOTES, PICK_FIELDS, pickList, pickToggle, PICK_STATIC, TEST_SUITES, TEST_GAP_MS, runView, pushHistory, historyFor, noRunnerOnly } from "./admin-status.js";
 import { usageView, USAGE_VIEW_CSS } from "./usage-view.js";
 import { assessChange } from "./assess-change.js"; // admin Phase 2 (gaAA01 spec 2026-12-16): one shared change assessment
 import { parseFullAppPolicy, policyText, policyWidening, policyProblem as policyProblemOf, allCatalogPermissions, FULL_APP_CFG_KEY, normFullAppCfg, findCommands, schemaOf, catalog as faCatalog, permissionsList, commandCount, RISK_TEXT } from "./full-app.js";
@@ -1487,6 +1487,40 @@ async function handleAdminLocked(request, env, path, deps) {
     return j({ error: "action: set, policy, count, find, schema, accounts, run or graphql" }, 400);
   }
 
+  // No wake, scheduled-run queries or GitHub refresh for the Apps panel.
+  if(path==='/admin/api/rates' && request.method==='GET'){
+    const [live,cfg]=await Promise.all([deps.runnerLive?.(env).catch(()=>null),
+      env.STATE.get(FULL_APP_CFG_KEY,'json').catch(()=>null)]);
+    const selected=normFullAppCfg(cfg).app;
+    const [cached,connect,extra]=await Promise.all([loadRunnerStatus(env),connectView(env),loadExtra(env)]);
+    const identities=[...(cached?.reserve||[])];
+    if(connect.app_id)for(const x of connect.installations.length?connect.installations:[{}])
+      identities.push({kind:'connect_app_installation',name:'connect',app_id:connect.app_id,
+        account:x.account,installation_id:x.id,permissions:x.permissions,state:x.state});
+    for(const app of publicView(extra).tokens.filter(t=>t.kind==='app')){
+      const seen=cached?.tokens?.find(t=>t.name===app.name && t.source==='admin')?.installations;
+      const installs=seen?.length?seen:app.installations;
+      for(const x of installs?.length?installs:[{}])identities.push({kind:'extra_app',name:app.name,
+        app_id:app.app_id,app_name:app.account,account:x.account,installation_id:x.id,permissions:x.permissions,
+        state:!x.id?'not reported':x.suspended?'suspended':app.approved.some(a=>a.id===String(x.id)&&a.account===x.account)?'approved':'pending'});
+    }
+    if(live?.rate?.identities?.length){
+      const rows=live.rate.identities.slice();
+      for(const saved of identities){
+        const same=x=>x.kind===saved.kind&&String(x.app_id)===String(saved.app_id);
+        const i=rows.findIndex(x=>same(x)&&String(x.installation_id)===String(saved.installation_id)&&x.account===saved.account);
+        if(i>=0){
+          if(saved.state)rows[i]={...rows[i],state:saved.state};
+        }else if(!rows.some(same)||saved.installation_id&&!rows.some(x=>same(x)&&String(x.installation_id)===String(saved.installation_id))){
+          rows.push(saved);
+        }
+      }
+      return j({rate:rateView({...live.rate,identities:rows},selected)});
+    }
+    const rate=identities.length?rateView({identities},selected):null;
+    if(rate){rate.cached=true;rate.lines[0]='Last reported Apps · no live rate samples';}
+    return j({rate});
+  }
   // #131 extra GitHub tokens (other accounts' PATs). The page never receives a token back.
   if (path === "/admin/api/tokens" && request.method === "GET") return j({ ...publicView(await loadExtra(env)), runner: await loadRunnerStatus(env) });
   if (path === "/admin/api/tokens" && request.method === "POST") {
@@ -1903,7 +1937,9 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 </section><section data-v="apps"${hid("apps")}>
 <h2>GitHub Apps</h2><p class="muted">Steps for every App: <b>1</b> create it (one click below, or by hand on GitHub) \u2192 <b>2</b> add it here (App ID + key; the one-click way does this for you) \u2192 <b>3</b> install it on an account \u2192 <b>4</b> approve that installation below. Its tokens list and class are on the Tokens &amp; routing page; the full-permission App is chosen on the App commands page.</p>
 <table><thead><tr><th>App</th><th>on GitHub</th><th>1 created</th><th>3 installed</th><th>4 approved</th><th>App commands</th></tr></thead><tbody id="asteps"></tbody></table>
-<p class="muted">This table lists only the Apps added on this page. Two Apps are set as repository secrets instead and are not listed here: the <b>reserve</b> App (secret GH_APP_ID; its calls and hourly limit are in server_info <code>tokens.sources</code>, name "app") and the <b>connect</b> App (secret GH_CONNECT_APP_ID; its installations and approvals are in the section "Other accounts via the App").</p>
+<h3>GitHub identities and hourly limits</h3>
+<p class="muted">The setup table above covers admin-managed Apps. This inventory also includes the reserve and Connect Apps. A dash means not observed. Shared accounts count once in known totals.</p>
+<div id="appRates" class="muted">Waiting for the runner report…</div>
 <h3>Add an existing GitHub App</h3>
 <p>Add a GitHub App: <input id="aname" class="s8" placeholder="name, e.g. friend-app"> <input id="aid" class="s8" placeholder="App ID"> <label>prefer <select id="apref"><option value="default">default</option><option>mine</option><option>this</option></select></label> <label>class <select id="acls"><option value="off" selected>only listed</option><option value="read">all \u00b7 read</option><option value="full">all \u00b7 full</option></select></label> <button id="aadd">Add App</button> <span id="amsg"></span><br><textarea id="akey" rows="3" cols="60" autocomplete="off" spellcheck="false" placeholder="private key: paste the .pem file (-----BEGIN RSA PRIVATE KEY----- ...) or pick it below"></textarea><br><input id="afile" type="file" accept=".pem,.key,.txt"> <span class="muted">Every repository the App is installed on (with write access to code for writes) can then be used, chosen like an extra token. App ID: the App's settings page, "App ID". The key is stored encrypted and never shown again; commits show the App as author.</span></p>
 <h3>Make a new GitHub App with every permission</h3><p class="muted">One click creates a <b>public</b> GitHub App on your account (or an organization) with <b>every</b> GitHub permission at its highest level, and adds it to the list above with its key (GitHub hands the key over once; it is stored encrypted, never shown). Then install it on your account or a friend's (link shown after creation). <b>Each installation is used only after you approve it below</b> (anyone can install a public App). GitHub may add permissions later: tick them on the App's settings page. The list can be edited before creating (e.g. remove one GitHub refuses).</p>
@@ -2476,7 +2512,18 @@ $("xrows").addEventListener("click",(e)=>{const b=e.target.closest("button[data-
 $("xgsave").onclick=async()=>{const {s,d}=await api("/admin/api/tokens",{action:"groups",groups:$("xgroups").value});rmsg("xgmsg",s,d,s===200?"groups saved":"");xLoad()};
 $("xrows").addEventListener("change",async(e)=>{const tr=e.target.closest("tr[data-x]");if(!tr||!e.target.matches("[data-xp]"))return;const {s,d}=await api("/admin/api/tokens",{action:"prefer",name:tr.dataset.x,prefer:e.target.value});xmsg(s,d,tr.dataset.x+" prefers "+e.target.value);xLoad()});
 $("xrows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-xa]");if(!b)return;const n=b.closest("tr").dataset.x;if(!confirm("Remove the extra token / App "+n+"?"))return;const {s,d}=await api("/admin/api/tokens",{action:"remove",name:n});xmsg(s,d,"removed "+n);xLoad()});
-async function cLoad(){if(!onPage("apps"))return;const {s,d}=await api("/admin/api/connect");if(s!==200)return;const rows=[...d.installations,...d.gone];
+async function appRates(){
+  const box=$("appRates");
+  try{
+    const {s,d}=await api("/admin/api/rates");
+    if(s===200&&d.rate?.lines?.length){
+      box.replaceChildren(...d.rate.lines.map(text=>{const p=document.createElement("p");p.textContent=text;return p}));
+      return;
+    }
+  }catch{}
+  box.textContent="No live runner rate report. Saved Apps and approvals are still shown.";
+}
+async function cLoad(){if(!onPage("apps"))return;appRates();const {s,d}=await api("/admin/api/connect");if(s!==200)return;const rows=[...d.installations,...d.gone];
 $("crows").innerHTML=rows.length?rows.map((x)=>'<tr data-c="'+esc(x.id)+'" data-cn="'+esc(x.account)+'"><td><code>'+esc(x.account)+'</code>'+(x.type==="Organization"?' <span class="muted">(org)</span>':'')+'</td><td>'+esc(x.id)+'</td><td>'+esc(x.repository_selection||"")+(x.repos!=null?' - '+esc(String(x.repos))+' repos':'')+'</td><td>'+esc(Object.entries(x.permissions||{}).map(([k,v])=>k+":"+v).join(", "))+'</td><td>'+(x.state==="pending"?'<span class="warn">pending</span>':esc(x.state))+'</td><td>'+(x.state==="pending"?'<button data-ca="approve">Approve</button>':'<button data-ca="revoke">Revoke</button>')+'</td></tr>').join(""):'<tr><td colspan="6" class="muted">none</td></tr>';
 $("crun").textContent=d.runner_at?"Runner report from "+d.runner_at+" (sent when something changes).":"No runner report yet: the App is not set up (GH_CONNECT_APP_ID / GH_CONNECT_APP_PRIVATE_KEY) or the runner has not started since."}
 $("crows").addEventListener("click",async(e)=>{const b=e.target.closest("button[data-ca]");if(!b)return;const tr=b.closest("tr");const a=b.dataset.ca,n=tr.dataset.cn;if(!confirm(a==="approve"?"Approve "+n+"? The MCP may then read and write the repositories "+n+" gave the App.":"Revoke "+n+"? The MCP stops using this installation within a minute."))return;const {s,d}=await api("/admin/api/connect",{action:a,id:tr.dataset.c});rmsg("cmsg",s,d,s===200?(a==="approve"?"approved ":"revoked ")+n:"");cLoad()});
