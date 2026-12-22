@@ -56,7 +56,7 @@ export const SEED_TABLES = Object.freeze(["sync", "seeds"]);
 export const SEED_KV = Object.freeze(["sync"]); // id/body table; seeds has its own age-indexed shape (fix 1 item 5)
 export const DEFAULT_MARK = "default";
 export const RECON_MARK = "recon_last"; // 3e: {at, last_success_at, summary} = the last reconcile run's counts / outcome codes (admin status only; never read for a decision)
-const RECON_COUNT_KEYS = ["deleted", "seeded", "skipped", "seed_refused", "stale_grant"];
+const RECON_COUNT_KEYS = ["deleted", "seeded", "skipped", "seed_refused", "stale_grant", "unsynchronized"];
 const reconSummaryOk = (s) => isObj(s) && Object.keys(s).length >= 1 && Object.keys(s).every((k) => (RECON_COUNT_KEYS.includes(k) ? Number.isSafeInteger(s[k]) && s[k] >= 0 && s[k] <= 1e9
   : k === "gate" ? RECON_GATE_OUTCOMES.includes(s[k]) : (k === "failed" || k === "partial") ? s[k] === true : false));
 // review of 3e, item 3: a CLOSED list - what a gate snapshot can answer (#mirror outcomes) plus the reconcile's own "refused"
@@ -83,8 +83,9 @@ export const OBSERVE_REASONS = Object.freeze(["ok", "connection_off", "connectio
   "rate_limited", "other"]);
 // 3f-5 (review #453 finding 4): the two difference classes have their own totals (mismatched = their sum for
 // everything counted since); a record written before them (OBSERVE_COUNTERS_V1 only) is read with both = 0
-export const OBSERVE_COUNTERS = Object.freeze(["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped", "baseline_drift", "grant_difference"]);
 export const OBSERVE_COUNTERS_V1 = Object.freeze(["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped"]);
+const OBSERVE_COUNTERS_V2 = [...OBSERVE_COUNTERS_V1, "baseline_drift", "grant_difference"];
+export const OBSERVE_COUNTERS = Object.freeze([...OBSERVE_COUNTERS_V2, "damaged"]);
 export const OBSERVE_CLASSES = Object.freeze(["baseline_drift", "grant_difference"]); // drift = classic and the seeded copy disagree; grant = an expected difference of a live shadow grant
 export const OBSERVE_FIELDS = Object.freeze(["off_state", "elevated"]);
 export const OBSERVE_SAMPLES_MAX = 20; // newest mismatch samples kept
@@ -124,7 +125,7 @@ export function observeShape(o) {
 const observeEmpty = () => ({ counts: Object.fromEntries(OBSERVE_COUNTERS.map((k) => [k, 0])), day: "", day_n: 0, samples: [] });
 const observeSampleOk = (x) => isObj(x) && Object.keys(x).sort().join(",") === "at,class,classic,field,kind,model,reason" && ISO(x.at) && OBSERVE_CLASSES.includes(x.class) && (x.classic === "allow" || x.classic === "deny")
   && OBSERVE_FIELDS.includes(x.field) && OBSERVE_KINDS.includes(x.kind) && VERIFIED_REASONS.includes(x.model) && OBSERVE_REASONS.includes(x.reason);
-const observeStatsOk = (m) => isObj(m) && Object.keys(m).sort().join(",") === "counts,day,day_n,samples" && isObj(m.counts) && [OBSERVE_COUNTERS, OBSERVE_COUNTERS_V1].some((l) => Object.keys(m.counts).sort().join(",") === [...l].sort().join(","))
+const observeStatsOk = (m) => isObj(m) && Object.keys(m).sort().join(",") === "counts,day,day_n,samples" && isObj(m.counts) && [OBSERVE_COUNTERS, OBSERVE_COUNTERS_V2, OBSERVE_COUNTERS_V1].some((l) => Object.keys(m.counts).sort().join(",") === [...l].sort().join(","))
   && Object.keys(m.counts).every((k) => Number.isSafeInteger(m.counts[k]) && m.counts[k] >= 0 && m.counts[k] <= OBSERVE_COUNT_MAX) && typeof m.day === "string" && /^(\d{4}-\d{2}-\d{2})?$/.test(m.day)
   && Number.isSafeInteger(m.day_n) && m.day_n >= 0 && m.day_n <= OBSERVE_DAY_MAX && Array.isArray(m.samples) && m.samples.length <= OBSERVE_SAMPLES_MAX && m.samples.every(observeSampleOk);
 export const SQL = Object.freeze({
@@ -204,7 +205,8 @@ export function mirrorShape(o, now) {
   return keys === "id,kind,observed_at" && CONN_ID.test(o.id);
 }
 export function mirrorRid(o) {
-  const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
+  if (o.kind === "stop" || o.kind === "resume") return `mirror:${o.kind}:all:${Date.parse(o.stop_at)}:${Date.parse(o.observed_at)}`;
+  const t = o.observed_at;
   // reset: the live flag is part of the id (owner decision 2026-12-17): the same reset with the OTHER flag is another
   // request, and the object refuses it (request_id_reused) instead of replaying the first result
   const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : o.kind === "delete" && typeof o.grant === "string" ? `:g${o.grant}` : "";
@@ -806,16 +808,36 @@ export class TimedShadowCore {
         }
         const tierFor = raw.default_tier;
         const probeBase = { ...raw, rows: {}, grants: {}, receipts: {}, active_ids: [] };
+        // Only isolate connection-local damage. Shared gate/default corruption
+        // and storage failures must still abort the transaction.
+        const seedMark = (id, cur) => {
+          let mark;
+          try { mark = this.#syncMark(id); }
+          catch (e) { if (!(e instanceof Corrupt)) throw e; }
+          if (mark === null || (mark && mark.generation === (cur?.generation ?? null))) return mark;
+          // Retain known ordering floors; do not adopt content during repair.
+          const later = (a,b) => !b || Date.parse(a) >= Date.parse(b) ? a : b;
+          const src = a.source_at ? later(a.source_at, mark?.src) : mark?.src;
+          return { snapshot_at: later(a.snapshot_at, mark?.snapshot_at), ...(src ? {src} : {}),
+            digest: "uncomparable", state: "unsynchronized", reason: "damaged_sync", at, repair: true };
+        };
         for (const r of [...a.rows].sort((x, y) => (x.id < y.id ? -1 : 1))) {
           const id = r.id;
-          const sync = this.#syncMark(id);
+          const cur = own(raw.rows, id) ? raw.rows[id] : null;
+          const sync = seedMark(id, cur);
+          if (sync?.repair) {
+            const {repair, ...mark} = sync;
+            const row = cur && !cur.deleted ? bump(id,cur,{...cur,profile:retierProfile(cur,tierFor)}) : cur;
+            outside.delete(id);
+            results[id] = "unsynchronized";
+            syncWrites.push([id,{...mark,generation:row?.generation ?? null}]);
+            continue;
+          }
           let t;
           try { t = translateRow(r.classic === undefined ? null : r.classic, id, { default_tier: a.default_tier }); } catch { t = { ok: false, code: "untranslatable" }; }
           // fix 1 item 2: a row the model itself would refuse (non-normalizable values) is uncomparable -> fenced
           if (t.ok) { let ok = false; try { ok = loadState({ ...probeBase, rows: { [id]: t.row } }).ok === true; } catch { ok = false; } if (!ok) t = { ok: false, code: "unrepresentable" }; }
           const digest = t.ok ? fingerprint({ stored: t.row.stored, raw: t.row.raw_base, tier: inheritsTier(t.row) ? a.default_tier : null }) /* fix 2: the default only matters to inherited rows */ : "uncomparable";
-          const cur = own(raw.rows, id) ? raw.rows[id] : null;
-          if (sync && sync.generation !== (cur ? cur.generation : null)) throw new Corrupt("sync_generation"); // damaged mark: refused
           if (sync && Date.parse(sync.snapshot_at) > snapMs) { results[id] = "stale_snapshot"; continue; }
           // item 6 (+ re-review): content older than the row's source version never replaces it - also after an
           // accepted seed cleared the lifecycle flag; a seed without a version cannot prove anything against one
@@ -851,13 +873,17 @@ export class TimedShadowCore {
         for (const id of outside) { // inherited rows outside this batch: fenced under the new default (re-seed to compare)
           const cur = raw.rows[id];
           const row = bump(id, cur, { ...cur, profile: retierProfile(cur, tierFor) });
-          const m = this.#syncMark(id); // keep its (older) snapshot: compare/Start wait for a re-seed; follow the generation
-          if (m) syncWrites.push([id, { ...m, generation: row.generation }]);
+          const m = seedMark(id, cur);
+          if (m) {
+            const {repair, ...mark} = m;
+            syncWrites.push([id, { ...mark, generation: row.generation }]);
+          }
           events.push({ type: "row-fenced", event_id: `row-fenced:${id}:${row.generation}:${row.row_rev}:${a.request_id}`, connection_id: id, generation: row.generation,
             reason: "default_tier", operation: "seed", operation_id: a.request_id, actor: "system/cron", recorded_at: at });
         }
         const writes = syncWrites.length > 0 || fenced.size > 0 || newMark !== null;
         if (!writes) { // only stale / duplicate observations: no state written, but the id is BOUND (one receipt row)
+          this.#compactSeeds(now);
           const result = { ok: true, shadow_only: true, action: "seed", request_id: a.request_id, snapshot_at: a.snapshot_at, results, counts: counted(), settled: [], noop: true };
           this.sql.exec(SQL.upsertSeed, a.request_id, now, 0, JSON.stringify({ fp, at, result }));
           out = result;
@@ -914,6 +940,9 @@ export class TimedShadowCore {
     if (Object.keys(a).sort().join(",") !== "observation,request_id,type" || !o || !mirrorShape(o, now) || a.request_id !== mirrorRid(o)) return no("bad_observation");
     let out;
     try {
+      // Bind both reducer and synthetic receipts to the stable observation,
+      // never to derived state (epoch, generation or the first outcome).
+      const fp = fingerprint(o, this.#sign, "mirror");
       this.storage.transactionSync(() => {
         const id = o.id;
         let L = this.#load({ rowIds: id ? [id] : [], grants: "all", receiptId: a.request_id });
@@ -935,7 +964,7 @@ export class TimedShadowCore {
           const rec = raw.receipts[a.request_id];
           const born = isObj(rec) ? Date.parse(rec.at) : NaN;
           if (!isObj(rec) || rec.tombstone === true || !(now - born < resolveLimits(this.limits).receipt_days * DAY_MS) || born > now) out = no("request_expired");
-          else if (!isObj(rec.receipt) || ((this.#sign || rec.fp.startsWith("h1:")) && rec.fp!==fingerprint(o,this.#sign,"mirror")) ||
+          else if (!isObj(rec.receipt) || rec.fp !== fp ||
               (o.kind === "gate" ? !["stop", "resume"].includes(rec.receipt.action) : rec.receipt.action !== o.kind)) out = no("receipt_mismatch");
           else out = { ok: rec.receipt.ok === true, shadow_only: true, mirror: "replay", receipt: JSON.parse(JSON.stringify(rec.receipt)), events: 0, compacted: 0 };
           return;
@@ -1090,11 +1119,10 @@ export class TimedShadowCore {
         if (bind) {
           // the reducer's own receipt shape for the action (a reset names the generation: here the unchanged one of the placeholder / deleted row)
           const receipt = { ok: true, action: o.kind, request_id: a.request_id, at, ...(o.kind === "reset" ? { generation: r.state.rows[o.id].generation } : {}) };
-          Object.defineProperty(r.state.receipts, a.request_id, { value: { fp: fingerprint({ mirror: o, outcome }), at, receipt }, writable: true, enumerable: true, configurable: true });
+          Object.defineProperty(r.state.receipts, a.request_id, { value: { fp, at, receipt }, writable: true, enumerable: true, configurable: true });
           r = { ...r, receipt };
-        }
+        } else if (r.state.receipts[a.request_id]) r.state.receipts[a.request_id].fp = fp;
         if (!loadState(r.state).ok) throw new Corrupt("mirror_integrity");
-        if(this.#sign && r.state.receipts[a.request_id])r.state.receipts[a.request_id].fp=fingerprint(o,this.#sign,"mirror");
         let compacted = this.#release(r.state, now);
         this.#persist(L.bodies, r.state, r.events);
         compacted += this.#compact(r.state, now);
@@ -1134,8 +1162,8 @@ export class TimedShadowCore {
   }
   #drop() { if (this.observeDropped < OBSERVE_COUNT_MAX) this.observeDropped += 1; }
   // classic's decision against the seeded copy (baseline) and then against admit() at the decision's own clock.
-  // Pure reads only. -> { result: "matched" | "mismatched" | "uncomparable", sample? }. Anything that cannot be
-  // matched (unseeded, unsynchronized, Stop, no row, another generation, a stale clock, damaged state) = uncomparable.
+  // Pure reads only. -> { result: "matched" | "mismatched" | "uncomparable" | "damaged", sample? }. Anything that cannot be
+  // matched due to ordinary gaps is uncomparable. Corrupt records count separately.
   #compare(o, now) {
     const unc = { result: "uncomparable" };
     try {
@@ -1144,7 +1172,8 @@ export class TimedShadowCore {
       const L = this.#load({ rowIds: [o.id], grants: o.id });
       if (L.fresh || !this.#seeded()) return unc;
       const S = loadState(L.raw);
-      if (!S.ok || S.state.stop_active !== false) return unc; // a Stop switches classic rows off outside the seeded copy
+      if (!S.ok) return { result: "damaged" };
+      if (S.state.stop_active !== false) return unc;
       const row = own(S.state.rows, o.id) ? S.state.rows[o.id] : null;
       if (!row || row.deleted || !isObj(row.profile) || this.#syncBlock(o.id, row)) return unc;
       if (o.generation !== null && o.generation !== row.generation) return unc;
@@ -1182,10 +1211,10 @@ export class TimedShadowCore {
       // the grant extends)
       if (a.elevated === true && o.decision === "deny") return sample("grant_difference", "elevated");
       return { result: "matched" };
-    } catch { return unc; }
+    } catch (e) { return e instanceof Corrupt ? {result:"damaged"} : unc; }
   }
   // { type: "observe", observation: { id, generation | null, kind, tool | null, decision, reason, at } }
-  // -> { ok, shadow_only, observed: "matched" | "mismatched" | "uncomparable" | "dropped" }. Writes at most the ONE
+  // -> { ok, shadow_only, observed: "matched" | "mismatched" | "uncomparable" | "damaged" | "dropped" }. Writes at most the ONE
   // stats record. A refused shape and anything over the daily budget are dropped WITHOUT a write.
   #observe(a, now) {
     const no = (c) => ({ ok: false, shadow_only: true, receipt: { ok: false, code: c } });
@@ -1203,7 +1232,7 @@ export class TimedShadowCore {
         const add = (k, n = 1) => { m.counts[k] = Math.min(OBSERVE_COUNT_MAX, m.counts[k] + n); };
         m.day_n += 1;
         add("sampled");
-        if (v.result === "uncomparable") add("uncomparable");
+        if (v.result === "uncomparable" || v.result === "damaged") add(v.result);
         else { add("compared"); add(v.result); if (v.sample) add(v.sample.class); }
         if (v.sample) m.samples = [...m.samples, v.sample].slice(-OBSERVE_SAMPLES_MAX);
         const carried = this.observeDropped;

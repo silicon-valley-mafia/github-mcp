@@ -278,19 +278,19 @@ test("3f-1 status route: sampled / compared / matched / mismatched / uncomparabl
   };
   const body = async (x) => { const r = await timedStatus(x.env); assert.equal(r.status, 200); const t = await r.text(); return { t, b: JSON.parse(t) }; };
   // counts and samples, as the object reports them
-  const good = { sampled: 9, compared: 6, matched: 4, mismatched: 2, uncomparable: 3, dropped: 1, baseline_drift: 1, grant_difference: 1, samples: [
+  const good = { sampled: 11, compared: 6, matched: 4, mismatched: 2, uncomparable: 3, damaged: 2, dropped: 1, baseline_drift: 1, grant_difference: 1, samples: [
     { at: "2026-12-18T01:00:00.000Z", kind: "call", class: "baseline_drift", field: "off_state", classic: "deny", reason: "connection_disabled", model: "no_grant" },
     { at: "2026-12-18T01:00:01.000Z", kind: "call", class: "grant_difference", field: "elevated", classic: "deny", reason: "tier_too_low", model: "active" }] };
   const a = await body(mk(good));
   assert.deepEqual(Object.keys(a.b), ["shadow_only", "mode", "shadow", "sync", "last_reconcile", "observations", "lists"]);
-  assert.deepEqual(a.b.observations, { sampled: 9, compared: 6, matched: 4, mismatched: 2, uncomparable: 3, dropped: 1, baseline_drift: 1, grant_difference: 1, differences: good.samples }); // 3f-5: + the class totals
+  assert.deepEqual(a.b.observations, { sampled: 11, compared: 6, matched: 4, mismatched: 2, uncomparable: 3, damaged: 2, dropped: 1, baseline_drift: 1, grant_difference: 1, differences: good.samples });
   // hostile values: every one becomes a fixed word or null; nothing else leaves
   const evil = { sampled: CANARY, compared: -1, matched: 1.5, mismatched: "2", uncomparable: null, dropped: 3, baseline_drift: CANARY, label: CANARY, id: ID, samples: [
     { at: CANARY, kind: CANARY, class: CANARY, field: CANARY, classic: CANARY, reason: CANARY, model: CANARY, id: ID, tool: CANARY, token: CANARY, url: "https://x.trycloudflare.com" },
     CANARY, null, 7, [CANARY]] };
   const e = await body(mk(evil));
   assert.doesNotMatch(e.t, new RegExp(CANARY + "|trycloudflare|" + ID));
-  assert.deepEqual(e.b.observations, { sampled: null, compared: null, matched: null, mismatched: null, uncomparable: null, dropped: 3, baseline_drift: null, grant_difference: null, // an older object reports no class totals: null
+  assert.deepEqual(e.b.observations, { sampled: null, compared: null, matched: null, mismatched: null, uncomparable: null, damaged: null, dropped: 3, baseline_drift: null, grant_difference: null,
     differences: [{ at: null, kind: "other", class: "other", field: "unknown_field", classic: "other", reason: "other", model: "other" }] });
   // more samples than the bound: only the newest 20 leave
   const many = await body(mk({ ...good, samples: Array.from({ length: 50 }, (_, i) => ({ ...good.samples[0], at: new Date(Date.UTC(2026, 11, 18, 1, 0, i)).toISOString() })) }));

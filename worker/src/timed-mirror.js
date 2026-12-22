@@ -83,7 +83,8 @@ export function noteLifecycle(env, obs) {
 // The request id of an observation is derived from its content, so a retried delivery is a replay, never a second
 // effect (the object also orders by observed_at / stop_at, never by arrival).
 export function mirrorRequestId(o) {
-  const t = o.kind === "stop" || o.kind === "resume" ? o.stop_at : o.observed_at;
+  if (o.kind === "stop" || o.kind === "resume") return `mirror:${o.kind}:all:${Date.parse(o.stop_at)}:${Date.parse(o.observed_at)}`;
+  const t = o.observed_at;
   const tail = o.kind === "reset" ? `:${o.live ? "live" : "gone"}` : o.kind === "gate" ? `:${o.paused ? Date.parse(o.stop_at) : "open"}` : o.kind === "delete" && typeof o.grant === "string" ? `:g${o.grant}` : "";
   return `mirror:${o.kind}:${o.id || "all"}:${Date.parse(t)}${tail}`;
 }
@@ -265,7 +266,13 @@ export async function reconcileTick(env, { data, known, oauth, oauthSeen, keyIds
             rows: part.map((id) => ({ id, classic: Object.prototype.hasOwnProperty.call(conns, id) ? conns[id] : null })) });
         } catch { r = null; }
         if (r?.counts?.unsynchronized || r?.counts?.stale_snapshot) out.partial = true;
-        if (r && r.ok) out.seeded += part.length; else out.seed_refused += part.length;
+        if (r && r.ok) {
+          const n = r.counts?.unsynchronized;
+          if (Number.isSafeInteger(n) && n > 0 && n <= part.length) {
+            out.unsynchronized = (out.unsynchronized || 0) + n;
+            out.seeded += part.length - n;
+          } else out.seeded += part.length;
+        } else out.seed_refused += part.length;
       }
     }
     if (asked && !(signedIn instanceof Set)) out.partial = true;
