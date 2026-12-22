@@ -21,6 +21,7 @@ export function agentWire(row,values,build,historyAt){
   const body={id:row.id,profile,base:row.profile};
   if(historyAt)body.from_history=historyAt;
   body.page_build=build;
+  body.expected_row_rev=row.row_rev??"absent";
   return body;
 }
 
@@ -68,7 +69,7 @@ async function agentSubmit(body,done,owner,status,stale){
     if(!owner.isConnected||owner.tagName==="DIALOG"&&!owner.open)return;
     status.textContent="";
     if(agentDelta(body.base,result.current).length){
-      if(stale)stale(result.current);
+      if(stale)stale(result.current,result.row_rev);
       else status.textContent="Settings changed. Reload before restoring.";
       return;
     }
@@ -88,11 +89,11 @@ async function agentSubmit(body,done,owner,status,stale){
   }catch(error){
     status.textContent=writing?"Outcome unknown. Check stored settings before repeating.":"Preview unavailable. Nothing saved.";
     if(writing&&["400","401","403","409"].includes(error.message)){
-      status.textContent="Save refused. Check settings or reload if outdated.";
+      status.textContent=error.message==="409"?"Settings changed. Reload before saving.":"Save refused. Check settings or reload if outdated.";
       if(stale&&error.message==="409"){
         try{
           const latest=await agentRead(body.id);
-          if(agentDelta(body.base,latest.profile).length)stale(latest.profile);
+          if(agentDelta(body.base,latest.profile).length)stale(latest.profile,latest.row_rev);
         }catch{}
       }
     }
@@ -120,7 +121,7 @@ export async function agentReview(bodies,done,bulk=false,fresh=false,stale,check
       if(agentDelta(body.base,current).length){
         if(stale){
           sheet.close();
-          stale(current);
+          stale(current,result.row_rev);
           return;
         }
         throw new Error("Settings changed. Reload before reviewing again.");
@@ -164,7 +165,7 @@ export async function agentReview(bodies,done,bulk=false,fresh=false,stale,check
         }
       }catch(error){
         const refused=["400","401","403","409"].includes(error.message);
-        status.textContent=completed+" saved. "+body.id+(refused?" refused. Check settings or reload if outdated.":" outcome unknown. Check stored settings before repeating.")+" Remaining rows not attempted.";
+        status.textContent=completed+" saved. "+body.id+(error.message==="409"?" changed. Reload before saving.":refused?" refused. Check settings or reload if outdated.":" outcome unknown. Check stored settings before repeating.")+" Remaining rows not attempted.";
         sheet.oncancel=null;
         cancel.disabled=false;
         if(bulk&&completed)sheet.onclose=()=>location.reload();
@@ -173,7 +174,7 @@ export async function agentReview(bodies,done,bulk=false,fresh=false,stale,check
             const latest=await agentRead(body.id);
             if(sheet.open&&agentDelta(body.base,latest.profile).length){
               sheet.close();
-              stale(latest.profile);
+              stale(latest.profile,latest.row_rev);
             }
           }catch{}
         }
@@ -306,17 +307,18 @@ export function agentEdit(host,row,redraw){
     changed();
     sheet.querySelector("button,input").focus();
   }
-  function resolve(current){
+  function resolve(current,revision){
     const live=agentValues(row,current);
     const pending=agentDelta(agentValues(baseline),live);
     sheet.replaceChildren(element("h2","Settings changed elsewhere"));
+    sheet.append(element("p","Reload for the latest settings or review each difference below."));
     for(const key of pending){
       const card=element("div");
       const choose=value=>{
         values[key]=value;
         card.remove();
         if(!sheet.querySelector("div")){
-          baseline={...row,profile:current};
+          baseline={...row,profile:current,row_rev:revision};
           fields();
         }
       };

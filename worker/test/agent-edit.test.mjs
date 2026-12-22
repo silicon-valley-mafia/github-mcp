@@ -12,7 +12,7 @@ const base = normalizeProfile({
   extra_tokens:['one','two'], workflow_writes:['o/a','o/b'], copy_needs_workflows:true,
   full_app:{max_risk:3,allow:['get-*'],deny:['delete-*'],tokens:true}
 });
-const row = {id,profile:base,oauth:true};
+const row = {id,profile:base,oauth:true,row_rev:"a".repeat(64)};
 
 test('classic rf() byte order, list spacing, numeric strings, exact expiry and history marker', () => {
   const draft = {...agentValues(row), label:'Name', deny_tools:' one, , two ',enabled:false};
@@ -24,7 +24,7 @@ test('classic rf() byte order, list spacing, numeric strings, exact expiry and h
     expires_at:'2027-01-01T04:05:06.789Z',oauth_idle_days:'off'
   };
   for (const at of [null,'2026-12-01T00:00:00Z']) {
-    const classic = {id,profile,base,...(at?{from_history:at}:{}),page_build:'v2'};
+    const classic = {id,profile,base,...(at?{from_history:at}:{}),page_build:'v2',expected_row_rev:row.row_rev};
     assert.equal(JSON.stringify(agentWire(row,draft,'v2',at)),JSON.stringify(classic));
   }
   assert.equal(base.label,'OAuth: Sample');
