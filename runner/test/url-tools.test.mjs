@@ -136,11 +136,22 @@ test("slow download answers running, follow-up finishes", async () => {
   assert.equal(Buffer.from(r2.content_base64, "base64").toString(), "late");
 });
 
+test("S6a: accept only global IPv6 unicast minus special ranges; exclude the Azure platform address", () => {
+  for(const ip of ["::","::7f00:1","::127.0.0.1","::8.8.8.8","::ffff:808:808",
+    "fec0::1","feff::1","1fff:ffff::1","4000::1","2001::1","2001:0000:abcd::1",
+    "2001:1::1","2001:01ff:ffff::1","2001:db8::1","2002:a83f:8110::1","168.63.129.16"]){
+    assert.equal(isPrivateIp(ip),true,ip);
+    assert.equal(isPrivateHost(ip.includes(":")?`[${ip}]`:ip),true,ip);
+  }
+  for(const ip of ["2000::1","2001:200::1","3fff:ffff::1","2606:4700::1111","168.63.129.15","168.63.129.17"])
+    assert.equal(isPrivateIp(ip),false,ip);
+});
+
 test("bug hunt 2026-12-13: private addresses by trailing dot, CGNAT, mapped IPv6 and DNS are refused", async () => {
   for (const h of ["localhost.", "127.0.0.1.", "0.1.2.3", "100.64.0.1", "[::ffff:127.0.0.1]", "[fd00::1]", "[fe80::1]", "224.0.0.1"]) assert.ok(isPrivateHost(h), h);
   for (const h of ["github.com", "8.8.8.8", "100.128.0.1"]) assert.ok(!isPrivateHost(h), h);
   assert.ok(isPrivateIp("::ffff:10.0.0.1"));
-  assert.ok(!isPrivateIp("::ffff:8.8.8.8"), "mapped public address is fine");
+  assert.ok(isPrivateIp("::ffff:8.8.8.8"), "mapped addresses are outside global unicast");
   const { t, fetched } = setup({ dnsMap: { "evil.example": "127.0.0.1" } });
   const r = await t.tools.fetch_url({ url: "https://evil.example/x", mode: "send" });
   assert.equal(r.status, "failed");

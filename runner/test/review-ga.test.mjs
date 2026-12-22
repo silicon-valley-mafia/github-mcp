@@ -64,10 +64,11 @@ test("G16: new extra-token names may not be keywords; stored ones still load", a
   assert.match(r.error, /keyword/);
 });
 
-test("G28: more private ranges; IPv4 inside NAT64 / 6to4 judged by the IPv4", () => {
+test("G28: private ranges; NAT64 outside global unicast, 6to4 checked by embedded IPv4", () => {
   for (const ip of ["198.18.0.1", "198.19.255.1", "192.0.0.8", "192.0.2.1", "198.51.100.7", "203.0.113.9", "64:ff9b::7f00:1", "64:ff9b::10.0.0.1",
     "2002:7f00:1::1", "2001:db8::1", "ff02::1"]) assert.equal(isPrivateIp(ip), true, ip);
-  for (const ip of ["8.8.8.8", "140.82.112.3", "2606:4700::1111", "64:ff9b::808:808", "2002:808:808::1"]) assert.equal(isPrivateIp(ip), false, ip);
+  assert.equal(isPrivateIp("64:ff9b::808:808"),true);
+  for (const ip of ["8.8.8.8", "140.82.112.3", "2606:4700::1111", "2002:808:808::1"]) assert.equal(isPrivateIp(ip), false, ip);
 });
 
 function tools(over = {}) {

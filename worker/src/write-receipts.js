@@ -62,7 +62,7 @@ function canonical(_,value) {
 export async function receipt(storage,request) {
   const {key,fingerprint,owner,op,result,route,packed}=await request.json();
   if (!hex.test(key) ||
-      !hex.test(fingerprint) || !hex.test(owner) || !hex.test(route) || !['claim','finish','release'].includes(op) ||
+      !hex.test(fingerprint) || !hex.test(owner) || !hex.test(route) || !['claim','finish','release','hold'].includes(op) ||
       (op==='finish' && !hex.test(result))) return Response.json({error:'invalid'}, {status:400});
   let sealed;
   if(op==='finish' && typeof packed==='string' && packed.length<=4*Math.ceil((MAX_REPLY+28)/3)){
@@ -87,9 +87,10 @@ export async function receipt(storage,request) {
       return {kind:'run',owner};
     }
     // Neither a late acknowledgement nor a release can replace a new claim.
-    if (row?.owner===owner && !row.result && row.until>now) {
-      if (op==='release') await tx.delete(name);
-      else await tx.put(name,{...row,result,until:now+TTL,...(sealed?{sealed}:{})});
+    if (row?.owner===owner && row.fingerprint===fingerprint && !row.result) {
+      if (op==='finish') await tx.put(name,{...row,result,until:now+TTL,...(sealed?{sealed}:{})});
+      else if (op==='hold') await tx.put(name,{...row,until:now+TTL});
+      else if (row.until>now) await tx.delete(name);
     }
     return {kind:'ok'};
   });
@@ -144,12 +145,19 @@ export async function claimWrite(env,principal,{name,arguments:args},generation)
       if(await hash(text)===claim.result && eligible(env,name,args,text))replay=JSON.parse(text);
     } catch { /* rotated key or damaged ciphertext: never execute again */ }
   }
-  return {...claim,replay, async settle(result,error=null) {
+  const hold=async()=>{
+    if(claim.kind==='run')await send('hold').catch(()=>{});
+  };
+  // Keep a still-running forward from racing the initial alarm. No extra
+  // receipt traffic for normal writes or for abandoned, unforwarded claims.
+  const watch=()=>claim.kind==='run' ? setTimeout(hold,CLAIM-30_000) : undefined;
+  return {...claim,replay,hold,watch, async settle(result,error=null) {
     if (claim.kind!=='run') return;
     try {
-      // Unknown is not a refusal. Leave the original three-minute deadline intact.
+      // Unknown is not a refusal. Keep the key reserved without inventing a result.
       const message=error?.message ?? result?.content?.[0]?.text;
-      if ((error || result?.isError) && /^(?:IDEMPOTENCY_)?OUTCOME_UNKNOWN\b/.test(message)) return;
+      if (error?.data?.code==='OUTCOME_UNKNOWN' ||
+          ((error || result?.isError) && /^(?:IDEMPOTENCY_)?OUTCOME_UNKNOWN\b/.test(message))) return hold();
       if (error || result?.isError) await send('release');
       else if (result && !result.isError) {
         const text=JSON.stringify(result), digest=await hash(text);
@@ -160,7 +168,13 @@ export async function claimWrite(env,principal,{name,arguments:args},generation)
             if(bytes.length<=MAX_REPLY)packed=await seal(env,bytes,aad(owner,digest));
           }
         } catch { /* sealing is optional; the durable completion is not */ }
-        await send('finish',digest,packed);
+        // Retry only the idempotent acknowledgement, never the tool.
+        // A lost response after commit cannot replace or extend that result.
+        for(let attempt=0;attempt<2;attempt++){
+          try { if((await send('finish',digest,packed))?.kind==='ok')return; }
+          catch { /* transient receipt failure */ }
+        }
+        await hold();
       }
     } catch { /* The original durable claim remains authoritative. */ }
   }};

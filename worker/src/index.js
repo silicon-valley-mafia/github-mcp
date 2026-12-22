@@ -1243,7 +1243,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
       entry ? code=>{refused=code!=='OUTCOME_UNKNOWN';return note?.(code);} : note);
     if (entry) {
       if (refused) await entry.settle(null,true);
-      else await response.clone().json().then(m=>entry.settle(m.result,m.error)).catch(()=>{});
+      else await response.clone().json().then(m=>entry.settle(m.result,m.error)).catch(()=>entry.hold());
     }
     return response;
   }
@@ -1401,6 +1401,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     }
   }
   let res, timedOut = false;
+  const receiptTimer=entry?.watch();
   try {
     const startedAt = Date.now();
     res = await forward(env, runner, bodyOut, modern ? "2025-06-18" : protocol, auditExtra,replayOnly);
@@ -1417,6 +1418,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     res = null;
     timedOut = !!(e && (e.name === "TimeoutError" || e.name === "AbortError"));
   } finally {
+    if (receiptTimer!==undefined) clearTimeout(receiptTimer);
     if (held) await releaseBranch(held);
   }
   if (replayOnly && (!res?.ok || res.headers.get('x-mcp-cache-miss'))) {
@@ -1425,6 +1427,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   }
   if (entry && res && [400,401,403,405,413,429,521,522,523,530].includes(res.status))
     await entry.settle(null,true);
+  else if (entry && (!res || timedOut || res.status>=500)) await entry.hold();
   if (taskRec) {
     if (res && res.status === 202) {
       try { await res.body?.cancel(); } catch {}
@@ -1519,6 +1522,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   let matched;
   try { matched = await readRpc(res, id); }
   catch {
+    if (entry && writing) await entry.hold();
     if (completion) return reply(EMPTY_COMPLETION);
     if (writing) return tt('OUTCOME_UNKNOWN: no valid matching runner reply. Verify the destination before retrying.',true);
     return rpcError(id,-32603,`Runner answered ${res.status} without a JSON-RPC reply for this request.`);

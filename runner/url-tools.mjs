@@ -46,12 +46,10 @@ export const PRIVATE_HOST_RE = /^(localhost|.*\.localhost|.*\.internal|0\.0\.0\.
 // Bug hunt 2026-12-13: the name check alone let "localhost." (trailing dot), 0.x / 100.64/10 / IPv4-mapped IPv6 and
 // public names that RESOLVE to a private address through. isPrivateIp checks a resolved address; isPrivateHost the name.
 export function isPrivateIp(ip) {
-  let a = String(ip || "").toLowerCase().replace(/^\[|\]$/g, "");
-  const m4 = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(a);
-  if (m4) a = m4[1];
+  const a = String(ip || "").toLowerCase().replace(/^\[|\]$/g, "");
   if (net.isIPv4(a)) {
-    const [x, y] = a.split(".").map(Number);
-    const z = a.split(".").map(Number)[2];
+    if (a === "168.63.129.16") return true; // Azure platform virtual address
+    const [x, y, z] = a.split(".").map(Number);
     return x === 0 || x === 10 || x === 127 || (x === 169 && y === 254) || (x === 172 && y >= 16 && y <= 31) ||
       (x === 192 && y === 168) || (x === 100 && y >= 64 && y <= 127) || x >= 224 ||
       // G28 (agent review 2026-12-13): benchmark 198.18/15, IETF 192.0.0/24, documentation nets
@@ -59,21 +57,20 @@ export function isPrivateIp(ip) {
       (x === 198 && y === 51 && z === 100) || (x === 203 && y === 0 && z === 113);
   }
   if (net.isIPv6(a)) {
-    if (a === "::" || a === "::1" || /^f[cd]/.test(a) || /^fe[89ab]/.test(a) || /^::ffff:/.test(a) || /^ff/.test(a) || /^2001:0?db8:/.test(a)) return true;
-    // G28: addresses that carry an IPv4 address (NAT64 64:ff9b::/96, 6to4 2002::/16) are judged by that address
-    const v4 = embeddedV4(a);
-    return v4 ? isPrivateIp(v4) : false;
+    // Global unicast only. Excludes compatible/mapped IPv4, NAT64 and
+    // site-local addresses even if the embedded IPv4 would be public.
+    const full = expandV6(a);
+    if (!full || a.includes("%")) return true;
+    const first = parseInt(full[0],16), second = parseInt(full[1],16);
+    if (first < 0x2000 || first > 0x3fff) return true;
+    // 2001::/23 includes Teredo (2001::/32). Also exclude documentation.
+    if (first === 0x2001 && (second < 0x200 || second === 0xdb8)) return true;
+    if (first === 0x2002) { // preserve the embedded IPv4 check for 6to4
+      const lo = parseInt(full[2],16);
+      return isPrivateIp([second >> 8, second & 255, lo >> 8, lo & 255].join("."));
+    }
   }
   return false;
-}
-function embeddedV4(a) {
-  const full = expandV6(a);
-  if (!full) return null;
-  const hex = (i) => parseInt(full[i], 16);
-  const four = (hi, lo) => [hi >> 8, hi & 255, lo >> 8, lo & 255].join(".");
-  if (full[0] === "0064" && full[1] === "ff9b") return four(hex(6), hex(7)); // 64:ff9b::/96 (and /48 local use)
-  if (full[0] === "2002") return four(hex(1), hex(2)); // 6to4
-  return null;
 }
 function expandV6(a) {
   let s = a;
