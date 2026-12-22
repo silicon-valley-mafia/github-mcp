@@ -4,6 +4,17 @@ import {connectionDraft} from '../src/connection-draft.js';
 const base={label:'first',calls_per_minute:20,repos:['o/r'],oauth_idle_days:0};
 const draft={...base,label:'draft',calls_per_minute:'20',oauth_idle_days:'off'};
 const create=()=>{const d=connectionDraft(String);d.open('a',base);return d;};
+test('revision-only 409: Save again uses the new revision even after reload and restore',()=>{
+  const data=new Map(),storage=()=>({setItem:(k,v)=>data.set(k,v),getItem:k=>data.get(k)});
+  const open=()=>connectionDraft(String,storage);
+  const editor=open();
+  editor.open('a',base,'old');editor.remember(draft);
+  const d={current:structuredClone(base),changed:[],row_rev:'new'};
+  editor.open('a',d.current,d.row_rev);editor.remember(draft);
+  const restored=open();restored.open('a',base,'new');
+  assert.deepEqual(restored.restore('a',base,draft).fields,draft);
+  assert.equal(restored.revision,'new');
+});
 test('a background refresh does not advance the revision of an open or restored draft',()=>{
   let rev='initial';
   const data=new Map(),storage=()=>({setItem:(k,v)=>data.set(k,v),getItem:k=>data.get(k),removeItem:k=>data.delete(k)});

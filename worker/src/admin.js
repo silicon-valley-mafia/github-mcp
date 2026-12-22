@@ -1696,7 +1696,9 @@ async function handleAdminLocked(request, env, path, deps) {
       quotaSettings: quotaSettings(env),
       ...(env.CF_ANALYTICS_TOKEN ? {cloudflare: cfQuota} : {}),
       alerts: [...cfQuota.alerts, ...adminAlerts({ health, live, extra, tokenStatus, rows: conns.rows, admin: { ...s, paused: conns.paused || null }, scheduled, rerun, now }),
-        ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null))],
+        ...backstopAlerts(await env.STATE?.get('housekeeping_backstop','json').catch(()=>null)),
+        ...(env.TIMED_FINGERPRINT_KEY!==undefined && (typeof env.TIMED_FINGERPRINT_KEY!=='string' || env.TIMED_FINGERPRINT_KEY.trim().length<32)
+          ? [{level:'warn',text:'TIMED_FINGERPRINT_KEY is blank or shorter than 32 characters. Timed shadow uses the legacy checksum.'}] : [])],
       rerun_dropped: rcfg.on ? { checked_at: (rerunState && rerunState.checked_at) || null, total: (rerunState && Number(rerunState.total)) || 0,
         log: ((rerunState && rerunState.log) || []).slice(0, 10), last: (rerunState && rerunState.last) || null } : { off: true },
       last_handover: s.last_handover || null,
@@ -2426,7 +2428,15 @@ if(s===409&&d.code==='page_outdated'){
   report('page outdated - reload. Draft kept. Copy your changes before reloading.');return;
 }
 report('Not saved: '+(d.error||('HTTP '+s)));
-if(s===409&&d.code==='stale'&&d.current&&d.changed?.length&&editor.owns(ticket))conflictView(tr,id,body.profile||rf(),d.current,d.error,d.row_rev);
+if(s===409&&d.code==='stale'&&d.current&&editor.owns(ticket)){
+  if(d.changed?.length)conflictView(tr,id,body.profile||rf(),d.current,d.error,d.row_rev);
+  else if(Array.isArray(d.changed)&&d.row_rev){
+    editor.open(id,d.current,d.row_rev);
+    delete tr.dataset.ok;keepDraft(tr);
+    const text='row changed elsewhere with no visible difference — press Save again';
+    editor.outcomes.set(id,text);showOutcomes();msg(esc(text));
+  }
+}
 });
 $("go").onclick=async()=>{const {s,d}=await api("/admin/login",{passcode:$("pc").value,password:$("pw").value});$("pc").value=$("pw").value="";if(s===200){$("lmsg").textContent="";load();xLoad();bLoad();cLoad();faLoad()}else $("lmsg").textContent=d.error||("error "+s)};
 $("out").onclick=async()=>{clearEditorSession();await api("/admin/logout",{});load()};

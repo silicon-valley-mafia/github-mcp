@@ -225,8 +225,7 @@ export class TimedShadowCore {
     this.clock = typeof opts.now === "function" ? opts.now : () => Date.now();
     this.limits = {...opts.limits};
     const secret=env?.TIMED_FINGERPRINT_KEY;
-    if (secret !== undefined) {
-      if (typeof secret !== "string" || !secret.trim()) throw new Error("Invalid timed fingerprint key");
+    if (typeof secret === "string" && secret.trim().length>=32) {
       this.#sign = text => createHmac("sha256",secret).update(text).digest("hex");
     }
     const days=Number(env?.TIMED_HISTORY_DAYS);

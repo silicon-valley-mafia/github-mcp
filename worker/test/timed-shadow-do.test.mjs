@@ -299,13 +299,25 @@ for (const [name, make] of BACKENDS) {
     assert.match(g.terms_hash,/^h1:[0-9a-f]{64}$/);
     assert.match(JSON.parse(tables.get("receipts").get("r-start")).fp,/^h1:[0-9a-f]{64}$/);
     assert.ok(!dump(storage).includes(key));
-    for(const other of ["different-synthetic-key",null]){
+    for(const other of ["different-synthetic-key-of-at-least-32-characters","short",null]){
       assert.equal(open(other).read(ID).available,false);
       assert.equal(open(other).command(start()).receipt.code,"request_id_reused");
     }
     g.patch.tier="full";
     storage.sql.exec(SQL.upsertGrant,id,ID,"active",null,JSON.stringify(g));
     assert.equal(d.read(ID).detail,"terms_mismatch");
+    storage.db?.close();
+  });
+  test(`[${name}] blank and short fingerprint keys use the absent-key shadow checksum`,()=>{
+    const storage=make();writeState(storage,world());
+    const open=secret=>new TimedShadow({storage},{TIMED_FINGERPRINT_KEY:secret},{now:()=>T0});
+    const first=open(undefined).command(start());
+    assert.ok(first.ok);
+    for(const value of [""," ".repeat(40),"x".repeat(31),"   short   "]){
+      assert.deepEqual(open(value).command(start()).receipt,first.receipt);
+      assert.equal(open(value).read(ID).decision.elevated,true);
+    }
+    assert.equal(open("x".repeat(32)).read(ID).available,false);
     storage.db?.close();
   });
   test(`[${name}] S5e-02 ended grants age out in batches; active grants and spent IDs survive`,()=>{

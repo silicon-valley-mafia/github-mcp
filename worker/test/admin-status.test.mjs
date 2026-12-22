@@ -66,6 +66,16 @@ test('admin wake error is scrubbed before being truncated', async () => {
   assert.doesNotMatch(error,/hidden|private|trycloudflare/);
   assert.match(error,/offline .* retry$/);
 });
+test('weak timed secret: admin warning without disclosure',async()=>{
+  const env=setup(),cookie=await loggedIn(env);
+  for(const key of [undefined,""," ".repeat(40),"short-fixture-key","z".repeat(32)]){
+    env.TIMED_FINGERPRINT_KEY=key;
+    const {d}=await call(env,"/admin/api/status",{method:"GET",cookie});
+    assert.equal(d.alerts.some(a=>a.level==='warn' && a.text.includes('TIMED_FINGERPRINT_KEY')),key!==undefined && key.trim().length<32);
+    assert.ok(!JSON.stringify(d).includes('short-fixture-key'));
+  }
+});
+
 test("status: needs a session; shows Worker + live runner data and alerts; never wakes a runner", async () => {
   const env = setup();
   assert.equal((await call(env, "/admin/api/status", { method: "GET" })).r.status, 404, "page off");
