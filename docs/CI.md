@@ -41,6 +41,8 @@ The runner independently requires `x-mcp-test: 1` and a read classification. It 
 
 Each job reports actual lane counts, Worker requests, probes and fallback even on failure. `E2E_WORKER_BUDGET` overrides the table. The check fails **after** the suite so cleanup and coverage are not cut short; it is not a hard traffic cap. Counters do not include GitHub API calls made by the runner. Run `node --test worker/test/e2e-lane.test.mjs runner/test/e2e-read.test.mjs` offline.
 
+Worker routing counts separate protocol/auth checks, wrappers and App calls, Git, other restricted calls (including writes and identity overrides), pinned reads, the first eligible read, the configured sample, unavailable tunnel, read replays and Worker-only mode. Discovery reasons and the audit are counted separately from Worker calls. A matched tool error, including an expected GitHub refusal, still triggers fresh Worker discovery. If the private open confirms the same side origin and runner ID, the client can reuse a successful status check for less than 30 seconds from the original probe. This never caches policy or extends that deadline. Periodic checkpoints, changed identities, malformed replies, HTTP and transport failures still require a fresh probe when discovery succeeds.
+
 ### Conditional REST reads and March 2025 batches
 
 Run `node --test runner/test/{conditional,g6-load}.test.mjs worker/test/march-batch.test.mjs` offline. With a stable ETag, 20 authenticated reads of a 4,127-byte fixture still make 20 HTTP requests. One full response and 19 validated 304s replace 20 full responses. Modeled primary cost falls from 20 to 1; response body bytes fall from 82,540 to 4,127. This is not a reduction in secondary-limit traffic.

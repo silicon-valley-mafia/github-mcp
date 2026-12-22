@@ -32,10 +32,10 @@ export function harness(env,send,record,mask=()=>{},{
     fallback=true;
     current=null;
   }
-  async function discover(){
+  async function discover(reason,prior){
     try {
       if(!env.E2E_TUNNEL_KEY || !env.MCP_KEY || new URL(base).protocol!=='https:')return disable();
-      record('discovery');
+      record('discovery',undefined,reason);
       const reply=await send(base+'/health',{headers:{...auth,'x-e2e-discovery':'1'},
         // A private runner may need to start its separate read endpoint.
         signal:AbortSignal.timeout(40000),redirect:'error'});
@@ -50,6 +50,14 @@ export function harness(env,send,record,mask=()=>{},{
       // Edge registration can precede DNS propagation for a new side origin.
       // Retry only transient readiness failures, never auth or a run mismatch.
       const side=d.side===true;
+      // Only after a matching MCP error envelope on a working side connection.
+      // The Worker just rechecked Stop, policy and the run-bound private open.
+      // Never reuse discovery itself, or slide the original status deadline.
+      if(reason==='tool-error' && side && prior?.side && prior.run===d.run &&
+          prior.origin===d.origin && now()>=prior.verified && now()-prior.verified<30000){
+        current={...prior,used:0};
+        return;
+      }
       // Reuse a working lookup on the next policy checkpoint, never across
       // runner changes or a newly assigned side hostname.
       let direct=side && resolvedOrigin?.origin===d.origin && resolvedOrigin.run===d.run
@@ -81,7 +89,7 @@ export function harness(env,send,record,mask=()=>{},{
             try {body=await probe.json()} catch {note(label+status+' invalid reply');return disable()}
             if(String(body?.run_id)!==d.run){note(label+status+' wrong run');return disable()}
             note(label+status+' ready');
-            current={origin:d.origin,headers,used:0,send:direct};
+            current={origin:d.origin,headers,used:0,send:direct,run:d.run,side,verified:now()};
             resolvedOrigin=direct===send?undefined:{origin:d.origin,run:d.run,send:direct};
             return;
           }
@@ -94,41 +102,46 @@ export function harness(env,send,record,mask=()=>{},{
       }
     }catch{disable()}
   }
-  function refresh(){
+  function refresh(reason,prior){
+    const same=prior===current;
     current=null;
-    if(!fallback)pending??=discover().finally(()=>{pending=null});
+    if(!fallback)pending??=discover(reason,same?prior:null).finally(()=>{pending=null});
     return pending;
   }
   function eligible(body){
-    if(fallback || !['hybrid','tunnel'].includes(mode))return false;
+    if(!['hybrid','tunnel'].includes(mode))return 'worker-mode';
     let msg;
-    try{msg=JSON.parse(body)}catch{return false}
-    if(!e2eRead(msg))return false;
+    try{msg=JSON.parse(body)}catch{return 'protocol'}
+    if(msg?.method!=='tools/call')return 'protocol';
+    const tool=msg.params?.name;
+    if(['github','github_tools','github_call','full_app'].includes(tool))return 'wrapper';
+    if(typeof tool==='string' && tool.startsWith('git_'))return 'git';
+    if(!e2eRead(msg))return 'restricted';
     const {name,arguments:a={}}=msg.params;
     if(pinned.has(name) || (name==='read_file_any_size' && a.as!=='none') ||
        (name==='github_api' && !a.path?.startsWith(`/repos/${env.GITHUB_REPOSITORY_OWNER}/`)) ||
        (a.owner && a.owner!==env.GITHUB_REPOSITORY_OWNER) ||
-       /(?:\.github[\\/]workflows|e2e-guard-never-created|not-this-repo)/i.test(body))return false;
-    if(name==='gh_run' && (!['view','list','get'].includes(a.args?.[1]) || a.args.includes('--repo')))return false;
-    if(seen++===0)return false; // first eligible read always exercises the Worker
+       /(?:\.github[\\/]workflows|e2e-guard-never-created|not-this-repo)/i.test(body))return 'pinned';
+    if(name==='gh_run' && (!['view','list','get'].includes(a.args?.[1]) || a.args.includes('--repo')))return 'pinned';
+    if(seen++===0)return 'first'; // first eligible read always exercises the Worker
     if(mode==='tunnel')return msg;
-    if(names.has(name))return false;
+    if(names.has(name))return 'sample';
     if(Number.isNaN(ratio))return msg;
-    return ratio>=0 && ratio<=1 && Math.floor((seen-1)*ratio)===Math.floor((seen-2)*ratio) && msg;
+    return ratio>=0 && ratio<=1 && Math.floor((seen-1)*ratio)===Math.floor((seen-2)*ratio) ? msg : 'sample';
   }
   return async function route(url,init={}){
-    const worker=()=>{
-      if(String(url)===base || String(url).startsWith(base+'/'))record('worker');
+    const worker=reason=>{
+      if(String(url)===base || String(url).startsWith(base+'/'))record('worker',undefined,reason);
       return send(url,init);
     };
     if(String(url)!==base+'/mcp' || init.method!=='POST' ||
        new Headers(init.headers).get('authorization')!==auth.authorization ||
-       new Headers(init.headers).get('x-mcp-test')!=='1')return worker();
+       new Headers(init.headers).get('x-mcp-test')!=='1')return worker('protocol');
     const msg=eligible(init.body);
-    if(!msg)return worker();
+    if(typeof msg==='string')return worker(msg);
     // Reserve synchronously after each await, including concurrent batches.
-    while(!fallback && (!current || current.used>=50))await refresh();
-    if(fallback)return worker();
+    while(!fallback && (!current || current.used>=50))await refresh(current?'checkpoint':'initial');
+    if(fallback)return worker('unavailable');
     const target=current;
     target.used++;
     record('tunnel',msg.params.name);
@@ -141,18 +154,18 @@ export function harness(env,send,record,mask=()=>{},{
         const reply=pickMessage(await res.clone().text(),res.headers.get('content-type'),msg.id);
         if(reply && !reply.error && !reply.result?.isError)return res;
         // A tool-level refusal may itself be the expected test result.
-        await refresh();
+        await refresh(reply?'tool-error':'invalid-reply',target);
         if(!fallback && reply)return res;
       }else{
-        await refresh();
+        await refresh('http-error');
         if([401,403,429,523,530].includes(res.status) || res.status>=500 || res.status<400)disable();
       }
     }catch{
-      await refresh();
+      await refresh('transport-error');
       disable();
     }
     try{await res?.body?.cancel()}catch{}
-    return worker(); // only a classified read can reach this retry
+    return worker('replay'); // only a classified read can reach this retry
   };
 }
 
@@ -180,6 +193,10 @@ export function totals(lines,limit){
   const worker=count('worker'),tunnel=lines.filter(x=>x.startsWith('tunnel:')).length;
   const requests=worker+count('discovery')+count('audit');
   const over=!Number.isSafeInteger(limit)||limit<0||requests>limit;
+  const counts=keys=>keys.map(k=>`${k}=${count('reason:'+k)}`).join(', ');
+  const reasons=lines.some(k=>k.startsWith('reason:')) ?
+    `\nWorker routing: ${counts(['protocol','wrapper','git','restricted','pinned','first','sample','unavailable','replay','worker-mode'])}.`+
+    `\nDiscovery: ${counts(['initial','checkpoint','tool-error','invalid-reply','http-error','transport-error'])}; audit=${count('audit')}.` : '';
   return {over,text:`E2E calls: Worker ${worker}, tunnel ${tunnel}; Worker requests ${requests} (budget ${limit}); tunnel probes ${count('probe')}.`+
-    (count('fallback')?' Tunnel unavailable: Worker fallback.':'')+(over?' Worker budget exceeded.':'')};
+    (count('fallback')?' Tunnel unavailable: Worker fallback.':'')+(over?' Worker budget exceeded.':'')+reasons};
 }
