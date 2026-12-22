@@ -1,23 +1,19 @@
 {
   "base": "5aa640e0f216ddcaf708a3bfddf2581f3b7cb012",
-  "calibration": "Linux Node 24.23.0, upper envelope of 10 thread and 3 process CPU runs including concurrent suites. Columns: nearest-rank p50, p95, max. CPU +25%, elapsed/wait +15%, rounded up. Shared ops can move between poll leaders: gate total counts tightly, not leader selection.",
+  "calibration": "Hosted ubuntu-latest Node 20 job 157411553620, line 3996. Nearest-rank p50, p95, max for initial attempts. Timing is diagnostic except for gross regressions. Storage gates remain strict.",
+  "multipliers": {"cpuUs":5,"queueMs":3,"elapsedMs":3},
   "measured": {
-    "cpuUs": [163, 1389, 11200],
-    "processCpuUs": [353, 1434, 13303],
-    "kvReads": [0, 1, 6],
+    "cpuUs": [797, 2813, 16358],
+    "kvReads": [0, 1, 3],
     "kvWrites": [0, 0, 1],
-    "doRequests": [0, 0, 6],
-    "queueMs": [445, 891, 942],
-    "elapsedMs": [1520, 1979, 2031]
+    "doRequests": [0, 1, 5],
+    "queueMs": [451, 905, 954],
+    "elapsedMs": [1612, 2082, 2133]
   },
   "limits": {
-    "cpuUs": [205, 1750, 14000],
     "kvReads": [0, 1, 15],
     "kvWrites": [0, 0, 1],
-    "doRequests": [0, 1, 16],
-    "queueMs": [515, 1030, 1090],
-    "elapsedMs": [1750, 2280, 2340]
+    "doRequests": [0, 1, 16]
   },
-  "processCpuUs": [445, 1800, 16700],
   "totals": {"kvReads":15,"kvWrites":1,"doRequests":16}
 }

@@ -58,7 +58,7 @@ export function publish(report) {
   const markdown=[
     '### G6 — 200 cold calls through the Worker and runner queue',
     '',
-    `${counts.polls} polls before registration · ${counts.dispatches} dispatch · peak waiting ${counts.peakWaiting} · ${counts.completed} completed · ${counts.refused} retryable refusals · **${counts.lost} lost / ${counts.duplicated} duplicated**`,
+    `${counts.polls} polls before registration · ${counts.dispatches} dispatch · peak waiting ${counts.peakWaiting} · ${counts.completed} initial completions · ${counts.refused} retryable refusals · ${counts.retryCompleted}/${counts.retried} retries completed after drain · **${counts.finalCompleted}/200 completed, ${counts.lost} lost / ${counts.duplicated} duplicated**`,
     '',
     `Node CPU proxy: ${report.cpuSource} deltas in request-owned synchronous slices, not Cloudflare CPU. Shared storage work is charged to its initiating call. Queue wait excludes wake and service; refusals measure time to rejection. Nearest-rank percentiles across all 200 calls. CPU in µs; elapsed and queue waits in ms. A zero CPU delta can reflect clock granularity.`,
     '',
@@ -66,7 +66,7 @@ export function publish(report) {
     '|---|---:|---:|---:|---|',
     ...Object.entries(summary).map(([field,s])=>`| ${field} | ${s.p50} | ${s.p95} | ${s.max} | ${limits[field].join(' / ')} |`),
     '',
-    `Totals: ${summary.kvReads.total} KV reads, ${summary.kvWrites.total} KV writes, ${summary.doRequests.total} DO requests. Timing gate: ${report.timingGate?'enabled':'report only (non-Linux)'}.`,
+    `Totals including retries: ${report.totals.kvReads} KV reads, ${report.totals.kvWrites} KV writes, ${report.totals.doRequests} DO requests. Percentiles cover the initial burst only. Timing is diagnostic except above 5× hosted CPU or 3× hosted wall time (Ubuntu Node 20, job 157411553620).`,
     '',
     violations.length?`**Budget/accounting failures:** ${violations.join('; ')}`:'**Budget and execution checks passed.**',
     '',

@@ -91,9 +91,11 @@ function retry(response,msg,code) {
 
 test('G6: one cold 200-call burst, late registration, deep queue and exact outcomes',{timeout:45000},async t=>{
   const f=await fixture(t,{cold:true});
-  const rows=Array.from({length:N},(_,id)=>({id,cpuUs:0,slices:0,kvReads:0,kvWrites:0,doRequests:0,
-    queueMs:null,elapsedMs:null,forwarded:0,executions:0,outcome:'missing'}));
-  const requests=rows.map(r=>request(JSON.stringify(call(r.id))));
+  const attempt=id=>({id,cpuUs:0,slices:0,kvReads:0,kvWrites:0,doRequests:0,
+    queueMs:null,elapsedMs:null,forwarded:0,executions:0,outcome:'missing'});
+  const rows=Array.from({length:N},(_,id)=>attempt(id));
+  const current=rows.slice(), retries=[];
+  const bodies=rows.map(r=>JSON.stringify(call(r.id)));
   const q=makeQueue(queueConfig({QUEUE:'on',QUEUE_CONCURRENCY:String(SLOTS),
     QUEUE_MAX_PENDING:String(WAITING),QUEUE_SHARE_MAX:'100'}));
   // Hold the first wave until all callers have reached admission. This
@@ -101,14 +103,14 @@ test('G6: one cold 200-call burst, late registration, deep queue and exact outco
   let release;
   const gate=new Promise(resolve=>{release=resolve});
   f.route(async init=>{
-    const row=rows[JSON.parse(init.body).id];
+    const row=current[JSON.parse(init.body).id];
     row.forwarded++;
     let response;
     const handle=withQueue(async(req,res)=>{
       const parts=[];
       for await(const part of req)parts.push(part);
       const msg=JSON.parse(Buffer.concat(parts));
-      rows[msg.id].executions++;
+      current[msg.id].executions++;
       await gate;
       await delay(SERVICE_MS);
       res.writeHead(200,{'content-type':'application/json'});
@@ -126,14 +128,16 @@ test('G6: one cold 200-call burst, late registration, deep queue and exact outco
     return response;
   });
   async function invoke(row) {
+    const req=request(bodies[row.id]);
     const start=performance.now();
-    const res=await f.cpu.worker(row,()=>f.send(requests[row.id]));
+    const res=await f.cpu.worker(row,()=>f.send(req));
     row.elapsedMs=ms(start);
     const msg=await res.json();
     if(res.status!==200 || msg.id!==row.id || msg.error)return;
     if(retry(res,msg,'QUEUE_FULL'))row.outcome='QUEUE_FULL';
     else if(!msg.result?.isError && msg.result?.content?.[0]?.text===`done:${row.id}`)row.outcome='completed';
   }
+  let first;
   f.cpu.enable();
   try {
     const calls=Promise.allSettled(rows.map(invoke));
@@ -146,36 +150,54 @@ test('G6: one cold 200-call burst, late registration, deep queue and exact outco
     release();
     await calls;
     await f.drain();
+    first={...f.counts,...q.stats()};
+    // Keep the initial distribution intact. Only retry verified refusals
+    // after the original queue has drained, with a fresh body and the same ID.
+    if(!first.waiting && !first.running){
+      for(const row of rows)if(row.outcome==='QUEUE_FULL' && row.executions===0){
+        current[row.id]=attempt(row.id);
+        retries.push(current[row.id]);
+      }
+      await Promise.allSettled(retries.map(invoke));
+      await f.drain();
+    }
   } finally {release();f.cpu.disable()}
-  const stats=q.stats(),counts={...f.counts,peakWaiting:stats.max_waiting,
+  const stats=q.stats(),counts={...f.counts,peakWaiting:first.max_waiting,
     completed:rows.filter(r=>r.outcome==='completed').length,
     refused:rows.filter(r=>r.outcome==='QUEUE_FULL').length,
-    lost:rows.filter(r=>r.outcome==='missing'||(r.outcome==='completed' && !r.executions)).length,
-    duplicated:rows.filter(r=>r.executions>1 || r.forwarded>1).length};
+    retried:retries.length,retryCompleted:retries.filter(r=>r.outcome==='completed').length,
+    finalCompleted:current.filter(r=>r.outcome==='completed').length,
+    lost:current.filter(r=>r.outcome!=='completed' || !r.executions).length,
+    duplicated:rows.filter(r=>{
+      const last=current[r.id];
+      return r.executions+(last===r?0:last.executions)>1 || r.forwarded>1 || last.forwarded>1;
+    }).length};
   const summary=aggregate(rows),limits={...budget.limits},violations=[];
-  if(f.cpu.source==='process.cpuUsage')limits.cpuUs=budget.processCpuUs;
-  // The deploy.yml test job runs on Ubuntu. Timer quantum and CPU accounting
-  // differ across the additional macOS/Windows local-mode matrix jobs.
-  const timingGate=process.platform==='linux';
+  for(const [field,factor] of Object.entries(budget.multipliers))
+    limits[field]=budget.measured[field].map(value=>factor*value);
   for(const [field,values] of Object.entries(summary)){
-    if(!timingGate && !(field in f.ops))continue;
     for(const [i,p] of ['p50','p95','max'].entries())
       if(values[p]>limits[field][i])violations.push(`${field}.${p} ${values[p]} > ${limits[field][i]}`);
   }
   for(const [k,v] of Object.entries(f.ops)){
-    if(v!==summary[k].total || v>budget.totals[k])violations.push(`${k} total ${v}, attributed ${summary[k].total}, limit ${budget.totals[k]}`);
+    const attributed=summary[k].total+retries.reduce((sum,r)=>sum+r[k],0);
+    if(v!==attributed || v>budget.totals[k])violations.push(`${k} total ${v}, attributed ${attributed}, limit ${budget.totals[k]}`);
   }
-  if(counts.lost || counts.duplicated || counts.forwarded!==N || counts.completed!==SLOTS+WAITING ||
-     counts.refused!==N-SLOTS-WAITING || stats.finished!==counts.completed || stats.refused_full!==counts.refused ||
-     stats.waiting || stats.running || counts.peakWaiting!==WAITING || counts.dispatches!==1 || counts.polls!==POLLS ||
-     summary.cpuUs.total<=0 || rows.some(r=>r.forwarded!==1 || r.executions!==Number(r.outcome==='completed') ||
-       r.queueMs===null || r.slices<2 || r.cpuUs<0))
+  if(counts.lost || counts.duplicated || first.forwarded!==200 || counts.completed!==185 ||
+     counts.refused!==15 || first.finished!==185 || first.refused_full!==15 || first.waiting || first.running ||
+     counts.retried!==15 || counts.retryCompleted!==15 || counts.finalCompleted!==200 || counts.forwarded!==215 ||
+     stats.finished!==200 || stats.refused_full!==15 || stats.waiting || stats.running ||
+     counts.peakWaiting!==180 || counts.dispatches!==1 || counts.polls!==12 ||
+     [...rows,...retries].some(r=>r.forwarded!==1 || r.executions!==Number(r.outcome==='completed') ||
+       r.queueMs===null || r.slices<2 || !Number.isFinite(r.cpuUs) || r.cpuUs<0))
     violations.push('execution, measurement or cold-start invariant failed');
-  publish({schema:1,baseline:budget.base,cpuSource:f.cpu.source,node:process.version,
+  publish({schema:2,baseline:budget.base,cpuSource:f.cpu.source,node:process.version,
     scenario:{calls:N,pollMs:POLL_MS,slots:SLOTS,serviceMs:SERVICE_MS,maxPending:WAITING},
-    counts,summary,limits,totalLimits:budget.totals,timingGate,violations,rows});
+    counts,summary,limits,totals:f.ops,totalLimits:budget.totals,violations,rows,retries});
   assert.equal(counts.lost,0);
   assert.equal(counts.duplicated,0);
+  assert.equal(counts.retryCompleted,15);
+  assert.ok(current.every(row=>row.outcome==='completed' && row.executions===1));
   assert.deepEqual(violations,[]);
 });
 
