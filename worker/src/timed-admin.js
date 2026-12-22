@@ -33,7 +33,7 @@ export const TIMED_CODES = Object.freeze([
   "bad_date", "bad_duration", "bad_gate", "bad_gate_ids", "bad_grant_id", "bad_id", "bad_json", "bad_limit", "bad_observation", "bad_patch", "bad_receipt", "bad_record", "bad_release", "bad_repo",
   "bad_repos", "bad_request", "bad_reset", "bad_revision", "bad_risk", "bad_seed_receipt", "bad_sync", "bad_type", "classic_unreadable", "connection_expired", "corrupt_state", "credentials",
   "current_tier_required", "default_tier", "disabled", "duplicate_field", "duplicate_repo", "empty_patch", "enable_row", "ended", "feature_disabled", "feature_integrity", "feature_off",
-  "fence_incomplete", "global_switch", "grant_index", "invalid_field", "mirror_integrity", "no_deadline", "no_gate", "no_grant", "no_row", "no_state", "not_a_raise", "not_active", "not_allowed",
+  "fence_incomplete", "global_switch", "grant_index", "invalid_field", "mirror_integrity", "no_deadline", "no_gate", "no_grant", "no_identity", "no_row", "no_state", "not_a_raise", "not_active", "not_allowed",
   "not_due", "not_owned", "not_permission", "not_restricted", "not_seeded", "not_started", "not_stopped", "other", "over_ceiling", "read_error", "receipt_mismatch", "reconcile_pending",
   "refusal_integrity", "request_expired", "request_id_required", "request_id_reused", "row_disabled", "row_expired", "rpc_failed", "seed_integrity", "seed_rejected", "stale", "stale_generation",
   "stale_grant", "stale_policy", "stale_row", "stale_stop", "stopped", "storage_error", "sync_generation", "terms_mismatch", "throws", "token_conflict", "too_many_grants", "too_many_rows",
@@ -170,7 +170,9 @@ export async function timedPreview(env, body, now = Date.now()) {
   if (a.fail) return J({ ...base, model: { available: false, reason: "unavailable", detail: a.fail }, comparison: { comparable: false, same: null, differences: [] }, error: "shadow unavailable" }, 503);
   const r = a.r;
   if (r.ok !== true || r.available !== true || !isObj(r.row) || !isObj(r.decision)) {
-    return J({ ...base, model: { available: false, reason: code(r.reason, "unavailable"), ...(r.detail !== undefined ? { detail: code(r.detail) } : {}) }, comparison: { comparable: false, same: null, differences: [] } });
+    return J({ ...base, model: { available: false, reason: code(r.reason, "unavailable"), ...(r.detail !== undefined ? { detail: code(r.detail) } : {}) },
+      ...(r.detail === "no_identity" ? { error: "The connection ID is missing or invalid." } : {}),
+      comparison: { comparable: false, same: null, differences: [] } });
   }
   const g = isObj(r.grant) ? r.grant : null;
   const model = {

@@ -1,5 +1,7 @@
 import { PolicyBookCore, PART_BYTES } from './policy-book.js';
 
+const PREPARING_MS = 60_000;
+
 // A single private RPC queue covers the asynchronous KV boundary as well as
 // SQLite. A failed operation does not poison the next request. The outbox is
 // a pointer to the current durable head, never a second copy of policy text.
@@ -85,7 +87,17 @@ export class PolicyPublisher {
     return result;
   }
   #stop() {
-    return this.#sql.exec('SELECT stamp FROM policy_stop_guard WHERE id=1').toArray()[0]?.stamp;
+    const stamp=this.#sql.exec('SELECT stamp FROM policy_stop_guard WHERE id=1').toArray()[0]?.stamp;
+    // Give an old, undated intent one bounded lease on first observation.
+    if (stamp==='preparing') { this.#prepareStop(); return stamp; }
+    const lease=/^preparing:(\d+)$/.exec(stamp);
+    if (!lease) return stamp;
+    // Ignore expired intent without deleting anything. A completed Stop has
+    // an ISO stamp, never a lease, and survives any previous deadline.
+    return Date.now()<Number(lease[1]) ? 'preparing' : undefined;
+  }
+  #prepareStop() {
+    this.#sql.exec('INSERT OR REPLACE INTO policy_stop_guard VALUES (1,?)','preparing:'+(Date.now()+PREPARING_MS));
   }
   #clearStop() { this.#sql.exec('DELETE FROM policy_stop_guard'); }
   markStop(stamp) {
@@ -368,8 +380,9 @@ export class PolicyPublisher {
   writerRead(stop=false) {
     // Install intent before joining the queue. Do not mask a previous fallback
     // awaiting adoption. The Stop write replaces this intent with its stamp.
-    if (stop && this.#state().mode==='book' && !this.#stop()) {
-      this.#sql.exec("INSERT INTO policy_stop_guard VALUES (1,'preparing')");
+    if (stop && this.#state().mode==='book') {
+      const marker=this.#stop();
+      if (!marker || marker==='preparing') this.#prepareStop();
     }
     return this.#run(async()=>{
       const state = this.#state();

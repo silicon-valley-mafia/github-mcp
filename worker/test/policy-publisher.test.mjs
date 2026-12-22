@@ -10,6 +10,33 @@ async function fixture(t) {
   const p=publisher(t,kv),seed=await p.book.seed(kv.value);
   return {...p,kv,writes,seed,activate:async()=>assert.equal((await p.book.setMode('book',seed.digest)).ok,true)};
 }
+test('F2 abandoned Stop blocks at 59999 ms and permits a save at 60000 ms across restart',bookOptions,async t=>{
+  const {book,activate,seed,reopen,writes}=await fixture(t);await activate();
+  let now=1800000000000;
+  t.mock.method(Date,'now',()=>now);
+  await book.writerRead(true);
+  now+=59999;
+  const next=reopen();
+  assert.equal((await next.commit(seed.digest,doc(1),'app')).code,'fenced');
+  assert.deepEqual(writes,[]);
+  now++;
+  assert.equal((await next.commit(seed.digest,doc(2),'app')).published,true);
+  assert.deepEqual(writes,[doc(2)]);
+});
+
+test('F2 completed Stop stamp outlives the preparation lease and fences retry and save',bookOptions,async t=>{
+  const {book,activate,seed,reopen,writes}=await fixture(t);await activate();
+  let now=1800000000000;
+  t.mock.method(Date,'now',()=>now);
+  await book.writerRead(true);
+  assert.equal(await book.markStop(new Date(now).toISOString()),true);
+  now+=120000;
+  const next=reopen();
+  assert.equal((await next.retry()).fenced,true);
+  assert.equal((await next.commit(seed.digest,doc(1),'app')).code,'fenced');
+  assert.deepEqual(writes,[]);
+});
+
 test('S5e-05 Stop between live read and publication wins even when the read returns old bytes',bookOptions,async t=>{
   const {book,activate,seed,kv,writes,reopen}=await fixture(t);await activate();
   const at='2026-12-22T00:00:00Z';
