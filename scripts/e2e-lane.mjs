@@ -18,13 +18,14 @@ function transportReason(error){
 }
 
 export function harness(env,send,record,mask=()=>{},{
-  note=()=>{},now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
+  sideDns,note=()=>{},now=Date.now,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))
 }={}){
   const base=String(env.WORKER_URL||'').replace(/\/+$/,'');
   const mode=env.E2E_LANE || 'hybrid';
   const sample=env.E2E_WORKER_SAMPLE?.trim() || '0.1';
   const ratio=Number(sample), names=new Set(sample.split(/[,\s]+/));
   const auth=credentials(env);
+  let resolvedOrigin;
   let seen=0,current,pending,fallback=false;
   function disable(){
     if(!fallback)record('fallback');
@@ -49,18 +50,30 @@ export function harness(env,send,record,mask=()=>{},{
       // Edge registration can precede DNS propagation for a new side origin.
       // Retry only transient readiness failures, never auth or a run mismatch.
       const side=d.side===true;
+      // Reuse a working lookup on the next policy checkpoint, never across
+      // runner changes or a newly assigned side hostname.
+      let direct=side && resolvedOrigin?.origin===d.origin && resolvedOrigin.run===d.run
+        ? resolvedOrigin.send : send;
       const deadline=now()+30000;
       const delays=[1000,2000,4000,5000,5000,5000,5000];
       for(let attempt=0;;attempt++){
         const remaining=deadline-now();
         if(remaining<=0)return disable();
-        const label=`${side?'side':'primary'} run ${d.run} probe ${attempt+1}: `;
+        const label=`${side?'side':'primary'} run ${d.run} probe ${attempt+1}: ${direct===send?'':'DoH '}`;
         record('probe');
         let probe;
         try {
-          probe=await send(d.origin+'/status',{headers,redirect:'error',
+          probe=await direct(d.origin+'/status',{headers,redirect:'error',
             signal:AbortSignal.timeout(Math.min(8000,remaining))});
-        } catch(error) { note(label+transportReason(error)); }
+        } catch(error) {
+          const reason=transportReason(error);
+          note(label+reason);
+          if(side && sideDns && reason==='DNS'){
+            // A resolver can itself have a negative cache. Keep the system
+            // path available if the alternate lookup also fails.
+            direct=direct===send?sideDns(d.origin):send;
+          }
+        }
         if(probe){
           const status=`HTTP ${probe.status}`;
           if(probe.ok){
@@ -68,7 +81,8 @@ export function harness(env,send,record,mask=()=>{},{
             try {body=await probe.json()} catch {note(label+status+' invalid reply');return disable()}
             if(String(body?.run_id)!==d.run){note(label+status+' wrong run');return disable()}
             note(label+status+' ready');
-            current={origin:d.origin,headers,used:0};
+            current={origin:d.origin,headers,used:0,send:direct};
+            resolvedOrigin=direct===send?undefined:{origin:d.origin,run:d.run,send:direct};
             return;
           }
           note(label+status);
@@ -120,7 +134,7 @@ export function harness(env,send,record,mask=()=>{},{
     record('tunnel',msg.params.name);
     let res;
     try{
-      res=await send(target.origin+'/mcp',{method:'POST',headers:new Headers({...target.headers,
+      res=await target.send(target.origin+'/mcp',{method:'POST',headers:new Headers({...target.headers,
         'content-type':'application/json',accept:'application/json, text/event-stream',
         'mcp-protocol-version':'2025-06-18'}),body:init.body,signal:init.signal,redirect:'manual'});
       if(res.ok){
