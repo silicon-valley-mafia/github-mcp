@@ -22,9 +22,10 @@ function launch(port, spawnProcess) {
 export function createSideTunnel(next, config, {listen = createServer, spawnProcess = spawn, clock = globalThis} = {}) {
   const {key, runnerKey, runId, keyOk} = config;
   const expected = digest(key || '');
-  const ingress = withE2eReads(next, {...config, exclusive: true});
   let session, stopped = false;
-  let stoppedAt = 0;
+  let stoppedAt = -Infinity, blocked = false;
+  const gate = {...config, blocked:()=>stopped || blocked};
+  const ingress = withE2eReads(next, {...gate, exclusive: true});
 
   function resetIdle(s) {
     if (session !== s) return;
@@ -51,6 +52,7 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
     s.timer = clock.setTimeout(end, 30000);
     try {
       s.server = listen(async (req, res) => {
+        if (blocked) return res.writeHead(403).end();
         if (session !== s || !s.origin) return res.writeHead(503).end();
         res.once('finish', () => {
           if (res.statusCode >= 200 && res.statusCode < 300) resetIdle(s);
@@ -58,6 +60,9 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
         try { await ingress(req, res); }
         catch { res.destroy(); }
       });
+      s.server.maxConnections = 32;
+      s.server.headersTimeout = 10000;
+      s.server.requestTimeout = 30000;
       s.server.on('error', end);
       s.server.listen(0, '127.0.0.1', () => {
         if (session !== s) return s.server.close();
@@ -89,6 +94,7 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
   }
 
   return {
+    primary: withE2eReads(next,gate),
     async control(req, res) {
       const supplied = req.headers['x-e2e-tunnel-key'];
       const reply = (code, data = {}) => {
@@ -100,18 +106,25 @@ export function createSideTunnel(next, config, {listen = createServer, spawnProc
       if (req.url === '/e2e/close') {
         const at = Date.parse(req.headers['x-e2e-stop']);
         if (!Number.isFinite(at)) return reply(400);
-        stoppedAt = Math.max(stoppedAt, at);
+        stoppedAt = Math.max(stoppedAt, Math.min(at, Date.now()+60000));
+        blocked = true;
         close(session);
         return reply(200);
       }
       // A stale discovery in flight before Stop cannot reopen the listener.
-      if (stoppedAt && !(Date.parse(req.headers['x-e2e-policy']) > stoppedAt)) return reply(403);
+      if (Number.isFinite(stoppedAt) && !(Date.parse(req.headers['x-e2e-policy']) > stoppedAt)) return reply(403);
       if (stopped || req.url !== '/e2e/open' || !key || key === runnerKey ||
           typeof supplied !== 'string' || !timingSafeEqual(expected, digest(supplied)) ||
           req.headers['x-mcp-test'] !== '1' || !/^\d{1,20}$/.test(runId) ||
           req.headers['x-e2e-run'] !== runId) return reply(403);
+      // Quick already has a public listener. Never launch another connector.
+      if (req.headers['x-e2e-primary']==='1') {
+        blocked=false;
+        return reply(200,{run:runId,primary:true});
+      }
       const origin = await open();
       if (!origin || origin !== session?.origin) return reply(503);
+      blocked=false;
       reply(200, {origin, run:runId});
     },
     stop() { stopped = true; close(session); }

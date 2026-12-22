@@ -28,8 +28,13 @@ function fixture(){
   const send=(path,init)=>worker.fetch(new Request(config.WORKER_URL+path,init),env,{waitUntil(){}});
   return {env,store,send};
 }
-test('ordinary health never discovers; require both credentials and unrestricted Actions runner',async()=>{
+test('ordinary health never discovers; require both credentials and unrestricted Actions runner',async t=>{
   const {env,store,send}=fixture();
+  const opens=[];
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    opens.push([url,init.method,init.redirect,init.headers['x-e2e-primary'],init.headers['x-e2e-run']]);
+    return Response.json({primary:true,run:'42'});
+  });
   const headers={...auth,'x-e2e-tunnel-key':env.E2E_TUNNEL_KEY,'x-e2e-discovery':'1'};
   const check=async h=>(await send('/health',{headers:h})).json();
   for(const field of ['authorization','x-e2e-tunnel-key','x-e2e-discovery','x-mcp-test']){
@@ -52,6 +57,7 @@ test('ordinary health never discovers; require both credentials and unrestricted
   const restricted=fixture();
   restricted.store.set('profiles',{seeded:true,connections:{[await keyId(env.MCP_KEY)]:{tier:'read-only'}}});
   assert.equal((await (await restricted.send('/health',{headers})).json()).available,false);
+  assert.deepEqual(opens,[[origin+'/e2e/open','POST','manual','1','42']]);
 });
 test('VPC discovery opens a side endpoint through the correct binding; client masks and uses only that endpoint',async()=>{
   const {env,store,send}=fixture();
@@ -145,6 +151,21 @@ function simulate(options={}){
   },(label,name)=>log.push(name?`${label}:${name}`:label),s=>masks.push(s));
   return {log,calls,masks,call:(name,args)=>route(config.WORKER_URL+'/mcp',params(name,args))};
 }
+test('DoH accepts 64 KiB and cancels an oversized streamed reply before parsing',async()=>{
+  for(const n of [65536,65537]){
+    let cancelled=false;
+    const reply=new Response(new ReadableStream({
+      start(c){
+        c.enqueue(Buffer.from('{"Status":0}'.padEnd(65536)));
+        if(n===65536)c.close();else c.enqueue(Buffer.from(' '));
+      },cancel(){cancelled=true}
+    }));
+    const direct=sideDns(async()=>reply,()=>assert.fail('no addresses'))(origin);
+    await assert.rejects(direct(origin+'/status',{}),n===65536?/No public answer/:/too large/);
+    assert.equal(cancelled,n>65536);
+  }
+});
+
 test('side DNS failure: DoH resolves only the masked name, then status and reads use verified HTTPS',async()=>{
   const paths=[],queries=[],notes=[],masks=[],ledger=[];
   const host=new URL(origin).hostname;

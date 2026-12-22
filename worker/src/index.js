@@ -1843,15 +1843,33 @@ async function runnerSaverOn(env, source) {
 // private bindings directly without waking a runner or trusting cached KV.
 async function closeE2e(env, at) {
   if (!env.RUNNER_KEY) return;
-  await Promise.all(['','h'].map(async slot=>{
-    if (!(slot ? env.RUNNER_VPC_H : env.RUNNER_VPC)) return;
+  await Promise.all(['','h','quick'].map(async slot=>{
     try {
-      const r=await runnerFetch(env,{transport:'vpc',slot},'/e2e/close',{
+      let runner={transport:'vpc',slot};
+      if(slot==='quick'){
+        runner=await bounded(env.STATE.get('runner','json'),2000);
+        if(!runner || runner.transport==='vpc' || !TUNNEL_RE.test(runner.url))return;
+      }else if (!(slot ? env.RUNNER_VPC_H : env.RUNNER_VPC)) return;
+      const r=await runnerFetch(env,runner,'/e2e/close',{
         method:'POST',redirect:'manual',signal:AbortSignal.timeout(2000),
         headers:{'x-runner-key':env.RUNNER_KEY,'x-e2e-stop':at}});
       await r.body?.cancel();
     } catch { /* an empty handover slot is normal; never undo Stop */ }
   }));
+}
+
+function restrictedE2e(p){
+  return !p || !p.enabled || p.tier!=='full' || p.expires_at || p.calls_per_minute ||
+    p.token_choice!=='auto' || p.token_access!=='default' ||
+    ['allow_tools','deny_tools','repos','write_branches','deny_paths','api_rules'].some(k=>p[k].length);
+}
+async function checkE2eSave(env,data,ids){
+  if(!env.E2E_TUNNEL_KEY)return;
+  const changed=new Set(ids);
+  for(const key of clientKeys(env)){
+    const id=await keyId(key);
+    if(changed.has(id) && restrictedE2e(profileFor(data,id,env)))return closeE2e(env,data.updated_at);
+  }
 }
 
 async function handleHealth(request, env, ctx) {
@@ -1890,28 +1908,25 @@ async function handleHealth(request, env, ctx) {
     if(data.paused)return json({available:false});
     const p=data.seeded?profileFor(data,await keyId(key),env):
       (await connectionProfile(env,key))?.profile;
-    if (!p || !p.enabled || p.tier!=='full' || p.expires_at || p.calls_per_minute ||
-        p.token_choice!=='auto' || p.token_access!=='default' ||
-        ['allow_tools','deny_tools','repos','write_branches','deny_paths','api_rules'].some(k=>p[k].length))
-      return json({available:false});
+    if (restrictedE2e(p))return json({available:false});
     const runner=await getRunner(env,true);
     if (!runner || !/^\d{1,20}$/.test(runner.run_id)) return json({available:false});
-    if (runner.transport==='vpc') {
-      // Private control request only. Never persist the side origin or replace
-      // the registered VPC transport; an older runner simply means fallback.
+    const quick=runner.transport!=='vpc';
+    if(quick && !TUNNEL_RE.test(runner.url))return json({available:false});
+    {
       try {
         const run=String(runner.run_id);
         const r=await runnerFetch(env,runner,'/e2e/open',{method:'POST',redirect:'manual',
-          signal:AbortSignal.timeout(35000),headers:{'x-runner-key':env.RUNNER_KEY,
+          signal:AbortSignal.timeout(35000),headers:{'x-runner-key':env.RUNNER_KEY,...(quick?{'x-e2e-primary':'1'}:{}),
             'x-e2e-tunnel-key':secret,'x-e2e-run':run,'x-mcp-test':'1','x-e2e-policy':data.updated_at || ''}});
         const side=r.ok && await r.json();
+        if(quick)return json(side?.primary===true && side.run===run
+          ? {available:true,origin:runner.url,run} : {available:false});
         if (side?.run===run && typeof side.origin==='string' && TUNNEL_RE.test(side.origin))
           return json({available:true,origin:side.origin,run,side:true});
       } catch { /* discovery failure must not disturb production serving */ }
       return json({available:false});
     }
-    if (!TUNNEL_RE.test(runner.url)) return json({available:false});
-    return json({available:true,origin:runner.url,run:String(runner.run_id)});
   }
   // run.sh only needs its own fresh registration and the saver hint. Do
   // not warm the routing memo here or repair missing records on a poll.
@@ -2292,7 +2307,7 @@ export default {
       }
       if (path === "/admin" || path.startsWith("/admin/")) {
         const menv = mirrorScope(env); // 3d: per-request env owning the mirror queue (= env itself when the mirror is off)
-        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, closeE2e, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
+        const res = await handleAdmin(request, menv, path, { safeEqual, clientKeys, runnerKeyOk, closeE2e, checkE2eSave, onSettings: doc => _primeSettings(doc,rawEnv.STATE), health: healthDetail, runnerLive, storageCall, runnerUsage, runnerFullApp, wake: (e) => wake(e), version: VERSION });
         flushMirror(menv, ctx); // 3d: after the classic answer and outside every lock; handed to waitUntil, never awaited
         try { ctx.waitUntil(eventsIdle()); } catch {} // the event outbox write of this save finishes after the answer
         return res;

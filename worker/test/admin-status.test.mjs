@@ -176,6 +176,29 @@ test("hand-over: GitHub refusing the start is reported (no rate-limit mark)", as
   assert.equal((await call(env, "/admin/api/handover", { body: { confirm: "handover" }, cookie })).r.status, 200, "a failed start does not block the next try");
 });
 
+test('Quick runner receives Stop and every restricting client profile save',async t=>{
+  const env=setup(),cookie=await loggedIn(env),seen=[],id=await keyId(KEY);
+  env.E2E_TUNNEL_KEY='fixture-e2e';
+  const url='https://fixture-only.trycloudflare.com';
+  reg(env,{url});
+  t.mock.method(globalThis,'fetch',async(target,init)=>{
+    seen.push([target,init.method,init.redirect,init.headers['x-runner-key']===RUNNER_KEY,
+      init.headers['x-e2e-stop']===JSON.parse(env.STATE.m.get('profiles')).updated_at]);
+    return new Response(null,{status:204});
+  });
+  const save=async profile=>assert.equal((await call(env,'/admin/api/connection',
+    {cookie,body:{id,profile:{tier:'full',...profile}}})).r.status,200);
+  for(const change of [{enabled:false},{repos:['o/r']},{expires_at:'2030-01-01T00:00:00Z'}]){
+    const before=seen.length;
+    await save({});
+    assert.equal(seen.length,before);
+    await save(change);
+    assert.equal(seen.length,before+1);
+  }
+  assert.equal((await call(env,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}})).r.status,200);
+  assert.deepEqual(seen,Array(4).fill([url+'/e2e/close','POST','manual',true,true]));
+});
+
 test('confirmed emergency Stop closes both private side slots even during handover',async()=>{
   const env=setup(),cookie=await loggedIn(env),seen=[];
   const binding=slot=>({async fetch(url,init){
