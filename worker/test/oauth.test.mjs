@@ -608,7 +608,7 @@ test("OAUTH runtime setting: on / off / empty accepted, anything else refused; h
   assert.equal((await applySettings(env, { OAUTH: "" }, "test")).applied.OAUTH, "");
   assert.match((await applySettings(env, { OAUTH: "maybe" }, "test")).error, /OAUTH/);
   const on = setup();
-  const h = await (await call(on.env, on.ctx, "/health", { headers: { authorization: `Bearer ${MCP_KEY}` } })).json();
+  const h = await (await call(on.env, on.ctx, "/health", { headers: { "x-runner-key": RUNNER_KEY } })).json();
   assert.equal(h.configured.oauth, true);
 });
 

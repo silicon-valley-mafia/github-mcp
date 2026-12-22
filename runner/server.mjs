@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
-import { withCallContext, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
+import { withCallContext, infoOwner, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig, logCommit } from "./log-keeper.mjs";
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
@@ -420,7 +420,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   Object.assign(tools, ghC.tools);
   for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
   if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);
-  tools.server_info = async () => ({
+  const identity = () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
     // #82 step 2: "local" = runner/local.mjs on the user's own machine (stdio), "runner" = behind the Worker.
     mode: process.env.MCP_MODE === "local" ? "local" : "runner",
@@ -430,6 +430,21 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     boot: runtimeId(),
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
+  });
+  tools.server_info = async () => {
+    // Allowlist public fields before consulting extensible diagnostics providers.
+    if (!infoOwner()) {
+      const { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused } = uploadStats(UPLOADS_ROOT);
+      const { peak_pct, refused: memRefused, restarts } = memory?.stats() || {};
+      const http = extras.find(x=>x?.tool?.name==='http')?.stats?.();
+      return { ...identity(), uploads: { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused },
+        memory: { peak_pct, refused:memRefused, restarts }, gh_cli:ghC.stats(),
+        ...(http ? {http:{enabled:http.enabled}} : {}), own_tools: names };
+    }
+    return ownerInfo();
+  };
+  const ownerInfo = () => ({
+    ...identity(),
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }) => ({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }))(audit.stats()) : { enabled: false, sink: "off" }),
       ...(auditSink().warning ? { warning: auditSink().warning } : {}) },

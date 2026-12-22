@@ -234,7 +234,7 @@ function receiptView(rc) { // numbers, instants, booleans and codes of the objec
 // grants in the model (ended, not deleted) and stops new ones; it touches no classic right. Idempotent by request_id;
 // answered after the object's commit; no lock held.
 export const TIMED_FEATURE_PATH = "/admin/api/timed-shadow/feature";
-export async function timedFeature(env, body) {
+export async function timedFeature(env, body, logLocked) {
   const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", retryable: false, error, ...(field ? { field } : {}) }, 400);
   if (!isObj(body)) return bad("the body must be a JSON object");
   for (const k of Object.keys(body)) if (k !== "enabled" && k !== "request_id") return bad("the body is { enabled, request_id }", "unknown_field"); // the name is never echoed
@@ -247,6 +247,7 @@ export async function timedFeature(env, body) {
   if (rc.ok !== true && NOT_AN_OUTCOME.includes(rc.code)) return J({ ...head, applied: false, reason: rc.code, retryable: true, error: "shadow not ready" }, 503);
   const gate = { ...(typeof rc.feature_enabled === "boolean" ? { feature_enabled: rc.feature_enabled } : {}), ...(count(rc.stop_epoch) !== null ? { stop_epoch: rc.stop_epoch } : {}), ...(typeof rc.stop_active === "boolean" ? { stop_active: rc.stop_active } : {}) };
   if (rc.ok === true && a.r.ok === true) {
+    await logLocked?.(env, `timed feature ${head.action} revision ${count(rc.stop_epoch) ?? 'unavailable'}`).catch(() => {});
     const ended = Array.isArray(rc.ended) ? rc.ended.filter((g) => typeof g === "string" && GRANT.test(g)) : null;
     return J({ ...head, applied: true, result: { ...gate, ...(ended ? { ended_grants: ended.length, ended } : {}), ...(count(rc.remaining) !== null ? { remaining: rc.remaining } : {}) } });
   }
@@ -254,7 +255,7 @@ export async function timedFeature(env, body) {
   return J({ ...head, applied: false, reason: STALE.includes(why) ? "stale" : why, retryable: false, ...(STALE.includes(why) ? { detail: why } : {}), ...(Object.keys(gate).length ? { current: gate } : {}) });
 }
 
-export async function timedGrants(env, body) {
+export async function timedGrants(env, body, logLocked) {
   const bad = (error, field) => J({ shadow_only: true, applied: false, reason: "bad_request", retryable: false, error, ...(field ? { field } : {}) }, 400);
   if (!isObj(body)) return bad("the body must be a JSON object");
   const spec = typeof body.action === "string" && Object.prototype.hasOwnProperty.call(GRANT_FIELDS, body.action) ? GRANT_FIELDS[body.action] : null;
@@ -275,7 +276,11 @@ export async function timedGrants(env, body) {
   if (rc.ok !== true && NOT_AN_OUTCOME.includes(rc.code)) return J({ ...head, applied: false, reason: rc.code, retryable: true, error: "shadow not ready" }, 503);
   // Every other answer is the DEFINITIVE outcome of this request id (recorded by the object in its transaction): the
   // identical request gets it again, whatever changed since; a refusal never turns into a grant on a retry.
-  if (rc.ok === true && a.r.ok === true) return J({ ...head, applied: true, result: receiptView(rc) });
+  if (rc.ok === true && a.r.ok === true) {
+    const result = receiptView(rc);
+    await logLocked?.(env, `timed grants ${head.action} revision ${result.grant_rev ?? result.policy_rev ?? 'unavailable'}`).catch(() => {});
+    return J({ ...head, applied: true, result });
+  }
   const why = code(rc.code);
   const cur = receiptView(rc);
   delete cur.reason;

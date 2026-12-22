@@ -295,7 +295,7 @@ KV writes (free plan: 1,000 a day): no tool call, `tools/list` or `initialize` w
 ## Health
 
 `GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or
-`sleeping`; `tools_cached`; which secrets are set (true/false only).
+`sleeping`. Client keys get the same basic response. Detailed health requires the runner key; the authenticated admin page uses the same detailed view. See [server_info visibility](SERVER-INFO.md).
 
 ## Extra tools (runner 0.4.0, TODO #78)
 
@@ -901,4 +901,4 @@ Repository variable **`RUNNER_LAYOUT`** (runtime setting, applied by the workflo
 - `github_call` is unwrapped first, so the inner tool decides the runner.
 - A tool always reaches the same runner, so each runner's idempotency keys and per-branch write queue still see every call of that tool. Writes by A and B to the same branch are kept safe by GitHub's own compare-and-swap ref updates (`expected_head_sha`, fetch-before-push), not by a shared lock.
 - Optional secret **`MCP_GH_PAT_B`**: a separate token for runner B (e.g. a fine-grained token with only the rights git / gh / raw API need). Unset = B uses `MCP_GH_PAT`. The same secret is runner A's reserve PAT (`RESERVE_PAT`, see [Reserve token](#reserve-token--more-than-5000-calls-an-hour-runner-0180-todo-6-103)); on runner B `MCP_GH_PAT` is the reserve.
-- `/health` (with a key) shows `layout`, `runner` and `runner_b` (up / starting / sleeping); `server_info.runner_role` says which runner answered.
+- `/health` (with the runner key) shows `layout`, `runner` and `runner_b` (up / starting / sleeping); `server_info.runner_role` says which runner answered.
