@@ -16,6 +16,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: custom-github-mcp
+    env:
+      E2E_LANE: 'worker'
+      E2E_WORKER_SAMPLE: ${{ vars.E2E_WORKER_SAMPLE }}
+      E2E_WORKER_BUDGET: ${{ vars.E2E_WORKER_BUDGET || 150 }}
+      E2E_LEDGER: ${{ github.workspace }}/.e2e-counts-${{ github.run_id }}-${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -37,8 +42,11 @@ jobs:
       - name: "Run the protocol check"
         env:
           MCP_KEY: ${{ secrets.MCP_KEY }}
-        run: node runner/e2e-protocol.mjs
+        run: node --import ./scripts/e2e-client.mjs runner/e2e-protocol.mjs
       - name: "Summary"
         if: always()
         run: |
           [ -f e2e/protocol-result.md ] && cat e2e/protocol-result.md >> "$GITHUB_STEP_SUMMARY" || true
+      - name: "Report E2E lanes and enforce Worker budget"
+        if: always()
+        run: node scripts/e2e-client.mjs report

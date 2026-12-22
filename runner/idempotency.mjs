@@ -177,7 +177,8 @@ export function withIdempotency(httpHandler, store) {
     // #83 item 30: a dry run writes nothing, so it must not take the key (the real call that follows may use it).
     // A folder read has no effect to remember. Never retain its ZIP slice
     // or reserve a key that may subsequently be used for save_to.
-    if (args.dry_run === true || (msg.params.name === 'download_folder' && !isWriteTool('download_folder', args))) {
+    // A profile may have narrowed since an earlier diagnostics call.
+    if (msg.params.name === 'server_info' || args.dry_run === true || (msg.params.name === 'download_folder' && !isWriteTool('download_folder', args))) {
       const { [ARG]: _k, ...plain } = args;
       return httpHandler(replay(Buffer.from(JSON.stringify({ ...msg, params: { ...msg.params, arguments: plain } }))), res);
     }

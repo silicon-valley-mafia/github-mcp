@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
-import { withCallContext, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
+import { withCallContext, infoOwner, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig, logCommit } from "./log-keeper.mjs";
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
@@ -134,6 +134,7 @@ import { makeTokenPool, isUserScoped, isRateLimited } from "./token-pool.mjs";
 import { makeExtraTokens } from "./extra-tokens.mjs";
 import { makeConnectApp, withConnect } from "./connect-app.mjs";
 import { effectOf } from "../worker/src/profiles.js";
+import {withE2eReads} from './e2e-read.mjs';
 import { workflowGuardStats, checkGhWorkflows } from "./workflow-guard.mjs";
 import { makeRedactor, withRedaction } from "./redact.mjs";
 import { makeLabeler } from "./ifc.mjs";
@@ -419,7 +420,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   Object.assign(tools, ghC.tools);
   for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
   if (tools.upload_chunk) tools.upload_chunk = withLifecycleWarning(tools.upload_chunk);
-  tools.server_info = async () => ({
+  const identity = () => ({
     server: "custom-github-mcp", runner_version: SERVER_VERSION, commit: process.env.GITHUB_SHA || null,
     // #82 step 2: "local" = runner/local.mjs on the user's own machine (stdio), "runner" = behind the Worker.
     mode: process.env.MCP_MODE === "local" ? "local" : "runner",
@@ -429,6 +430,21 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     boot: runtimeId(),
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
+  });
+  tools.server_info = async () => {
+    // Allowlist public fields before consulting extensible diagnostics providers.
+    if (!infoOwner()) {
+      const { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused } = uploadStats(UPLOADS_ROOT);
+      const { peak_pct, refused: memRefused, restarts } = memory?.stats() || {};
+      const http = extras.find(x=>x?.tool?.name==='http')?.stats?.();
+      return { ...identity(), uploads: { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused },
+        memory: { peak_pct, refused:memRefused, restarts }, gh_cli:ghC.stats(),
+        ...(http ? {http:{enabled:http.enabled}} : {}), own_tools: names };
+    }
+    return ownerInfo();
+  };
+  const ownerInfo = () => ({
+    ...identity(),
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }) => ({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }))(audit.stats()) : { enabled: false, sink: "off" }),
       ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
@@ -663,7 +679,12 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const filed = withFiles(tasked, { root: UPLOADS_ROOT, keyOk, hooks: { enter: () => memory.enter(), leave: () => memory.leave() },
     ownerAllowed: (o) => String(process.env.ALLOWED_OWNERS || "").toLowerCase().split(",").filter(Boolean).includes(String(o).toLowerCase()),
     fetchBlob: (o, r, sha) => pool.fetch(`https://api.github.com/repos/${o}/${r}/git/blobs/${sha}`, { headers: { accept: "application/vnd.github.raw", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" } }) });
+  const ingress=withE2eReads(filed,{key:process.env.E2E_TUNNEL_KEY,runnerKey,runId:process.env.GITHUB_RUN_ID,hasTool:h.hasTool});
   http.createServer((req, res) => {
+    if(req.headers['x-e2e-tunnel-key']!==undefined){
+      ingress(req,res).catch(()=>{try{res.writeHead(500);res.end()}catch{}});
+      return;
+    }
     if(req.method==='POST' && ['/storage/rotate','/storage/refresh'].includes(req.url)) {
       if(!keyOk(req)){res.writeHead(401);res.end();return;}
       if(!liveStorage){res.writeHead(409);res.end();return;}
