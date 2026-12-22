@@ -107,10 +107,12 @@ await Promise.race([pool.init().catch(() => {}), new Promise((r) => setTimeout(r
 setInterval(() => { pool.refresh().catch(() => {}); }, 60000).unref();
 const tokenNow = (tool) => pool.current(tool);
 const gh = makeGh(token, (url, init) => pool.fetch(url, init));
+// Same legacy routing and credentials; only the pacing queue is bypassed.
+const sinkGh = makeGh(token, (url, init) => pool.fetch(url, init, {maintenance:true}));
 const { localTailConfig } = await import("./live-log.mjs");
 const sink = auditSink(), tailCfg = localTailConfig(env);
-const auditClient = makeSinkAuth({ sink: "audit", repo: env.AUDIT_LOG_REPO, enabled: sink.mode === "repo", env, legacyGh: gh, log });
-const tailClient = makeSinkAuth({ sink: "tail", repo: env.LOG_KEEP_REPO, enabled: tailCfg.enabled, env, legacyGh: gh, log });
+const auditClient = makeSinkAuth({ sink: "audit", repo: env.AUDIT_LOG_REPO, enabled: sink.mode === "repo", env, legacyGh: sinkGh, log });
+const tailClient = makeSinkAuth({ sink: "tail", repo: env.LOG_KEEP_REPO, enabled: tailCfg.enabled, env, legacyGh: sinkGh, log });
 sinkSecrets = () => [...auditClient.secrets(), ...tailClient.secrets()];
 // Row 10: internal test switch, default off. Without it nothing here runs and journal-drain.mjs is not loaded.
 if (!durable && !durableTail) {

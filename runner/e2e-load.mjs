@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // custom GitHub MCP - upload load test (#79 part 7), as an MCP client through this deployment's Worker.
-// 1. BIG: one file of LOAD_BIG_MB sent as 1 MB pieces (seq 0 first, the rest LOAD_BIG_PARALLEL at a time), committed
+// 1. BIG: one file of LOAD_BIG_MB sent by files PUT, or 1 MB pieces if unavailable, committed
 //    with write_binary + expected_sha256, then read back (sha256 only).
 // 2. PARALLEL: LOAD_PARALLEL uploads at once, each LOAD_PIECES pieces of LOAD_PIECE_KB, all pieces in flight together,
 //    then ONE commit_files with every upload; each file's sha256 checked.
@@ -12,6 +12,7 @@
 // overlap (concurrency group custom-github-mcp-load). LOAD_CLEAN_WAIT_MS = first retry wait (default 20000).
 import fs from "node:fs";
 import crypto from "node:crypto";
+import {streamUpload} from './load-stream.mjs';
 
 const W = String(process.env.WORKER_URL || "").replace(/\/+$/, "");
 const KEY = String(process.env.MCP_KEY || "").split(/[\s,]+/).filter(Boolean)[0];
@@ -137,16 +138,18 @@ try {
   if (BIG_MB > 0) {
     const big = crypto.randomBytes(BIG_MB * 1048576);
     const t0 = Date.now();
-    const u = await sendUpload(big, 1048576, BIG_PAR);
+    const args = { owner: O, repo: R, branch: B, path: `load/${RUN}/big.bin`, message: `load: ${BIG_MB} MB`, expected_sha256: sha256(big) };
+    const commit = await streamUpload(`${W}/mcp`,KEY,()=>++id,args,big);
+    const u = commit ? {pieces:0} : await sendUpload(big, 1048576, BIG_PAR);
     const tUp = Date.now() - t0;
     const t1 = Date.now();
-    const w = await call("write_binary", { owner: O, repo: R, branch: B, path: `load/${RUN}/big.bin`, message: `load: ${BIG_MB} MB`, upload_id: u.uid, expected_sha256: sha256(big) });
+    const w = commit ? await commit() : await call("write_binary", {...args,upload_id:u.uid});
     const tCommit = Date.now() - t1;
-    check(`big: ${BIG_MB} MB in ${u.pieces} x 1 MB pieces (${BIG_PAR} at a time) committed byte-exact`, w.sha256_match === true || w.sha256 === sha256(big),
+    check(`big: ${BIG_MB} MB via ${commit?'files PUT':`${u.pieces} x 1 MB chunks`} committed byte-exact`, w.sha256_match === true || w.sha256 === sha256(big),
       `upload ${(tUp / 1000).toFixed(1)} s (${(BIG_MB / (tUp / 1000)).toFixed(2)} MB/s), commit ${(tCommit / 1000).toFixed(1)} s`);
     const back = await call("read_file_any_size", { owner: O, repo: R, path: `load/${RUN}/big.bin`, ref: B, as: "none" });
     check("big: read back from GitHub = same sha256", back.sha256 === sha256(big), `${back.size} bytes`);
-    metrics.big = { mb: BIG_MB, pieces: u.pieces, upload_s: tUp / 1000, commit_s: tCommit / 1000 };
+    metrics.big = { mb: BIG_MB, transport:commit?'files':'chunks', pieces: u.pieces, upload_s: tUp / 1000, commit_s: tCommit / 1000 };
   }
 
   if (PAR > 0) {

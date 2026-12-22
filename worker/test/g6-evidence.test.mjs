@@ -218,6 +218,33 @@ test('G6: one cold 200-call burst, late registration, deep queue and exact outco
   assert.deepEqual(violations,[]);
 });
 
+test('G6: 100 tools/list misses across memo windows sort once per revision',async t=>{
+  const f=await fixture(t);
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  const sort=Array.prototype.sort;
+  let sorts=0,first;
+  t.after(()=>{Array.prototype.sort=sort});
+  Array.prototype.sort=function(...args){
+    if(this.some(v=>v?.name==='wake_runner'))sorts++;
+    return sort.apply(this,args);
+  };
+  const body=JSON.stringify({jsonrpc:'2.0',id:7,method:'tools/list',params:{}});
+  for(let i=0;i<100;i++){
+    now+=30000;
+    const r=await f.send(request(body));
+    const bytes=Buffer.from(await r.arrayBuffer());
+    if(!i){
+      first=bytes;
+      assert.deepEqual(JSON.parse(bytes).result.tools.map(t=>t.name),['get_me','upload_chunk','wake_runner']);
+    }else assert.ok(bytes.equals(first));
+  }
+  await f.drain();
+  t.diagnostic(JSON.stringify({sorts,lists:100,...f.ops}));
+  assert.equal(sorts,1);
+  assert.equal(f.ops.kvWrites,0);
+});
+
 test('G6: 100 tools/list responses are byte-identical with one result serialization',async t=>{
   const f=await fixture(t);
   const fixed=Date.now();

@@ -100,6 +100,19 @@ export async function incident(env, role, runner, attempts, probe, recover, sign
   }
 }
 
+// Store only the unfiltered catalogue. Caller-specific policy, icons, App
+// visibility and listing mode still run independently on every result miss.
+export function orderedTools(env,catalog,wake) {
+  if (!Array.isArray(catalog?.tools)) return [wake];
+  const slot = state(env,'a');
+  if (catalog.hash && slot.ordered?.hash === catalog.hash) return slot.ordered.tools;
+  const tools = catalog.tools.slice();
+  if (!tools.some(t=>t.name===wake.name)) tools.push(wake);
+  tools.sort((a,b)=>a.name<b.name?-1:a.name>b.name?1:0);
+  if (catalog.hash) slot.ordered = {hash:catalog.hash,tools};
+  return tools;
+}
+
 // Drop the entire LRU on catalog replacement, even for the same hash.
 export function listSlot(env, catalog, parts) {
   const slot = state(env,'a');

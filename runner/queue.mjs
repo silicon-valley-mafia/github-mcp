@@ -167,6 +167,7 @@ export function withQueue(httpHandler, queue) {
   if (mode === "off") return httpHandler;
   const maxBytes = runnerMcpMaxBytes();
   return async (req, res) => {
+    const queueDeadline=Date.now()+110000;
     const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
     if (url !== "/mcp" || req.method !== "POST") return httpHandler(req, res);
     const tooLarge = () => {
@@ -193,6 +194,7 @@ export function withQueue(httpHandler, queue) {
     // The Worker (or a client) hanging up while the call still waits for a slot: drop it, never run it later. Without
     // this a write could still be made minutes after its caller had given up and been told TIMEOUT / OUTCOME_UNKNOWN.
     const gone = new AbortController();
+    Object.assign(replay,{queueDeadline,queueSignal:gone.signal});
     const onClose = () => { if (!res.writableFinished) gone.abort(); };
     const ev = typeof res.on === "function" && typeof res.off === "function";
     if (ev) res.on("close", onClose);
