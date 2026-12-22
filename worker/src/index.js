@@ -1778,16 +1778,45 @@ let healthMemo = null;
 export function _resetHealthMemo() { healthMemo = null; }
 // Persist only the two hint fields across misses, never an expired authorization overlay.
 const runnerBootstrap = new WeakMap();
+// One opposite poll may reuse a guard projection, never the saver decision,
+// registration, credentials or authorization overlay. Age starts at dispatch.
+let hintPairs = new WeakMap();
+async function pairedHint(env, kv, source) {
+  if (!env.AUTH_GUARD) return null;
+  const at = Date.now(), old = hintPairs.get(kv);
+  if ((old?.values || old?.pending) && old.source !== source && old.guard === env.AUTH_GUARD &&
+      old.repo === env.GH_REPO && old.account === env.CF_ANALYTICS_ACCOUNT &&
+      at >= old.at && at-old.at < (old.values ? SETTINGS_TTL_MS : 1500)) {
+    hintPairs.delete(kv);
+    if (old.values) return old.values;
+    return bounded(old.pending, 1500-(at-old.at));
+  }
+  const pair = {source, at, guard:env.AUTH_GUARD, repo:env.GH_REPO, account:env.CF_ANALYTICS_ACCOUNT};
+  const pending = bounded(runnerQuotaSettings(env), 1500);
+  // Only share pending work if its invocation will keep it alive.
+  const ctx = env[readOwner]?.ctx;
+  if (ctx?.waitUntil) {
+    try { ctx.waitUntil(pending.catch(() => {})); pair.pending = pending; } catch {}
+  }
+  hintPairs.set(kv,pair);
+  try {
+    pair.values = await pending;
+    return pair.values;
+  } finally {
+    delete pair.pending;
+    if (!pair.values && hintPairs.get(kv) === pair) hintPairs.delete(kv);
+  }
+}
 // Called only after runner authentication. Reuse a warm settings document;
 // on a cold isolate read just the saved quota switches from cron-state.
-async function runnerSaverOn(env) {
+async function runnerSaverOn(env, source) {
   if (!env.CF_ANALYTICS_TOKEN || !env.CF_ANALYTICS_ACCOUNT) return false;
   const kv = env.__rawState || env.STATE;
   const warm = () => settingsMem.kv === kv && settingsMem.v !== undefined &&
     Date.now() - settingsMem.at < SETTINGS_TTL_MS;
   let values;
   if (!warm()) {
-    values = await runnerQuotaSettings(env).catch(() => undefined);
+    values = await pairedHint(env, kv, source).catch(() => undefined);
     // A settings document saved before deployment has no cron-state record.
     if (values === null && !warm() && !runnerBootstrap.has(kv)) {
       const before = settingsMem, at = Date.now();
@@ -1889,7 +1918,7 @@ async function handleHealth(request, env, ctx) {
   if ((slot === 'runner' || slot === 'runner_b') && await runnerKeyOk(request, env)) {
     const r = await env.STATE.get(slot, 'json');
     return json({ok:true, [slot+'_run_id']:r?.run_id ? String(r.run_id) : null,
-      ...(await runnerSaverOn(env) ? {cf_quota_saver:true} : {})});
+      ...(await runnerSaverOn(env,'health') ? {cf_quota_saver:true} : {})});
   }
   const detailed = await runnerKeyOk(request, env);
   if (detailed) return json(await healthBody(env, true));
@@ -2034,11 +2063,12 @@ let settingsMem = { v: undefined, at: 0 };
 // A failed refresh never renews the memo. Keep the last successful document
 // separately, including a KV success while the settings guard was unavailable.
 let knownSettings = new WeakMap();
-export function _resetSettings() { settingsReads.reset(); knownSettings = new WeakMap(); settingsMem = { v: undefined, at: 0 }; }
+export function _resetSettings() { settingsReads.reset(); hintPairs = new WeakMap(); knownSettings = new WeakMap(); settingsMem = { v: undefined, at: 0 }; }
 export function _primeSettings(v, kv = settingsMem.kv) {
   keyMemo = undefined;
   if (kv) {
     settingsReads.invalidate(kv);
+    hintPairs.delete(kv);
     knownSettings.set(kv,v || null);
   }
   settingsMem = { kv, v: v || null, at: Date.now() };
@@ -2144,11 +2174,24 @@ export default {
     if (rawEnv.AUTH_GUARD) rawEnv = Object.assign(Object.create(rawEnv),{[readOwner]:{ctx}});
     const u = new URL(request.url);
     const path = u.pathname.replace(/\/+$/, "") || "/";
+    // Authenticate before reading the body. Only a parsed coordinator read
+    // can skip settings; mutations keep the ordinary wrapped environment.
+    const storagePost = (path==='/runner/storage' || path==='/runner/storage/drill') && request.method==='POST';
+    let storageData, storageError;
+    if (storagePost) {
+      if (!(await runnerKeyOk(request,rawEnv))) return json({error:'unauthorized'},401);
+      if (!rawEnv.WAKE_LOCK) return json({error:'storage lock unavailable'},503);
+      try {
+        const body=await request.text();
+        if(body.length>64000)return json({error:'too large'},413);
+        try {storageData=JSON.parse(body);} catch {}
+      } catch (e) { storageError=e; } // use the normal scrubbed error path
+    }
     // These routes use deployment bindings and their own fresh documents,
     // not the settings overlay. Never apply this shortcut to MCP or admin.
     const independent = ['/runner/tokens','/runner/connect','/runner/tokens/status','/runner/connect/status'].includes(path) ||
       (path === '/health' && ['runner','runner_b'].includes(request.headers.get('x-runner-poll')) && await runnerKeyOk(request,rawEnv));
-    if (independent) rawEnv = Object.assign(Object.create(rawEnv),{[independentPoll]:true});
+    if (independent || storageData?.op === 'read') rawEnv = Object.assign(Object.create(rawEnv),{[independentPoll]:true});
     const env = wrapState(await withSettings(rawEnv));
     try {
       if (path.startsWith("/icons/") && (request.method === "GET" || request.method === "HEAD")) return iconResponse(path); // F9
@@ -2168,13 +2211,9 @@ export default {
         return pcError(null);
       }
       if (path.startsWith("/mcp/files/")) return await handleFilesRoute(request, env, path, ctx); // F3
-      if ((path==='/runner/storage' || path==='/runner/storage/drill') && request.method==='POST') {
-        if (!(await runnerKeyOk(request,env))) return json({error:'unauthorized'},401);
-        if (!env.WAKE_LOCK) return json({error:'storage lock unavailable'},503);
-        const body=await request.text();
-        if(body.length>64000)return json({error:'too large'},413);
-        let data;
-        try {data=JSON.parse(body);} catch {}
+      if (storagePost) {
+        if (storageError) throw storageError;
+        const data=storageData;
         if(typeof data?.op!=='string'||!['read','claim','renew','plan','commit','fail','dropWriterRetry','unlock'].includes(data.op))
           return json({error:'Expected a JSON object with a valid storage op'},400);
         const {op}=data,drill=path==='/runner/storage/drill';
@@ -2202,7 +2241,7 @@ export default {
       }
       if (path === "/runner/tokens" && request.method === "GET") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);
-        return json(await runnerTokens(env),200,await runnerSaverOn(env) ? {'x-cf-quota-saver':'on'} : {});
+        return json(await runnerTokens(env),200,await runnerSaverOn(env,'tokens') ? {'x-cf-quota-saver':'on'} : {});
       }
       if (path === "/runner/tokens/status" && request.method === "POST") {
         if (!(await runnerKeyOk(request, env))) return json({ error: "unauthorized" }, 401);

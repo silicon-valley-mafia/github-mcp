@@ -31,6 +31,8 @@ Discovery requires both the separate `E2E_TUNNEL_KEY` and a static client creden
 
 On VPC, the existing discovery request asks the registered runner over its private binding to open a separate E2E-only Quick Tunnel. Do not switch production transport. The runner checks both credentials (runner and E2E), the test marker and target run ID. No listener or connector starts before a request. Concurrent discoveries share one loopback listener and one pinned cloudflared process. Startup is bounded at 30 seconds; the pair closes on failure, runner shutdown or 20 minutes after readiness. Rechecks do not extend that lifetime. The side listener exposes only marked E2E reads and a minimal run-ID probe, never the main router. The side address is not registered, persisted or logged. Ordinary Quick Tunnel deployments continue to use their existing endpoint.
 
+After discovery, the client allows up to 30 seconds for side readiness, at most 8 status probes and at most 8 seconds per probe. It backs off for 1, 2, 4, then 5 seconds between transient failures (transport errors or HTTP 502, 503, 530). Authentication failures, invalid responses and wrong runner IDs go straight to Worker fallback. The matrix log shows the validated runner ID, probe number and HTTP status or fixed failure category; it never includes raw errors or response bodies. This retry window applies only to readiness, not tool execution.
+
 The side listener also closes after **3 minutes idle**. Only successful readiness probes and reads restart this timer, never refusals or rediscovery. Emergency Stop sends an authenticated close to both private slots, including a draining runner. Each notified runner rejects stale opens until discovery carries a newer policy timestamp. If a slot is unreachable, the independent idle and hard deadlines still apply.
 
 The runner independently requires `x-mcp-test: 1` and a read classification. It rebuilds requests without caller-supplied policy, workflow, code-guard or dispatch headers. Only a minimal run ID is available from the status probe. No new E2E job receives `RUNNER_KEY`. The reporting step for provisioned hybrid/tunnel jobs sends one Worker receipt with tool counts and the run attempt, never arguments or addresses. Look for **E2E reads** in admin events.
@@ -44,6 +46,12 @@ Run `node --test runner/test/{conditional,g6-load}.test.mjs worker/test/march-ba
 The pooled REST adapter keys validators by the selected credential, URL and representation headers. It keeps only consumed bodies (maximum 512 KiB each, 128 entries, 8 MiB total) in runner memory. No blind hits or stale-on-error. Mutations invalidate the whole pool to cover aliases, different credentials and opaque writes. A 304 crossing a write requires an unconditional GET. This does not intercept GitHub calls inside other servers.
 
 Only explicit `MCP-Protocol-Version: 2025-03-26` supports small read batches on the Actions path. Use 1–4 unique IDs, at most 16,384 input characters, and at most 256 KiB per reply. Use `ping` or direct `get_`, `list_`, `search_`, `read_` tools classified as reads. The Worker preflights the entire array, shares transport authentication, then applies the normal policy, rate and audit checks per member in order. Other versions keep the existing array refusal.
+
+### Runner poll budget (G5)
+
+`node --test worker/test/do-diet.test.mjs` counts Worker-to-object requests, not GitHub or loopback traffic. With Analytics configured and cold full settings, one day of paired health and token polls costs 1,440 requests instead of 2,880 (1,920 at saver cadence before pairing). Separate isolates may save nothing. Only the two quota switches are shared, once across opposite poll types, for less than 30 seconds from lookup start. The Worker still evaluates the current quota sample, reads the role registration and pulls credentials afresh. With Analytics absent both hint paths cost zero.
+
+Separately, 144 cold storage reads cost 144 instead of 288 requests and skip 144 settings KV reads. Mutations still load settings. Neither optimization adds KV writes. These are isolated replay budgets, not additive production savings.
 
 ### One-time provisioning after merge
 

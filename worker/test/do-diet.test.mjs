@@ -144,3 +144,110 @@ test('missing, old or failed first read never authorizes a sweep; recheck after 
   await withStateLock(f.env,scheduledOAuthSweep);
   assert.deepEqual(f.calls,['lock','doc_get','unlock']);
 });
+
+async function polls(t) {
+  const f=await fixture(t);
+  Object.assign(f.env,{CF_ANALYTICS_ACCOUNT:'fixture',CF_ANALYTICS_TOKEN:'fixture'});
+  const headers={'x-runner-key':f.env.RUNNER_KEY};
+  const health=()=>f.run('/health',{headers:{...headers,'x-runner-poll':'runner'}});
+  const tokens=()=>f.run('/runner/tokens',{headers});
+  const storage=(op='read',suffix='')=>f.run('/runner/storage'+suffix,{
+    headers,method:'POST',body:JSON.stringify({op})});
+  const get=f.env.AUTH_GUARD.get;
+  f.env.AUTH_GUARD.get=id=>id!=='cron-state-v1'?get(id):{fetch:async(url,init)=>{
+    const b=JSON.parse(init.body);
+    assert.equal(b.key,'runtime_settings');
+    f.calls.push(b.op);
+    await f.beforeRead?.();
+    return Response.json({value:{values:{cf_quota_saver:'off'}}});
+  }};
+  return Object.assign(f,{health,tokens,storage});
+}
+
+for(const [cadence,previous] of [[1,2880],[3,1920]])test(
+  `DO day: ${cadence} min replacement poll + minute tokens: ${previous} -> 1440`,async t=>{
+    const f=await polls(t);
+    const {_resetSettings}=await import('../src/index.js');
+    // Independent isolates reproduce #580's one guard read per poll.
+    for(const isolated of [true,false]){
+      _resetSettings();
+      f.calls.length=f.reads.length=0;
+      for(let i=0;i<1440;i++){
+        if(i%cadence===0)await f.health();
+        if(isolated)_resetSettings();
+        await f.tokens();
+        f.advance(60000);
+      }
+      assert.equal(f.reads.length,previous);
+      assert.equal(f.reads.filter(k=>k==='runner').length,1440/cadence);
+      assert.equal(f.reads.filter(k=>k==='extra_tokens').length,1440);
+      assert.deepEqual(f.calls,Array(isolated?previous:1440).fill('cron_read'));
+      assert.deepEqual(f.writes,[]);
+    }
+  });
+
+test('DO day: 144 cold storage views: 288 -> 144; mutations still load settings',async t=>{
+  const f=await polls(t);
+  for(let i=0;i<144;i++){await f.storage();f.advance(600000)}
+  assert.deepEqual(f.calls,Array(144).fill('storage'));
+  assert.deepEqual(f.reads,[]);
+  await f.storage('read','/drill');
+  await f.storage('claim');
+  assert.deepEqual(f.calls.slice(144),['storage','cron_read','storage']);
+  assert.deepEqual(f.reads,['settings']);
+  assert.deepEqual(f.writes,[]);
+});
+
+test('runner hints: reverse order, single use, strict 30 s boundary and account isolation',async t=>{
+  const f=await polls(t);
+  await f.tokens();f.advance(29999);await f.health();
+  assert.equal(f.calls.length,1);
+  await f.health();f.advance(30000);await f.tokens();
+  assert.equal(f.calls.length,3);
+  f.env.CF_ANALYTICS_ACCOUNT='other';
+  await f.health();
+  assert.equal(f.calls.length,4);
+});
+
+test('runner hints: concurrent pair shares pending read, not a failed result',async t=>{
+  const f=await polls(t);
+  let release,started;
+  const gate=new Promise(r=>release=r), ready=new Promise(r=>started=r);
+  f.beforeRead=async()=>{started();await gate;throw Error('offline')};
+  const first=f.health();await ready;
+  // Wait until token auth and KV finish and the second saver lookup starts.
+  let entered;
+  const joined=new Promise(r=>entered=r);
+  Object.defineProperty(f.env,'CF_ANALYTICS_TOKEN',{get(){entered();return 'fixture'}});
+  const second=f.tokens();
+  await joined;
+  release();await Promise.all([first,second]);
+  assert.equal(f.calls.length,1);
+  f.beforeRead=null;
+  await f.health();
+  assert.equal(f.calls.length,2);
+  assert.deepEqual(f.reads,['runner','extra_tokens','runner']);
+});
+
+test('runner hints: a local settings save wins over an outstanding guard read',async t=>{
+  const {_primeSettings}=await import('../src/index.js');
+  const {quotaStatus}=await import('../src/cf-quota.js');
+  const f=await polls(t);
+  f.env.CF_ANALYTICS_ACCOUNT='save-race';
+  f.advance(60000);
+  const snapshot={days:[{date:'2026-12-21',at:Date.now(),used:{workers:95000}}]};
+  await quotaStatus({...f.env,GH_REPO:'test/service',AUTH_GUARD:null,MCP_GH_PAT:'fixture'},Date.now(),async url=>{
+    if(url.endsWith('/LOG_KEEP_REPO'))return Response.json({value:'test/logs'});
+    if(url.endsWith('/test/logs'))return Response.json({private:true,visibility:'private',full_name:'test/logs'});
+    return Response.json({type:'file',sha:'fixture',content:btoa(JSON.stringify(snapshot))});
+  });
+  f.env.GH_REPO='test/service';
+  f.beforeRead=()=>_primeSettings({values:{cf_quota_saver:'on'}},f.env.STATE);
+  const headers={'x-runner-key':f.env.RUNNER_KEY,'x-runner-poll':'runner'};
+  const r=await worker.fetch(new Request('https://fixture.invalid/health',{headers}),f.env,{waitUntil(){}});
+  assert.equal((await r.json()).cf_quota_saver,true);
+  _primeSettings({values:{cf_quota_saver:'off'}},f.env.STATE);
+  const next=await worker.fetch(new Request('https://fixture.invalid/runner/tokens',{headers}),f.env,{waitUntil(){}});
+  assert.equal(next.headers.get('x-cf-quota-saver'),null);
+  assert.deepEqual(f.calls,['cron_read']);
+});
