@@ -10,7 +10,9 @@ import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
 import { withCallContext, infoOwner, infoScope, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
-import { makeLogKeeper, logKeepConfig, logCommit } from "./log-keeper.mjs";
+import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
+import {logRescue} from './log-rescue.mjs';
+import { groupedLogs, finishLogs } from './grouped-logs.mjs';
 import { makeHeartbeat, makeLiveLog } from "./live-log.mjs";
 import { makeStorageWatch, storageConfig } from "./storage-watch.mjs";
 import { makeRollover, workerControl } from './storage-rollover.mjs';
@@ -38,7 +40,7 @@ import { RESEARCH_TOOLS, makeResearchTools } from "./research-tools.mjs";
 import { runtimeId } from "./runtime-id.mjs";
 import { WIKI_TOOLS, makeWikiTools } from "./wiki-tools.mjs";
 import { UNDO_TOOLS, makeUndoTools } from "./undo-tools.mjs";
-import { makeAuditLog, withAudit, makeAuditAppend, auditSettings, makeCallTally } from "./audit.mjs";
+import { makeAuditLog, withAudit, auditSettings, makeCallTally } from "./audit.mjs";
 import { auditSink, makeFileAppend } from "./audit-sink.mjs";
 import { usageSnapshot } from './usage-history.mjs';
 import { parseHistory } from '../worker/src/storage-roles.js';
@@ -469,7 +471,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     rate:ownerRate(),
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }) => ({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }))(audit.stats()) : { enabled: false, sink: "off" }),
-      ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
+      ...audit?.groupStats?.(), ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
     // #82 step 1: where this server keeps its files (MCP_SCRATCH_DIR / UPLOAD_DIR / AUDIT_FILE_DIR change them).
     storage: { scratch_dir: scratchRoot(), upload_dir: UPLOADS_ROOT, ...(auditSink().mode === "file" ? { audit_dir: auditSink().dir } : {}) },
     queue: queue ? { ...queue.config, ...queue.stats() } : { enabled: false },
@@ -562,6 +564,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   let watchdog;
   const extraStatus = includeRate => ({ ...(includeRate && pool?.rate ? {rate:pool.rate({inventory:true})} : {}),
     ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
+    ...(audit?.stats?.().rerouted?{log_rerouted:audit.stats().rerouted}:{}),
     version: SERVER_VERSION, started_at: startedAt, max_minutes: Number(process.env.MAX_MINUTES) || null,
     ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}),
     ...(heartbeat ? { heartbeat: heartbeat.stats() } : {}), ...(liveLog ? { live_log: liveLog.stats() } : {}) });
@@ -611,10 +614,17 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // #131 extra tokens: secret EXTRA_GH_PATS (B) + the admin page list fetched from the Worker (A).
   // Reuse the authenticated poll; never slow revocation or App approval checks.
   let saverUntil = 0;
+  let applyLogSettings,initialLogs;
   const saving = () => Date.now() < saverUntil;
   const quotaFetch = async (url, init) => {
+    if(String(url).endsWith('/runner/tokens'))init={...init,headers:{...init.headers,'x-log-settings':'1'}};
     const response = await fetch(url, init);
     if (response.ok && String(url).endsWith('/runner/tokens')) {
+      const raw=response.headers.get('x-log-settings');
+      if(raw)try{
+        const values=JSON.parse(raw);
+        if(applyLogSettings)applyLogSettings(values);else initialLogs=values;
+      }catch{console.warn('Invalid log settings; keeping previous values')}
       const now = Date.now();
       saverUntil = response.headers.get('x-cf-quota-saver') === 'on'
         ? Math.min(now + 180000, (Math.floor(now / 86400000) + 1) * 86400000) : 0;
@@ -645,8 +655,15 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   // #157: without it the log writes are internal area "audit" (INTERNAL_TOKEN), in a clean context (no caller limits).
-  const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN) : internalGh("audit", gh, { inherit: false });
-  const logsGh = internalGh("logs", gh, { inherit: false });
+  const rescue=process.env.WORKER_URL?logRescue(process.env):null;
+  const monitored=client=>async(url,init)=>{
+    const response=await client(url,init);
+    if(init.method!=='GET')writer.observe(response.headers);
+    return response;
+  };
+  const logGh=makeGh(token,monitored((url,init)=>pool.fetch(url,init)),{credentialKind:pool.credentialKind});
+  const auditGh = process.env.AUDIT_LOG_TOKEN ? makeGh(process.env.AUDIT_LOG_TOKEN,monitored(fetch)) : internalGh("audit", logGh, { inherit: false });
+  const logsGh = internalGh("logs", logGh, { inherit: false });
   const adminGh=makeGh(token);
   const liveStorage=process.env.GITHUB_ACTIONS==='true' && process.env.WORKER_URL &&
     !storageConfig().off && String(process.env.STORAGE_ROLLOVER||'auto').toLowerCase()==='auto'
@@ -655,37 +672,46 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       ...storageProofSources(pool,extras,process.env),
       writeMarker:()=>fs.writeFileSync(path.join(process.env.RUNNER_TEMP||'/tmp',`.storage-handover-${process.env.GITHUB_RUN_ID}`),'1',{mode:0o600}),
       notify:result=>console.log('storage rollover: '+result)}) : undefined;
-  const follow=(role,client,write)=>async args=>{
-    if(!liveStorage)return write(args);
-    const {repo:spec}=await liveStorage.resolve(role);
-    if(!spec)throw Error('Storage role unavailable');
-    const [owner,repo]=spec.split('/');
-    const info=await liveStorage.privateRepo(client,spec);
-    try {return await write({...args,owner,repo,branch:(role==='audit' && auditSettings().branch)||info.default_branch});}
-    catch(e){await liveStorage.failed(spec,e);throw e;}
-  };
   // #82 step 1: AUDIT_SINK = repo (AUDIT_LOG_REPO) | file (AUDIT_FILE_DIR, default <MCP_DATA_DIR>/audit) | off;
   // unset = repo when AUDIT_LOG_REPO is set, else off (existing deployments unchanged).
   const sink = auditSink();
   if (sink.warning) console.log(`audit log: ${sink.warning}`);
-  const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : makeAuditLog({
-    repoSpec: sink.mode === "repo" ? process.env.AUDIT_LOG_REPO : "", appendText: follow('audit',auditGh,makeAuditAppend(auditGh, commitChanges)),
-    getDefaultBranch: async (o, r) => (await auditGh("GET", `/repos/${o}/${r}`)).data.default_branch,
+  const writer=groupedLogs({clients:{audit:auditGh,logs:logsGh},live:liveStorage,commit:commitChanges,
+    alert:()=>rescue?.alert(),
+    quarantine:(count,ids)=>rescue?.quarantine(count,ids),
+    env:{...process.env,AUDIT_LOG_REPO:sink.mode==='repo'?process.env.AUDIT_LOG_REPO:''},
     // #160 part 2b: last known calls left per token source, from GitHub's own reply headers
     rateSample: () => (pool.stats().sources || []).filter((s) => s.enabled && Number.isFinite(s.remaining))
       .map((s) => ({ source: s.name, remaining: s.remaining, limit: s.limit })),
   });
+  applyLogSettings=writer.configure;
+  if(initialLogs)try{writer.configure(initialLogs)}catch{console.warn('Invalid initial log settings')}
+  const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : writer.audit;
+  audit.groupStats=()=>{
+    const {batches,files_per_batch,api_calls_saved,journal_pending,skipped,rerouted=0}=writer.metrics();
+    return {batches,files_per_batch,api_calls_saved,journal_pending,skipped,rerouted,settings:writer.settings()};
+  };
+  const interval=sink.mode==='file'?auditSettings().flushMs:writer.interval;
+  writer.flush();
+  if(rescue && (writer.audit.enabled || process.env.LOG_KEEP_REPO)){
+    const recover=()=>rescue.recover(writer).catch(()=>console.warn('Log journal recovery deferred'));
+    recover();
+    // The successor may already be running when the old VM drains.
+    for(const ms of [90000,300000])setTimeout(recover,ms).unref();
+  }
   // TODO #77 queue: OFF unless QUEUE=on (then QUEUE_CONCURRENCY / QUEUE_MAX_PENDING / QUEUE_MAX_WAIT_MS apply).
   const queue = makeQueue(queueConfig());
   const idem = makeIdempotencyStore();
   // #79 part 6: memory guard. Refuses new calls above MEM_REFUSE_PCT; above MEM_RESTART_PCT with nothing running it
   // exits 75 and runner/supervise.mjs starts a fresh server (audit flushed first when the log is on).
-  let auditRef = null;
+  let finalLogs=()=>writer.close();
   const memory = makeMemoryGuard({ onRestart: () => {
     console.log("memory above MEM_RESTART_PCT with no call running: restarting the runner server");
     const done = () => process.exit(75);
-    if (auditRef && auditRef.enabled) Promise.race([auditRef.flush().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]).finally(done);
-    else done();
+    Promise.race([finalLogs(5000),new Promise(r=>setTimeout(r,5000))]).finally(()=>{
+      if(writer.metrics().journal_pending)console.error('Memory restart: pending log journal will replay on restart');
+      done();
+    });
   } });
   // After a planned restart the old git sessions / gh scratch folders belong to nobody: delete them (#79 part 5).
   if (Number(process.env.RUNNER_RESTARTS) > 0) {
@@ -694,8 +720,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const tally = makeCallTally(); // #172 (a): per-tool counts, in /status and in run.sh's stop summary
   // #172 (b): copy finished runner job logs to LOG_KEEP_REPO (internal area "logs", default the reserve App).
   const logKeeper = makeLogKeeper({ gh: logsGh, live:liveStorage, config: logKeepConfig(), log: (m) => console.log(m),
-    commit: logCommit(logsGh,commitChanges) });
-  logKeeper.start();
+    writer });
+  const stopKeeper=logKeeper.start();
   // #162 step 1: size of the repositories the server writes (audit log, LOG_KEEP_REPO) -> /status -> admin page alert.
   const storageWatch = makeStorageWatch({ saving, gh: logsGh, rollover:liveStorage, config: storageConfig(), log: (m) => console.log(m) });
   storageWatch.start();
@@ -705,10 +731,10 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if (heartbeat.start()) heartbeat.beat();
   const liveRedactor = makeRedactor({ extraSecrets: () => [...pool.secrets(), ...(typeof token === "string" ? [token] : [])] });
   const liveLog = makeLiveLog({ gh: logsGh, redact: (t) => liveRedactor.redact(t, "live_log"), log: (m) => console.log(m),
-    commit: follow('logs',logsGh,({ owner, repo, branch, message, files }) => commitChanges(logsGh, { owner, repo, branch, message, build: async () => files, skipUnchanged: true })) });
+    commit: writer.upload });
   liveLog.start();
   const h = buildHandler({ runnerKey, token: tokenNow, gmsUrl: process.env.GMS_URL || "http://127.0.0.1:8082/", remote, gh, liveStorage, audit, queue, idem, memory, pool, tally, logKeeper, storageWatch, heartbeat, liveLog, appTokens: extras0, fullAppOwners: baseOwners.join(',') });
-  auditRef = audit;
+  finalLogs=ms=>finishLogs(writer,heartbeat,stopKeeper,liveLog,logKeeper,sink.mode==='file'?audit:null,ms);
   // Order: audit -> key check -> idempotency -> queue -> tool. Audit outside so recorded durations include waiting;
   // idempotency before the queue so a repeat is answered at once without taking a slot. Unauthorised requests go
   // straight to h, which refuses them.
@@ -756,6 +782,18 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       side.primary(req,res).catch(()=>{try{res.writeHead(500);res.end()}catch{}});
       return;
     }
+    if(req.url==='/log-writes'){
+      if(!keyOk(req)){res.writeHead(401);res.end();return}
+      if(!['GET','POST'].includes(req.method)){res.writeHead(405);res.end();return}
+      const send=()=>{
+        const {batches,files_per_batch,api_calls_saved,journal_pending,last_flush}=writer.metrics();
+        res.writeHead(200,{'content-type':'application/json','cache-control':'no-store'});
+        res.end(JSON.stringify({batches,files_per_batch,api_calls_saved,journal_pending,last_flush}));
+      };
+      if(req.method==='GET')send();
+      else Promise.all([writer.flush(),sink.mode==='file'?audit.flush():null]).then(send,()=>{res.writeHead(503);res.end()});
+      return;
+    }
     if(req.method==='POST' && ['/storage/rotate','/storage/refresh'].includes(req.url)) {
       if(!keyOk(req)){res.writeHead(401);res.end();return;}
       if(!liveStorage){res.writeHead(409);res.end();return;}
@@ -767,16 +805,21 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     replayRoute(req);
     filed(req, res).catch(() => { try { res.writeHead(500); res.end(); } catch {} });
   })
-    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${auditSettings().flushMs / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
-  if (audit.enabled) setInterval(() => { audit.flush().catch(() => {}); }, auditSettings().flushMs).unref();
+    .listen(port, "127.0.0.1", () => console.log(`custom GitHub MCP runner ${SERVER_VERSION} listening on 127.0.0.1:${port} (audit log ${audit.enabled ? `on, every ${interval / 1000} s` : "off"}, queue ${queue.config.enabled ? `on: ${queue.config.concurrency} at once, ${queue.config.maxPending} waiting, ${queue.config.maxWaitMs} ms` : queue.mode === "branch_lock" ? "off, branch lock on" : "off"})`));
+  if(writer.audit.enabled || process.env.LOG_KEEP_REPO)writer.start();
+  if(sink.mode==='file')setInterval(()=>audit.flush().catch(()=>{}),interval).unref();
   { // Accepted background work must drain even with audit and live logs off.
     // Last audit flush (+ #194 last live log) on shutdown. 8 s was too short for a full batch to the log repo (several
     // GitHub calls); run.sh waits AUDIT_SHUTDOWN_MS + 5 s for this process before killing it.
     let leaving = null;
     const last = () => leaving || (leaving = Promise.race([
-      Promise.all([h.downloads.drain(), audit.enabled ? audit.flush().catch(() => {}) : null, liveLog.upload("stop").catch(() => {})]),
+      Promise.allSettled([h.downloads.drain(),rescue?
+        rescue.stop(writer,finalLogs(shutdownMs(process.env)),shutdownMs(process.env)).catch(()=>console.error('Log journal transfer failed')):
+        finalLogs(shutdownMs(process.env))]),
       new Promise((r) => setTimeout(r, shutdownMs(process.env)))]).finally(() => {
         const pending = h.downloads.pending();
+        const remaining=writer.metrics().journal_pending;
+        if(remaining)console.error(`Shutdown deadline: ${remaining} journal records not confirmed; retain the runner disk`);
         if (pending.length) console.error('Download shutdown deadline; verify unresolved saves before retrying', JSON.stringify(pending));
         process.exit(0);
       }));

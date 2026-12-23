@@ -39,6 +39,21 @@ export async function tokenStatusGate(env, content, at, kind = 'token') {
 }
 
 export async function cronOperation(state,b) {
+  if(b.op==='cron_log_rescue' && /^log-rescue:[\w./-]+:$/.test(b.prefix)){
+    const store=state.storage;
+    if(b.action==='list')return Response.json({keys:[...(await store.list({prefix:b.prefix,limit:32})).keys()]});
+    if(!b.key?.startsWith(b.prefix))return Response.json({}, {status:400});
+    return state.blockConcurrencyWhile(async()=>{
+      const old=await store.get(b.key),now=Date.now();
+      if(b.action==='add'){if(!old)await store.put(b.key,{at:now})}
+      else if(b.action==='missing'){
+        if(old && now-(old.at??old)>120000)await store.delete(b.key);
+      }else if(!old || !b.claim || (old.claim!==b.claim && (b.action!=='claim'||old.until>now)))return Response.json({ok:false});
+      else if(b.action==='claim')await store.put(b.key,{at:old.at,claim:b.claim,until:now+240000});
+      else if(b.action==='remove')await store.delete(b.key);
+      return Response.json({ok:true});
+    });
+  }
   const statusOp = /^cron_(token|connect)_(claim|confirm)$/.exec(b.op);
   if (statusOp) {
     const key = `cron:${statusOp[1]}_status`;

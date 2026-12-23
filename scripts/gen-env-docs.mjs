@@ -5,6 +5,7 @@ import {resolve} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {RUNNER_SETTINGS, TIMED_MIRROR_SETTINGS} from '../worker/src/runner-settings.js';
 import {REPO_SETTINGS} from '../worker/src/repo-settings.js';
+import {logFields} from '../worker/src/admin-next/log-writes.js';
 import {roles, drillRole, historyKey} from '../worker/src/storage-roles.js';
 
 const read = path => readFileSync(path,'utf8').replace(/\r\n/g,'\n');
@@ -120,6 +121,8 @@ export function inventory() {
   for(const area of ['worker','runner','scripts']) for(const f of files(area))
     for(const key of sourceNames(read(f),f.endsWith('.sh'))) add(key,area);
   for(const [key,rule] of Object.entries(settings)) add(key,rule.scope || (key in REPO_SETTINGS?'vars':'runner'));
+  // logEnv reads env[k] for each field in the shared admin registry.
+  for(const key of Object.keys(logFields)) add(key,'runner');
   for(const [role,key] of Object.entries({...roles,...drillRole})) {
     add(key,'worker');
     add(role==='drill'?key+'_OLD':historyKey(role),'worker');
@@ -177,7 +180,11 @@ export function generate(check) {
   const internal=new Set(manifest.internal);
   for(const key of sorted(names.keys())) {
     const rule=settings[key];
-    const limits=rule?.def===undefined?'':` Default ${rule.def}; ${rule.lo}–${rule.hi} ${rule.unit}${'off' in rule?' or off':''}.`;
+    let limits=rule?.def===undefined?'':` Default ${rule.def}; ${rule.lo}–${rule.hi} ${rule.unit}${'off' in rule?' or off':''}.`;
+    if(Object.hasOwn(logFields,key)){
+      const [,def,,lo,hi]=logFields[key];
+      limits=typeof def==='boolean'?` Default ${def?'on':'off'}; on/off.`:` Default ${def}; ${lo}–${hi}.`;
+    }
     const sources=sorted(names.get(key));
     const local=internal.has(key)||sources.every(s=>s==='job'||s==='scripts')&&sources.includes('job');
     const group=platform.has(key)?'Platform names':local?'Workflow-local names':'Settings';

@@ -6,6 +6,7 @@ import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import {fileURLToPath} from 'node:url';
 import {inventory,sourceNames} from './gen-env-docs.mjs';
+import {logFields} from '../worker/src/admin-next/log-writes.js';
 
 test('direct, bracket, helper, registry, destructured and shell inputs',()=>{
   const found=sourceNames(`
@@ -39,6 +40,7 @@ test('operator coverage includes indirect reads and all review settings',()=>{
   assert.ok(names.get('GIT_SEPARATE_USER').has('runner'));
   assert.ok(names.get('DAY_IN').has('scripts'));
   assert.ok(names.get('VPC_PORT').has('scripts'));
+  for(const key of Object.keys(logFields)) assert.ok(names.get(key)?.has('runner'),key);
   const sections=readFileSync('docs/ENV.md','utf8').split(/^## /m);
   assert.deepEqual(sections.slice(1).map(s=>s.split('\n')[0]),['Settings','Platform names','Workflow-local names']);
   for(const [i,name] of [[1,'MCP_KEY'],[2,'GITHUB_ENV'],[3,'DAY_IN']])

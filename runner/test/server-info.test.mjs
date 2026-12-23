@@ -66,7 +66,9 @@ test("server_info is listed once, with a client-safe enum array schema", () => {
 test('server_info projects and merges the cached diagnostics, including strict and unknown arguments',async t=>{
   const runnerKey='view-fixture';
   const h=buildHandler({runnerKey,token:'fixture-token',remote:null,
-    audit:{stats:()=>({enabled:true,failures:2})},queue:{stats:()=>({waiting:3,refused_full:4})},
+    audit:{stats:()=>({enabled:true,failures:2}),groupStats:()=>({batches:3,files_per_batch:2,api_calls_saved:5,
+      journal_pending:4,skipped:1,rerouted:2,settings:{LOG_FLUSH_SECONDS:240,configured_seconds:60}})},
+    queue:{stats:()=>({waiting:3,refused_full:4})},
     memory:{stats:()=>({peak_pct:71,refused:1})}});
   t.after(()=>h.downloads.close());
   h.state.officialTools=[{name:'get_me'},{name:'get_file_contents'}];
@@ -99,6 +101,13 @@ test('server_info projects and merges the cached diagnostics, including strict a
     assert.equal(parts.summary.health.memory_refused,1);
     assert.equal(parts.summary.lowest_remaining,null);
     assert.deepEqual(parts.logs,owner?{audit_log:legacy.audit_log}:{});
+    const combined=await get({view:['rate','logs']},owner);
+    assert.deepEqual(combined,{...parts.rate,...parts.logs});
+    if(owner){
+      assert.equal(combined.audit_log.batches,3);
+      assert.equal(combined.audit_log.rerouted,2);
+      assert.deepEqual(combined.audit_log.settings,{LOG_FLUSH_SECONDS:240,configured_seconds:60});
+    }else assert.doesNotMatch(JSON.stringify(combined),/LOG_FLUSH_SECONDS|journal_pending|rerouted/);
     assert.deepEqual(parts.tools.official_tools,owner?['get_me','get_file_contents']:undefined);
     const merged=await get({view:['tools','rate','tools','apps']},owner);
     assert.deepEqual(merged,{...parts.tools,...parts.rate,...parts.apps});
