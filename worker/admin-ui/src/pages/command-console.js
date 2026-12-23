@@ -187,7 +187,7 @@ export function consoleBox(schema) {
       output.replaceChildren();
       status.textContent = isPreview ? 'Preparing preview…' : 'Running…';
       try {
-        const result = await request(endpoint,{...body,dry_run:isPreview},async(url,options)=>{
+        const result = await request(endpoint,{...body,dry_run:isPreview,...(isPreview?{}:{confirm:true})},async(url,options)=>{
           const response=await fetch(url,options);
           if(!response.ok && [400,403,404,409,422].includes(response.status)) {
             const data=await response.json().catch(()=>({}));

@@ -42,6 +42,39 @@ async function page() { const env = await env1(); const { r } = await call(env, 
 const script = (html) => html.match(/<script nonce="[^"]+">([\s\S]*?)<\/script>/)[1];
 const tiers = TIERS;
 
+test('classic App execution sends confirm only after acceptance, never on a preview',async()=>{
+  const js=script(await page());
+  const handlers=js.slice(js.indexOf('const faGql='),js.indexOf('$("fagdry").onclick'))+
+    js.slice(js.indexOf('const faArgs='),js.indexOf('$("fadry").onclick'));
+  for(const [risk,graphql] of [[1,'query { viewer { login } }'],[4,'mutation { example }'],[5,'mutation { example }']]){
+    const sent=[],dialogs=[];
+    let accept=false;
+    const {faRun,faGql}=vm.runInNewContext(handlers+';({faRun,faGql})',{
+      faCmd:{risk,command:'fixture'},document:{querySelectorAll:()=>[]},
+      $:id=>({value:id==='fagq'?graphql:''}),
+      confirm:message=>{dialogs.push(message);return accept},
+      api:async(path,body)=>{sent.push(body);return {s:200,d:{text:'ok'}}}
+    });
+    for(const run of [faRun,faGql]){
+      sent.length=dialogs.length=0;
+      accept=false;
+      await run(true);
+      assert.equal(dialogs.length,0);
+      assert.equal(sent[0].dry_run,true);
+      assert.equal(Object.hasOwn(sent[0],'confirm'),false);
+      await run(false);
+      assert.equal(dialogs.length,1);
+      assert.equal(sent.length,1);
+      accept=true;
+      await run(false);
+      assert.equal(dialogs.length,2);
+      assert.equal(sent.length,2);
+      assert.equal(sent[1].confirm,true);
+      assert.equal(sent[1].dry_run,false);
+    }
+  }
+});
+
 test("D2: App command result - {error} with HTTP 200 is 'not run', never 'done'", async () => {
   const js = script(await page());
   const line = js.split("\n").find((l) => l.startsWith("function faOutcome("));
@@ -139,7 +172,7 @@ test("review F1: run with no runner answers 200 {error} WITHOUT outcome_unknown 
   const cookie = await login(env);
   await env.STATE.put("full_app_cfg", JSON.stringify({ on: false, app: "svm-mcp-full", at: null }));
   const name = [...catalog().keys()][0];
-  const { r, d } = await call(env, "/admin/api/fullapp", { cookie, body: { action: "run", command: name, params: {} } });
+  const { r, d } = await call(env, "/admin/api/fullapp", { cookie, body: { action: "run", command: name, params: {}, confirm: true } });
   assert.equal(r.status, 200);
   assert.match(d.error, /^runner asleep/);
   assert.equal(d.outcome_unknown, undefined);

@@ -568,12 +568,28 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const r = list.get(name);
       if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
       if (!r.enabled) return { problem: `App "${name}" is not working (${r.reason || "not checked yet"})` };
-      if (!/^\/app(\/|$)/.test(String(path))) return { problem: "App-key calls are limited to /app paths" };
+      if (!["GET", "POST", "PUT", "PATCH", "DELETE"].includes(method))
+        return { problem: "App-key method must be GET, POST, PUT, PATCH or DELETE" };
+      // Check the raw segments before URL parsing can remove dot segments.
+      // Query values are data, not path components.
+      const invalid = { problem: "App-key calls require a canonical /app path without dot segments or encoded separators" };
+      if (typeof path !== "string" || /[\x00-\x1f\x7f#]/.test(path)) return invalid;
+      const raw = path.split("?", 1)[0];
+      if (!/^\/app(?:\/|$)/.test(raw)) return invalid;
+      let url;
+      try {
+        for (const segment of raw.split("/")) {
+          const value = decodeURIComponent(segment);
+          if (value === "." || value === ".." || /[\/\\\x00-\x1f\x7f]|%[0-9a-f]{2}/i.test(value)) return invalid;
+        }
+        url = new URL(path, API);
+      } catch { return invalid; }
+      if (url.origin !== API || !/^\/app(?:\/|$)/.test(url.pathname)) return invalid;
       const init = { method, headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
       stats.used[name] = (stats.used[name] || 0) + 1;
       if (typeof onDispatch === "function") onDispatch();
       r.jwtUsed=true;
-      return { response: await countedFetch(r,now,fetchImpl,API + path, init) };
+      return { response: await countedFetch(r,now,fetchImpl,url.href, init) };
     },
     async fullAppToken({ name, account = null, read = false } = {}) {
       const r = list.get(name);

@@ -116,7 +116,11 @@ export async function readState(secret, state, principal, name, args, now = Date
 // { error: { code, message } }.
 export async function confirmGate({ env, name, args, outer, caps, principal, now = Date.now() }) {
   const secret = env && signingRoot(env);
-  if (!secret || !needsConfirm(name, args, env) || !elicitsForms(caps)) return { pass: true };
+  if (!needsConfirm(name, args, env)) return { pass: true };
+  if (typeof secret !== "string" || !secret.trim()) {
+    return { error: { code: -32603, message: "Confirmation unavailable: no signing root configured. Ask the owner to check the signing key. Nothing was changed." } };
+  }
+  if (!elicitsForms(caps)) return { pass: true };
   const ask = async (note) => ({
     ask: { resultType: "input_required", inputRequests: { [CONFIRM_KEY]: confirmRequest(name, args, note) }, requestState: await makeState(secret, principal, name, args, now) },
   });

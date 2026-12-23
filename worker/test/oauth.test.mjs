@@ -4,7 +4,7 @@ import {guard as loginGuard, FAIL_MAX_ALL} from '../src/auth-guard.js';
 import test from "node:test";
 import assert from "node:assert/strict";
 import worker, { _resetMemory } from "../src/index.js";
-import { _resetOAuth, sign, redirectOk, redirectMatches, authServerMetadata, oauthSweep } from "../src/oauth.js";
+import { _resetOAuth, sign, verify, redirectOk, redirectMatches, authServerMetadata, oauthSweep } from "../src/oauth.js";
 import { applySettings } from "../src/admin.js";
 import { keyId, _resetRate } from "../src/profiles.js";
 
@@ -863,4 +863,15 @@ test('authorize GET: 60 unknown per address, never throttle approved DCR or URL 
   assert.equal((await call(env,ctx,'/oauth/authorize',{headers:{'cf-connecting-ip':'192.0.2.41'}})).status,400);
   for(const id of [dcr,url]) assert.equal((await consent(env,ctx,id)).status,200);
   assert.equal((await call(env,ctx,'/oauth/authorize')).status,429);
+});
+
+test('only signed client IDs can omit expiry; all other kinds require a finite future time',async()=>{
+  const env={RUNNER_KEY};
+  const now=1000;
+  for(const kind of ['gmc','gmq','gmk','gma','future']){
+    const read=async payload=>verify(env,kind,await sign(env,kind,payload),now);
+    assert.deepEqual(await read({}),kind==='gmc'?{}:null);
+    for(const exp of [null,false,0,999,1000,'1001',{},[]])assert.equal(await read({exp}),null);
+    assert.deepEqual(await read({exp:1001}),{exp:1001});
+  }
 });

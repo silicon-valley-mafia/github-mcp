@@ -279,3 +279,26 @@ test("extra App: overlapping pulls run in order; a slow older answer cannot rest
   assert.equal(await x.resolve({ owner: "friend", repo: "r" }), null, "the newer (revoked) state wins");
   assert.deepEqual(x.owners(), []);
 });
+
+test('App JWT validates method and canonical pathname before dispatch, independently of command builder',async()=>{
+  const f=fake({installs:[{id:1,account:{login:'me'}}],reach:{}});
+  const app=make(f);
+  await app.init();
+  const start=f.calls.length;
+  let dispatched=0;
+  const call=(path,method='GET')=>app.fullAppJwtFetch({name:'fapp',path,method,onDispatch:()=>dispatched++});
+  for(const path of ['/app/../user','/app/./x','/app/%2E%2e/x','/app/.%2e/x','/app/%252f','/app/a%2Fb',
+    '/app/a%5cb','/app/a\\b','/app/%','/app/x#frag','/application','//example.org/app','/app/..\\x',null])
+    assert.match((await call(path)).problem,/canonical/);
+  for(const method of ['HEAD','TRACE','OPTIONS','get','',null,{}])
+    assert.match((await call('/app',method)).problem,/method/);
+  assert.equal(dispatched,0);
+  assert.equal(f.calls.length,start);
+  for(const method of ['GET','POST','PUT','PATCH','DELETE']){
+    const path='/app/hook/config?q=a%2Fb';
+    assert.ok((await call(path,method)).response);
+    assert.equal(f.calls.at(-1).u,path);
+  }
+  assert.ok((await call('/app?page=1')).response);
+  assert.equal(dispatched,6);
+});

@@ -1488,8 +1488,10 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     if (b.action === "find") return j(findCommands(b));
     if (b.action === "schema") { const c = faCatalog().get(String(b.command || "")); return c ? j(schemaOf(c)) : j({ error: "unknown command" }, 404); }
+    const confirmRun = () => j({ confirm: true, error: "Review this request before running it. Send confirm: true to execute or dry_run: true to preview. Nothing was sent." }, 409);
     if (b.action === "graphql") {
       if (typeof b.graphql !== "string" || !b.graphql.trim() || b.graphql.length > 100000) return j({ error: "graphql: the GraphQL document (up to 100,000 characters)" }, 400);
+      if (b.dry_run !== true && b.confirm !== true) return confirmRun();
       const cfg = normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null));
       if (!cfg.app) return j({ error: "choose the App first (above)" }, 400);
       const args = { action: "graphql", graphql: b.graphql, variables: b.variables && typeof b.variables === "object" ? b.variables : undefined, account: b.account ? String(b.account) : undefined, dry_run: b.dry_run === true };
@@ -1514,6 +1516,7 @@ async function handleAdminLocked(request, env, path, deps) {
       const args = { command: String(b.command || ""), params: b.params, query: b.query, body: b.body, account: b.account || undefined, dry_run: b.dry_run === true };
       const c = faCatalog().get(args.command);
       if (!c) return j({ error: "unknown command" }, 404);
+      if (!args.dry_run && b.confirm !== true) return confirmRun();
       const cfg = normFullAppCfg(await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null));
       if (!cfg.app) return j({ error: "choose the App first (above)" }, 400);
       const out = deps.runnerFullApp ? await deps.runnerFullApp(env, args, { ...cfg, on: true }) : { error: "not available" };
@@ -2622,8 +2625,8 @@ async function faSet(on){if(on!==false&&$("faon").checked&&!faWasOn&&!confirm("S
 $("faacc").onclick=async()=>{$("faaccmsg").textContent="asking the runner\u2026";$("faaccout").innerHTML="";const {s,d}=await api("/admin/api/fullapp",{action:"accounts"},60000);if(s!==200||d.error||d.isError){$("faaccmsg").innerHTML='<span class="err">'+esc(d.error||d.text||("error "+s))+'</span>';return}let r;try{r=JSON.parse(d.text)}catch(e){$("faaccmsg").textContent=d.text;return}$("faaccmsg").textContent=r.accounts.length+" approved installation(s) of "+r.app;
 $("faaccout").innerHTML='<table><thead><tr><th>account</th><th>type</th><th>missing permissions</th></tr></thead><tbody>'+(r.accounts.length?r.accounts.map((a)=>'<tr><td>'+esc(a.account)+'</td><td>'+esc(a.type||"")+'</td><td>'+(a.missing_permissions===undefined?'<span class="muted">GitHub did not say</span>':a.missing_permissions?'<details><summary class="warn">'+a.missing_permissions+' missing</summary><code>'+esc(a.missing.join(" "))+'</code></details>':'<span class="ok">none - every command can run</span>')+'</td></tr>').join(""):'<tr><td colspan="3" class="muted">none approved yet (GitHub Apps page)</td></tr>')+'</tbody></table>'};
 const faGql=async(dry)=>{const q=$("fagq").value.trim();if(!q){$("fagmsg").textContent="write a query first";return}let v;if($("fagv").value.trim()){try{v=JSON.parse($("fagv").value)}catch(e){$("fagmsg").textContent="variables: not valid JSON";return}}
-const mut=q.indexOf("mutation")>=0;if(!dry&&mut&&!confirm("\u26a0 RISK 5: a GraphQL mutation can change or delete anything the App reaches.\\n\\nRun it for real?")){$("fagmsg").textContent="not run";return}$("fagmsg").textContent=dry?"preparing\u2026":"running\u2026";
-const {s,d}=await api("/admin/api/fullapp",{action:"graphql",graphql:q,variables:v,account:$("faga").value.trim()||undefined,dry_run:dry},120000);$("fagmsg").textContent=faOutcome(s,d,dry);$("fagout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
+const mut=q.indexOf("mutation")>=0;if(!dry&&!confirm(mut?"\u26a0 RISK 5: a GraphQL mutation can change or delete anything the App reaches.\\n\\nRun it for real?":"Run this GraphQL query for real?")){$("fagmsg").textContent="not run";return}$("fagmsg").textContent=dry?"preparing\u2026":"running\u2026";
+const {s,d}=await api("/admin/api/fullapp",{action:"graphql",graphql:q,variables:v,account:$("faga").value.trim()||undefined,dry_run:dry,...(dry?{}:{confirm:true})},120000);$("fagmsg").textContent=faOutcome(s,d,dry);$("fagout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
 $("fagdry").onclick=()=>faGql(true);$("fagrun").onclick=()=>faGql(false);
 $("fasave").onclick=()=>faSet();$("faoff").onclick=()=>faSet(false);
 $("fapol").addEventListener("change",(e)=>{const q=e.target.closest("[data-fq]");if(!q||!q.value)return;const i=q.closest("tr").querySelector("[data-fp]");const rest=i.value.split(",").join(" ").split(" ").filter((x)=>x&&!(x.length===1&&"12345".indexOf(x)>=0)&&["off","on","yes","all","no","none","-"].indexOf(x.toLowerCase())<0&&x.toLowerCase().indexOf("risk")!==0);i.value=q.value==="off"?"off":[q.value].concat(rest).join(" ");q.value="";faChips(q.closest("tr"))});
@@ -2644,7 +2647,7 @@ query=Object.keys(qf).length||qj?Object.assign({},qf,qj||{}):undefined;body=bj!=
 // Phase 1 D2 (2026-12-16): the route answers 200 with {error} when the runner was asleep or the call never reached
 // GitHub - that is "not run", never "done".
 function faOutcome(s,d,dry){if(s!==200)return "error "+s+(d&&d.error?": "+d.error:"");if(d&&d.error)return (d.outcome_unknown&&!dry?"outcome unknown - check before you run it again: ":"not run: ")+d.error;if(d&&d.isError)return "refused / failed";return dry?"preview ready (nothing was sent)":"done"}
-const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);return}if(!dry&&faCmd&&faCmd.risk===4&&!confirm("Run "+faCmd.command+" (risk "+faCmd.risk+": "+faCmd.risk_text+") for real?"))return;if(!dry&&faCmd&&faCmd.risk>=5&&!confirm("\u26a0 RISK 5 ("+faCmd.risk_text+")\\n\\nRun "+faCmd.command+" for real? This can change or delete things account-wide.")){$("farmsg").textContent="not run";return}$("farmsg").textContent=dry?"preparing\u2026":"running\u2026";const {s,d}=await api("/admin/api/fullapp",a,120000);$("farmsg").textContent=faOutcome(s,d,dry);$("farout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
+const faRun=async(dry)=>{const a=faArgs(dry);if(a.error){rmsg("farmsg",400,a);return}if(!dry&&faCmd&&faCmd.risk<5&&!confirm("Run "+faCmd.command+" (risk "+faCmd.risk+": "+faCmd.risk_text+") for real?"))return;if(!dry&&faCmd&&faCmd.risk>=5&&!confirm("\u26a0 RISK 5 ("+faCmd.risk_text+")\\n\\nRun "+faCmd.command+" for real? This can change or delete things account-wide.")){$("farmsg").textContent="not run";return}$("farmsg").textContent=dry?"preparing\u2026":"running\u2026";if(!dry)a.confirm=true;const {s,d}=await api("/admin/api/fullapp",a,120000);$("farmsg").textContent=faOutcome(s,d,dry);$("farout").textContent=typeof d.text==="string"?d.text:JSON.stringify(d,null,1)};
 $("fadry").onclick=()=>faRun(true);$("fago").onclick=()=>faRun(false);
 faLoad();
 $("mset").onclick=async()=>{const mv=$("mode").value;if(curMode==="both"&&mv!=="both"&&!confirm(mv==="either"?"Weaken login to 'either'? Then the passcode OR the master password alone opens this page.":"Go back to the default (ADMIN_LOGIN_MODE)? If that is 'either', the passcode OR the master password alone opens this page."))return;const {s,d}=await api("/admin/api/mode",{mode:mv});$("mmsg").textContent=s===200?"applied":d.error;load()};

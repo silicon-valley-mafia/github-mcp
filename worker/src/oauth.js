@@ -78,7 +78,9 @@ export async function verify(env, kind, tok, now = Date.now()) {
     if (!(await crypto.subtle.verify("HMAC", k, unb64u(p[2]), enc.encode(`${kind}.${p[1]}`)))) return null;
     o = JSON.parse(new TextDecoder().decode(unb64u(p[1])));
   } catch { return null; }
-  if (!o || typeof o !== "object" || (o.exp && now > o.exp)) return null;
+  if (!o || typeof o !== "object" || Array.isArray(o)) return null;
+  // Only a registered client ID may omit expiry. New token kinds default to expiring.
+  if ((kind !== "gmc" || Object.hasOwn(o, "exp")) && (!Number.isFinite(o.exp) || now >= o.exp)) return null;
   return o;
 }
 
