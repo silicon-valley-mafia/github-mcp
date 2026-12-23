@@ -65,6 +65,7 @@ export function adminAlerts({ health = null, live = null, extra = null, tokenSta
     if (c.audit === false) add("info", "AUDIT=off: tool calls are not written to the audit log");
     if (c.admin_password === false) add("warn", "secret ADMIN_MASTER_PASSWORD is not set: login rests on the one-time passcode alone");
   }
+  if(live?.log_rerouted)add('warn','Log writes: an unavailable repository was replaced after two failures. Check storage rotation and history.');
   // #162 step 1: the runner's repository size watch (GitHub advises ~1 GB per repository).
   for (const r of (live && live.storage && live.storage.repos) || []) {
     const what = `${r.repo} (${(r.roles || []).join(", ") || "log"})`;

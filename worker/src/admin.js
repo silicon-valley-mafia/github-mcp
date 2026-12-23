@@ -1,3 +1,4 @@
+import {logConfig,logFields,logKey,cardScript} from './admin-next/log-writes.js';
 import { home, minutes as sessionMinutes, scope as stopScope, rememberChecks } from './admin-next/home.js';
 import { homeQuota } from './cf-quota.js';
 import {readCron,recentSettings} from './cron-state.js';
@@ -857,6 +858,8 @@ async function adminAttempt(request, env, path, deps) {
   // against the newest admin doc like every lock-free request (the state lock is held for that read only).
   if (timedAdminOn(env) && (path === TIMED_PREVIEW_PATH || path === TIMED_GRANTS_PATH || path === TIMED_FEATURE_PATH) && request.method === "POST") return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (path === '/admin/next-data/agent-review' && request.method === 'POST') return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
+  if(path==='/admin/api/log-writes' && request.method==='POST' && request.headers.get('x-log-flush')==='1')
+    return handleAdminLocked(request,env,path,{...deps,lockFree:true});
   if (await eventsFlushRequest(request, path)) return handleAdminLocked(request, env, path, { ...deps, lockFree: true });
   if (await adminLockFree(request, path)) return withNamedLock(env, "admin-slow", () => handleAdminLocked(request, env, path, { ...deps, lockFree: true }));
   // Check login and the capped body before any external validation. Replay the
@@ -895,6 +898,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (!s) return notFound(); // admin page is off: look exactly like a missing route
 
   if (request.method === 'GET') {
+    if(path==='/admin/assets/log-writes.js')return new Response(cardScript,{headers:{'content-type':'text/javascript; charset=utf-8','cache-control':'no-store','x-content-type-options':'nosniff'}});
     if (path.startsWith('/admin/assets/')) return nextAsset(path) || notFound();
     if (path === '/admin/next' || path.startsWith('/admin/next/')) {
       return nextPage(await sessionOk(request, s), loginMode(s, env), randomHex(16), pageBuild(env),env.ADMIN_UI==='new',retirementDue(env));
@@ -964,6 +968,26 @@ async function handleAdminLocked(request, env, path, deps) {
       if (!(error instanceof AdminBodyError) || error.message === 'too large' || !timedAdminOn(env) ||
           ![TIMED_PREVIEW_PATH, TIMED_GRANTS_PATH, TIMED_FEATURE_PATH].includes(path)) throw error;
     }
+  }
+  if(path==='/admin/api/log-writes'){
+    if(request.method==='GET'){
+      const saved=await env.STATE.get(logKey,'json');
+      return j({values:logConfig(saved??{}),fields:logFields,live:await deps.logRunners(env,false)});
+    }
+    if(request.method!=='POST')return notFound();
+    if(deps.lockFree && postBody?.action==='flush'){
+      await logLocked(env,'Log writes: owner requested Flush now');
+      const live=await deps.logRunners(env,true);
+      return j({live,message:!live.length?'No reporting runner online.':live.every(x=>!x.journal_pending)?'Flush complete.':'Records remain queued for retry.'});
+    }
+    if(deps.lockFree || postBody?.action!=='save' || !postBody.values ||
+       Object.keys(postBody.values).length!==Object.keys(logFields).length)return j({error:'Expected all log settings.'},400);
+    let values;
+    try {values=logConfig(postBody.values)}catch(e){return j({error:e.message},400)}
+    await env.STATE.put(logKey,JSON.stringify(values));
+    logEvent(s,'Log writes: owner updated settings');
+    await saveState(env,s);
+    return j({ok:true,values});
   }
   if (path === '/admin/next-data/settings' && request.method === 'POST') {
     const choice = postBody?.ADMIN_UI;
@@ -1978,6 +2002,7 @@ ${showFallback?fallbackPanel:''}${showInbox?inboxPanel:''}
 <h2>Runner settings</h2><p class="muted">Repo variables the runner reads when it <b>starts</b> (a running runner keeps its values until it stops after 15 idle minutes or is restarted). Empty = default (the variable is deleted); <code>off</code> = no limit. An LLM can change the same variables (e.g. <code>gh variable set UPLOAD_MAX_OPEN --body 500</code>).</p>
 <table><thead><tr><th>variable</th><th>value</th><th>default</th><th>allowed</th><th>meaning</th></tr></thead><tbody id="rsrows"></tbody></table>
 <p><button id="rssave">Save runner settings</button> <span id="rsmsg"></span></p>
+<div id="logWritesHost"></div>
 <fieldset id="cf-settings" disabled>
 <legend>Cloudflare quota settings</legend>
 <p>Use the deployed CF_QUOTA_SAVER value (default off) or override it here. Changes need no deploy.</p>
@@ -2719,7 +2744,7 @@ $("evmore").onclick=()=>{if(evW&&evW.next)evOpen(evW.path,evW.next)};
 $("evclose").onclick=()=>{evW=null;$("evview").hidden=true};
 /* end events card */
 load();
-</script></body></html>`;
+</script>${V==='server'||V==='all'?`<script nonce="${nonce}" src="/admin/assets/log-writes.js"></script>`:''}</body></html>`;
   return new Response(html, {
     headers: {
       "content-type": "text/html; charset=utf-8", "cache-control": "no-store", "x-frame-options": "DENY", "referrer-policy": "no-referrer",

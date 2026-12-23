@@ -260,7 +260,7 @@ export function makeAuditLog({ repoSpec, appendText, local = false, branch = aud
 // also = [{ path, update(oldText) -> newText }]: more files rewritten in the SAME commit (#160 usage rollup); a retry
 // re-reads them, so an update is applied exactly once. A failing update never blocks the audit lines.
 export function makeAuditAppend(gh, commitChanges) {
-  return async ({ owner, repo, branch, path, message, text, also = [] }) => {
+  return async ({ owner, repo, branch, path, message, text, also = [], project }) => {
     const enc = path.split("/").map(encodeURIComponent).join("/");
     return commitChanges(gh, {
       owner, repo, branch, message,
@@ -269,6 +269,7 @@ export function makeAuditAppend(gh, commitChanges) {
         try {
           old = await gh("GET", `/repos/${owner}/${repo}/contents/${enc}?ref=${head}`, undefined, { accept: "application/vnd.github.raw", raw: true });
         } catch (e) { if (e.status !== 404) throw e; }
+        if(project)({text,also}=project(old));
         const sep = old.length && old[old.length - 1] !== 0x0a ? "\n" : "";
         const files = [{ path, bytes: Buffer.concat([old, Buffer.from(sep + String(text), "utf8")]) }];
         for (const x of also) {
@@ -340,7 +341,9 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
       let events = [];
       try { const b = JSON.parse(Buffer.concat(chunks).toString("utf8")); events = Array.isArray(b.events) ? b.events : []; } catch {}
       if (tally) for (const e of events.slice(0, 200)) tally.add(cleanEvent(e));
-      const n = audit.add(events.slice(0, 200));
+      let n;
+      try {n=audit.add(events.slice(0,200))}
+      catch {res.writeHead(503,{'content-type':'application/json'});res.end('{"error":"audit journal unavailable"}');return}
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, enabled: audit.enabled, buffered: n }));
       return;
@@ -368,7 +371,10 @@ export function withAudit(httpHandler, audit, keyOk, tally = null) {
         if(partial)Object.assign(event,partial);
       }
       if (tally) for (const e of events) tally.add(e);
-      if (audit.enabled) audit.add(events);
+      if (audit.enabled) {
+        try {audit.add(events)}
+        catch {console.error('Audit journal unavailable; tool already dispatched, do not replay the tool')}
+      }
       return end(c, ...rest);
     };
     return httpHandler(req, res);

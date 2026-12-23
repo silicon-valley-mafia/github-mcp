@@ -40,6 +40,11 @@ async function classicMore(context,base) {
       await received;
     }
     await old.goto(base+'/admin/server');
+    await old.locator('#lw-LOG_FLUSH_SECONDS').fill('61');
+    await send('#lwSave','log-writes');
+    await old.click('#lwRefresh');
+    await send('#lwFlush','log-writes');
+    await old.locator('#logWrites [role=status]').filter({hasText:/Flush complete|No reporting runner/}).waitFor();
     await old.locator('[data-rs=QUEUE_SHARE_MAX]').fill('63');
     await send('#rssave','runner-settings');
     await send('#lnone','listed');
@@ -1043,6 +1048,20 @@ async function exercise(browser, width, height, colorScheme) {
           await page.waitForURL(current+'/'+section);
           await page.getByRole('heading',{name:title,level:1}).waitFor();
           if(section==='server') {
+            await page.locator('#lwSave').waitFor();
+            for(const e of await page.locator('#logWrites input,#logWrites button').all())seen.add(await e.evaluate(key));
+            for(const input of await page.locator('#logWrites input').all()){
+              await click(input);
+              if(await input.getAttribute('type')==='checkbox')await click(input);
+            }
+            await page.locator('#lw-LOG_FLUSH_SECONDS').fill('62');
+            await click('#lwSave');
+            await page.locator('#logWrites [role=status]').filter({hasText:'Saved.'}).waitFor();
+            assert.equal(JSON.parse(server.m.get('log_writes_v1')).LOG_FLUSH_SECONDS,62);
+            await click('#lwRefresh');
+            await click('#lwFlush');
+            await page.locator('#logWrites [role=status]').filter({hasText:/Flush complete|No reporting runner/}).waitFor();
+            assert.match(server.m.get('admin'),/owner requested Flush now/);
             await click(control('ADMIN_UI'));
             await control('ADMIN_UI').selectOption({label:'new'});
             await click(button('Review default'));

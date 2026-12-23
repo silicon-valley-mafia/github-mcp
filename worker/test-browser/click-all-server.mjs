@@ -216,6 +216,7 @@ export async function startAdmin({ workerModule = process.env.WORKER_MODULE, lis
     }
     m.set('runner',JSON.stringify({transport:'vpc',run_id:'123',at:Date.now()}));
     env.RUNNER_VPC={async fetch(url,init){
+      if(url.endsWith('/log-writes'))return J(200,{batches:12,files_per_batch:2,api_calls_saved:48,last_flush:'2026-01-01T00:00:00Z',journal_pending:init.method==='POST'?0:3});
       if(url.endsWith('/status'))return J(200,{storage:{roles:active,
         repos:[{repo:'me/site',size_mb:801,level:'warn'}],rollover:{pending:env.WAKE_LOCK?.state.plan?.source,lastByRole:{pc_inbox:{at:1700000000000}}}}});
       if(url.endsWith('/storage/rotate')) {

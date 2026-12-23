@@ -49,6 +49,57 @@ async function loggedIn(env) {
 }
 const writes = () => calls.filter((c) => c.url.includes("/actions/variables") && c.method !== "GET");
 
+import {logFields,logConfig,logKey,cardScript} from '../src/admin-next/log-writes.js';
+test('Log writes: strict settings and default, minimum, maximum and help for every control',()=>{
+  assert.equal(Object.keys(logFields).length,9);
+  for(const [key,[label,def,help,lo,hi]] of Object.entries(logFields)){
+    assert.ok(label && help);
+    assert.equal(logConfig()[key],def);
+    const flag=typeof def==='boolean';
+    for(const v of flag?[true,false]:[lo,hi])assert.equal(logConfig({[key]:v})[key],v);
+    for(const v of flag?[1,'off',null]:[lo-1,hi+1,1.5,null])assert.throws(()=>logConfig({[key]:v}));
+  }
+  assert.throws(()=>logConfig({journal:false}));
+  assert.throws(()=>logConfig({critical:false}));
+  new Function(cardScript);
+});
+
+test('Log writes: signed admin only, saved KV reaches authenticated pull, live flush is logged',async()=>{
+  const env=setup(),cookie=await loggedIn(env),path='/admin/api/log-writes';
+  const body={action:'flush'},headers={'x-log-flush':'1'};
+  assert.equal((await call(env,path,{body,headers})).r.status,401);
+  assert.equal((await call(env,path,{body,cookie,headers:{...headers,origin:'https://other.invalid'}})).r.status,403);
+  const values=logConfig({LOG_BATCH_FILES:4,LOG_FLUSH_SECONDS:17});
+  assert.equal((await call(env,path,{cookie,body:{action:'save',values:{...values,LOG_BATCH_FILES:1}}})).r.status,400);
+  assert.ok(!env.STATE.m.has(logKey));
+  assert.equal((await call(env,path,{cookie,body:{action:'save',values}})).r.status,200);
+  assert.deepEqual(JSON.parse(env.STATE.m.get(logKey)),values);
+  const pull=await call(env,'/runner/tokens',{method:'GET',headers:{'x-runner-key':RUNNER_KEY,'x-log-settings':'1'}});
+  assert.deepEqual(JSON.parse(pull.r.headers.get('x-log-settings')),values);
+  let flushed=0;
+  env.STATE.m.set('runner',JSON.stringify({transport:'vpc',run_id:'123',at:Date.now()}));
+  env.RUNNER_VPC={async fetch(url,init){
+    if(url.endsWith('/log-writes') && init.method==='POST')flushed++;
+    return Response.json({batches:2,files_per_batch:3,api_calls_saved:4,journal_pending:0,private:'not public'});
+  }};
+  const result=await call(env,path,{body,cookie,headers});
+  assert.equal(flushed,1);
+  assert.equal(result.d.live[0].batches,2);
+  assert.equal(result.d.live[0].private,undefined);
+  assert.match(env.STATE.m.get('admin'),/owner requested Flush now/);
+  for(const route of ['/admin/server','/admin/next/more/server']){
+    const r=await worker.fetch(new Request('https://x.workers.dev'+route,{headers:{cookie}}),env,ctx);
+    const html=await r.text();
+    if(route==='/admin/server')assert.match(html,/script nonce="[a-f0-9]+" src="\/admin\/assets\/log-writes.js"/);
+    else {
+      assert.doesNotMatch(html,/assets\/log-writes.js/);
+      const src=html.match(/data-server="([^"]+)"/)[1];
+      const asset=await worker.fetch(new Request('https://x.workers.dev'+src,{headers:{cookie}}),env,ctx);
+      assert.match(await asset.text(),/Flush now/);
+    }
+  }
+});
+
 test("needs the admin page and a login", async () => {
   const env = setup();
   assert.equal((await call(env, "/admin/api/runner-settings", { method: "GET" })).r.status, 404, "page off");

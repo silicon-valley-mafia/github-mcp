@@ -124,6 +124,12 @@ To update both references, run `node scripts/gen-env-docs.mjs` from the reposito
 | `LOAD_PIECES` | job, runner | Number of chunks per load-test upload. |
 | `LOAD_PIECE_KB` | job, runner | Load-test chunk size in KB. |
 | `LOCAL_LOG_TAIL` | runner | Opt in to local log-tail publication. |
+| `LOG_BATCH` | runner | Combine compatible journal writes. Saved admin settings override startup values. Urgent events still flush immediately. Default on; on/off. |
+| `LOG_BATCH_FILES` | runner | Maximum files per publication, including usage and index files. Default 100; 2–200. |
+| `LOG_BATCH_KB` | runner | Early flush threshold in KiB. A single record is never split. Default 256; 1–16384. |
+| `LOG_COALESCE_HEARTBEATS` | runner | Keep one ordinary heartbeat per minute. Default on; on/off. |
+| `LOG_FLUSH_SECONDS` | runner | Seconds between drains. Without a saved setting or this override, an explicit AUDIT_FLUSH_MS takes precedence. Low quota can extend the interval. Default 60; 1–3600. |
+| `LOG_GROUP_KEEPER` | runner | Publish completed job logs together with their monthly index. Default on; on/off. |
 | `LOG_KEEP_BRANCH` | runner | Branch for saved runner logs. |
 | `LOG_KEEP_EVERY_MIN` | job, runner, vars | Logs: look for finished runner job logs to copy to LOG_KEEP_REPO every this many minutes (5 .. 720). Needs LOG_KEEP_REPO. Default 30; 5–720 minutes. |
 | `LOG_KEEP_FIRST_MIN` | runner | Delay in minutes before the first finished-job log sweep. |
@@ -133,6 +139,9 @@ To update both references, run `node scripts/gen-env-docs.mjs` from the reposito
 | `LOG_KEEP_REPO_OLD` | job, vars, worker | Retired runner log repositories retained for historical reads. |
 | `LOG_KEEP_TOKEN` | runner | Dedicated private log destination credential. |
 | `LOG_KEEP_WORKFLOW` | runner | Workflow filename for finished-job log collection. Defaults to the filename in GITHUB_WORKFLOW_REF; unknown workflow disables collection. |
+| `LOG_SHUTDOWN_RETRIES` | runner | Additional delivery attempts after the initial shutdown flush. Default 20; 1–100. |
+| `LOG_SHUTDOWN_SECONDS` | runner | Final retry window in seconds, bounded by the outer shutdown deadline. Default 20; 1–60. |
+| `LOG_SKIP_IDENTICAL` | runner | Skip unchanged log tails and avoid empty commits. Default on; on/off. |
 | `MAX_MINUTES` | job, runner, vars | Longest a runner serves before it stops (20 .. 345; GitHub ends a job at 6 hours). Lower only to test the hand-over. Default 345; 20–345 minutes or off. |
 | `MCP_ALLOWED_ORIGINS` | job, runner, vars, worker | Origins permitted to make browser-originated MCP requests. |
 | `MCP_AUDIT_DURABLE` | runner | Set 1 to use the durable local audit journal. |

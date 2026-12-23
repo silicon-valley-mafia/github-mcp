@@ -1,3 +1,5 @@
+import {logWrites} from './log-writes.js';
+import {request} from '../core/api.js';
 import {action,element,link,undoToast} from '../ui/components.js';
 import {preferencePage} from './preference.js';
 import {canonicalRunnerSetting} from '../../../src/runner-settings.js';
@@ -177,6 +179,7 @@ export function serverPage() {
     action('Review default',()=>preferencePage(select.value)));
   root.append(box);
   loadPanel(root,'Runner settings',async box=>runner(box,await api('runner-settings')));
+  logWrites(root,{element,action,request});
   loadPanel(root,'Direct tools',async box=>listed(box,await api('state')));
   loadPanel(root,'Repository targets',async box=>repos(box,await api('repos')));
   loadPanel(root,'Cloudflare saver',async box=>{
