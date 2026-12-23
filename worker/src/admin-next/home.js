@@ -3,6 +3,7 @@ import { loadExtra, publicView, loadRunnerStatus } from '../extra-tokens.js';
 import { FULL_APP_CFG_KEY, normFullAppCfg } from '../full-app.js';
 import { adminAlerts } from '../admin-status.js';
 import { homeQuota } from '../cf-quota.js';
+import { signingStatus } from '../signing-key.js';
 
 const checks = new Map();
 export function rememberChecks(env, runs) {
@@ -34,6 +35,8 @@ export async function home(env, s, clientKeys, clean) {
     configured:{profiles:env.PROFILES !== 'off', admin_password:!!env.ADMIN_MASTER_PASSWORD}};
   const paused = data.paused || null;
   const alerts = [];
+  const signing=signingStatus(env);
+  if(signing.error)alerts.push({level:'error',text:signing.error,action:'Signing status',target:'/admin'});
   function add(items, action, target) {
     for (const {level,text} of items) alerts.push({level,text:clean(text),action,target});
   }

@@ -40,6 +40,8 @@ then run.
 - Switched off for the server (admin page -> App commands) = hidden and refused for every connection, at once.
 - Per connection (admin page): `off` (default), or the highest risk 1-5 plus optional `+pattern` (allow only
   these) / `-pattern` (never these): command names with `*`, `perm:<permission>`, `kind:R|O|U|E`, `cat:<category>`.
+  At most 4 `*` characters per pattern, including consecutive ones. With `perm:` or `cat:` denies,
+  GraphQL requires the exact `+graphql-query` or `+graphql-mutation` name; direct denies still win.
 - Every call is also judged exactly like the equivalent `github_api` request: level (read-only / read-write /
   full), repository list, write branches, protected paths, workflow files and the code guard, API rules.
 - Read-only connections get a token GitHub itself limits to reading.
@@ -73,7 +75,9 @@ then run.
   Deliveries require an approved installation inside `ALLOWED_OWNERS`. Outside that list, approval
   succeeds with a warning: ordinary tools can use the installation, but App commands cannot target it.
 - **Risk by arguments**: `update-a-repository` that changes only harmless fields (description, homepage, feature
-  switches, merge options, template / forking flags) is risk 3; renaming, visibility or archiving stays risk 5.
+  switches, merge options) is risk 3; renaming, visibility or archiving stays risk 5. `allow_forking` and
+  `is_template` are risk 3 only for a verified public target, otherwise risk 5 (including private and internal).
+  A preview can read public metadata; execution verifies visibility again. Template creation checks both owners.
 - **Missing permissions**: `{action: "accounts"}` lists, per approved installation, the catalog permissions it does
   not have; a dry run shows `permissions_needed` and `installation_lacks`; when GitHub answers 403 / 404 the error
   names the permission the installation lacks.

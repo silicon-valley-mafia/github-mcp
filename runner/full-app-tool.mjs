@@ -7,7 +7,7 @@
 // connections get a GitHub-limited read-only installation token; writes to .github/workflows, guarded server code,
 // .git and protected paths are refused like github_api does, and merges / ref moves that would bring in workflow
 // changes are checked with the same workflow guard.
-import { deploymentOwners, catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, fieldHints } from "../worker/src/full-app.js";
+import { deploymentOwners, catalog, actionOf, toRequest, accountOf, policyProblem, findCommands, schemaOf, permissionsList, row, FULL_APP_SOURCE, RISK_TEXT, accountVisible, missingPerms, missingForApp, graphqlCommand, effectiveCommand, publicTarget, fieldHints } from "../worker/src/full-app.js";
 import { parseApiCall, graphqlIsWrite, COPY_API_RE, pathMatches } from "../worker/src/profiles.js";
 import { noteRisk, fullAppNow, workflowsAllowed, guardedCodeDir, guardedText, deniedPathOf, uncheckableWriteRefusal } from "./call-context.mjs";
 import { checkApiWorkflows } from "./workflow-guard.mjs";
@@ -323,7 +323,11 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (action !== "run") fail("action must be run, find, schema, permissions, accounts or graphql"); // baOC02 round 2
     const c0 = catalog().get(String(args.command || ""));
     if (!c0) fail(`unknown command "${String(args.command || "").slice(0, 80)}"; find one with {find: "words"}`);
-    const c = effectiveCommand(c0, args); // risk by arguments (same function as the Worker)
+    let c = effectiveCommand(c0,args);
+    const lower = c.name==='update-a-repository' && c.risk===5 ? effectiveCommand(c0,args,true) : c;
+    const verifyPublic = lower.risk<c.risk;
+    // Preflight policy before minting. Only the authenticated read below can lower risk.
+    if(verifyPublic)c=lower;
     const why = policyProblem(ctx.policy, c);
     if (why) fail(why);
     if (ctx.readOnly && c.effect !== "read") fail(`"${c.name}" is a ${c.effect} command and this connection is read-only`);
@@ -338,7 +342,13 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (w) fail(w);
     let account = accountOf(c, args);
     if (account) checkTarget(ctx, account);
+    if(c.name==='create-a-repository-using-a-template' && req.body?.owner)checkTarget(ctx,req.body.owner);
     if (args.dry_run === true) {
+      if(verifyPublic){
+        // A preview never mints a token or sends the proposed change.
+        c=effectiveCommand(c0,args,await publicTarget(fetchImpl,req.path));
+        if(policyProblem(ctx.policy,c))throw Error('full_app: risk 5 unless public visibility is confirmed. Nothing changed.');
+      }
       stats.dry_runs++;
       const accs = (appTokens && appTokens.fullAppAccounts ? appTokens.fullAppAccounts(ctx.app) || [] : []).filter((x) => visible(ctx, x.account));
       const acc = account || (accs.length === 1 ? accs[0].account : null);
@@ -358,6 +368,11 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     // gaOA01 #8: never name other approved accounts to a repo-limited connection
     if (t.problem) fail(c.installation ? `no approved installation on "${account}"` : 'user is not signed in or user sign-ins unavailable');
     checkTarget(ctx,t.account);
+    if(verifyPublic){
+      c=effectiveCommand(c0,args,await publicTarget(fetchImpl,req.path,t.token));
+      const reason=policyProblem(ctx.policy,c);
+      if(reason)throw Error(`full_app: ${reason}. Public visibility not confirmed; nothing changed.`);
+    }
     // #126 merges / ref moves that bring in workflow changes, with the App's own token
     if (c.effect !== "read") {
       // baOC02 rounds 13-14: fork sync / fork / template copy bring in another repository's files (workflows included)

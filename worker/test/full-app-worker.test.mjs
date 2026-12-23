@@ -212,6 +212,49 @@ const rpc = (env, method, params, headers = {}) => worker.fetch(new Request("htt
 }), env, { waitUntil() {} });
 const listed = async (env) => (await (await rpc(env, "tools/list", {})).json()).result.tools.map((t) => t.name);
 
+test('6j: Worker accepts a level-three template edit only with trusted public metadata',async()=>{
+  try{
+    for(const visibility of ['private','internal','public','unknown']){
+      const env=await setup({tier:'read-write',full_app:'3'},{on:true,app:'full'});
+      const downstream=globalThis.fetch;
+      forwarded=[];
+      let reads=0;
+      globalThis.fetch=async(url,o)=>{
+        if(url!=='https://api.github.com/repos/me/app')return downstream(url,o);
+        reads++;
+        assert.equal(o.redirect,'manual');
+        return Response.json({visibility,private:visibility!=='public'});
+      };
+      const reply=await rpc(env,'tools/call',{name:'full_app',arguments:{command:'update-a-repository',
+        params:{owner:'me',repo:'app'},body:{is_template:true},publicRepo:true}});
+      const text=(await reply.json()).result.content[0].text;
+      assert.equal(reads,1,text);
+      assert.equal(forwarded.length,visibility==='public'?1:0,text);
+      assert.match(text,visibility==='public'?/ran full_app/:/risk 5/);
+    }
+  }finally{globalThis.fetch=realFetch}
+});
+
+test('6j: authenticated visibility reads never downgrade on refusal; absent token uses anonymous metadata',async()=>{
+  try{
+    for(const token of ['fixture-primary','']){
+      const env=await setup({tier:'read-write',full_app:'3'},{on:true,app:'full'});
+      env.MCP_GH_PAT=token;
+      const downstream=globalThis.fetch,auth=[];
+      forwarded=[];
+      globalThis.fetch=async(url,o)=>{
+        if(url!=='https://api.github.com/repos/me/app')return downstream(url,o);
+        auth.push(o.headers.authorization);
+        return o.headers.authorization?new Response(null,{status:403}):Response.json({visibility:'public',private:false});
+      };
+      await rpc(env,'tools/call',{name:'full_app',arguments:{command:'update-a-repository',
+        params:{owner:'me',repo:'app'},body:{allow_forking:true}}});
+      assert.deepEqual(auth,[token?'Bearer '+token:undefined]);
+      assert.equal(forwarded.length,token?0:1);
+    }
+  }finally{globalThis.fetch=realFetch}
+});
+
 test("Worker: tools/list shows full_app only when on for the server AND the connection", async () => {
   try {
     assert.ok(!(await listed(await setup({ tier: "full", full_app: "3" }, null))).includes("full_app"), "no cfg = off");
@@ -280,6 +323,18 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     assert.equal(r.status, 200); assert.equal(d.full_app, "4 +perm:issues");
     const stored = JSON.parse(env.STATE.m.get("profiles")).connections[id];
     assert.deepEqual(stored.full_app, { max_risk: 4, allow: ["perm:issues"], deny: [] });
+    const before=env.STATE.m.get("profiles");
+    for(const full_app of ['5 +*****',{max_risk:5,deny:['*a*b*c*d*']}]){
+      for(const [path,body] of [
+        ['/admin/api/fullapp',{action:'policy',id,full_app,confirm:true}],
+        ['/admin/api/connection',await connectionRequest(env,{id,profile:{...stored,full_app}})]
+      ]){
+        const refused=await a(path,{body});
+        assert.equal(refused.r.status,400);
+        assert.match(refused.d.error,/at most 4 .*wildcards per pattern/);
+        assert.equal(env.STATE.m.get("profiles"),before);
+      }
+    }
     assert.equal(stored.tier, "full", "the rest of the profile is kept");
     ({ r } = await a("/admin/api/fullapp", { body: { action: "policy", id, full_app: "9" } }));
     assert.equal(r.status, 400);

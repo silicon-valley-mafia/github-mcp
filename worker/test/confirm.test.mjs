@@ -58,10 +58,10 @@ test("state: round trip ok; tampered, foreign, expired, other args detected", as
   }
 });
 
-test("gate: non-destructive, no elicitation, no secret -> pass without asking", async () => {
+test("gate: valid key with non-destructive or no elicitation passes; missing signing key fails closed", async () => {
   assert.deepEqual(await confirmGate({ env: ENV, name: "get_me", args: {}, outer: {}, caps: CAPS, principal: "c" }), { pass: true });
   assert.deepEqual(await confirmGate({ env: ENV, name: "delete_branch", args: DEL, outer: {}, caps: {}, principal: "c" }), { pass: true });
-  assert.deepEqual(await confirmGate({ env: {}, name: "delete_branch", args: DEL, outer: {}, caps: CAPS, principal: "c" }), { pass: true });
+  await assert.rejects(confirmGate({ env: {}, name: "delete_branch", args: DEL, outer: {}, caps: CAPS, principal: "c" }), /Signing blocked.*RUNNER_KEY/);
 });
 
 test("gate: ask -> accept runs; decline / cancel / unticked cancel; tamper is an error", async () => {

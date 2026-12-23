@@ -12,7 +12,7 @@ import { scrubEvent } from './admin-events.js';
 // installations [login], installs, expires "never", prefer, added_at }. The runner mints its installation tokens.
 import { parseRepoRules, parseInternalToken, ruleText } from "./token-rules.js";
 import { RESERVED_TOKEN_NAMES } from "./token-rules.js";
-import { normalizePem, validAppId, checkApp } from "./app-key.js";
+import { normalizePem, validAppId, checkApp, appFetch } from "./app-key.js";
 import { manifestStart, takeManifestState, convertManifest } from "./app-manifest.js";
 import { USER_TOKENS_MAX, validLogin, revokeUser, deviceStart, devicePoll, refreshUserTokens, userTokensView, userTokensForRunner } from "./app-device.js";
 export const EXTRA_KV = "extra_tokens";
@@ -178,7 +178,7 @@ export function rulesTextOf(d) {
 
 // GitHub check of a new token: the account it belongs to + its expiry ("never" for none).
 async function checkWithGitHub(token, fetchImpl) {
-  const r = await fetchImpl("https://api.github.com/user", { headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json",
+  const r = await appFetch(fetchImpl,"https://api.github.com/user", { headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json",
     "user-agent": "custom-github-mcp-worker", "x-github-api-version": "2022-11-28" } });
   if (r.status === 401) return { error: "GitHub rejected this token (mistyped, revoked or expired)" };
   if (r.status !== 200) return { error: `GitHub answered HTTP ${r.status} to GET /user; try again` };
@@ -374,8 +374,8 @@ async function editExtra(env, b, { fetchImpl = fetch, primaryLogin = null, prepa
     if (action === "device_start") { const r = await deviceStart(env, d, t, o); if (r.ok) await saveExtra(); return r; }
     if (action === "device_poll") {
       let r;
-      try { r = await devicePoll(env, d, t, o); } catch (e) { return { status: 400, error: scrubEvent((e && e.message) || e).slice(0, 200) }; }
-      if (r.ok) { await saveExtra(); return { ...r, ...publicView(d) }; }
+      try { r = await devicePoll(env, d, t, {...o,save:saveExtra}); } catch (e) { return { status: 400, error: scrubEvent((e && e.message) || e).slice(0, 200) }; }
+      if (r.ok) return { ...r, ...publicView(d) };
       return r;
     }
     if (action === "user_remove") {
@@ -529,7 +529,13 @@ async function commitRefresh(env,before,d){
         }
         if(!check.equal)continue;
       }
+      if(fresh.refresh_failed){
+        // A failure only updates the indicator, never rolls credentials back.
+        if(!current.refresh_failed){current.refresh_failed=true;changed=true}
+        continue;
+      }
       app.user_tokens[login]={...current,...fresh};
+      delete app.user_tokens[login].refresh_failed;
       if(!fresh.refresh){
         delete app.user_tokens[login].refresh;
         delete app.user_tokens[login].refresh_expires;
@@ -585,6 +591,8 @@ export async function runnerTokens(env) {
     }
     catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
   }
+  for(const t of d.tokens)if(t.user_signin && Object.values(t.user_tokens||{}).some(u=>u?.refresh_failed))
+    errors.push(`${t.name}: user token refresh failed; sign in again before expiry`);
   return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token, groups: d.groups || {},
     ...(errors.length ? { errors } : {}) };
 }

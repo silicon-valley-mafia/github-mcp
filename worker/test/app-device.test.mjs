@@ -301,3 +301,21 @@ test('transient KV failure retries the merge without spending another refresh to
   assert.deepEqual(stored.client_secret,initial.tokens[0].client_secret);
   assert.equal(stored.user_tokens.me.refresh.bound,1);
 });
+
+test('refresh failure preserves bound access; successful retry clears warning and preserves a concurrent revoke',async t=>{
+  const env=await signedIn();
+  let attempts=0;
+  t.mock.method(globalThis,'fetch',async()=>{
+    if(++attempts===1)return Response.json({error:'invalid_grant'});
+    await extraAdmin(env,{action:'revoke_install',name:'full',id:'8'});
+    return Response.json({access_token:'renewed',refresh_token:'next',expires_in:3600});
+  });
+  const first=await runnerTokens(env);
+  assert.match(first.errors[0],/refresh failed/);
+  assert.equal(first.tokens[0].users.me.token,'example');
+  const second=await runnerTokens(env);
+  assert.equal(second.errors,undefined);
+  assert.equal(second.tokens[0].users.me.token,'renewed');
+  assert.deepEqual(second.tokens[0].approved,[]);
+  assert.equal((await loadExtra(env)).tokens[0].user_tokens.me.refresh_failed,undefined);
+});

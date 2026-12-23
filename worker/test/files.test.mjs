@@ -100,7 +100,7 @@ test("requestState: other principal, changed arguments, expired, forged -> -3260
   const i = st.length - 10;
   const forged = st.slice(0, i) + (st[i] === "A" ? "B" : "A") + st.slice(i + 1);
   assert.equal((await chk({ outer: { requestState: forged } })).rpcError.code, -32602);
-  assert.equal((await chk({ env: env({ RUNNER_KEY: "other" }) })).rpcError.code, -32602);
+  assert.equal((await chk({ env: env({ RUNNER_KEY: "other-valid-test-key" }) })).rpcError.code, -32602);
   assert.ok((await chk({})).args);
   assert.equal((await fileGate({ env: env(), name: "write_binary", args: { ...base, file: file({ data: "dGVzdA==" }) }, outer: { requestState: st }, caps: caps(), principal: "p" })).rpcError.code, -32602);
 });
