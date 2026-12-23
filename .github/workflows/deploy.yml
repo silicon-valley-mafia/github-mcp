@@ -6,7 +6,7 @@ on:
     branches: [main]
     paths: ["worker/**", "runner/**", "scripts/**", ".github/workflows/deploy.yml"]
   pull_request:
-    paths: ['**', '!**/*.md', 'docs/ADMIN.md']
+    paths: ['**', '!**/*.md', 'docs/ADMIN.md', 'docs/ENV.md', 'docs/WORKFLOWS.md']
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,6 +24,10 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
+      - name: Check operator references and documentation coverage
+        run: |
+          node scripts/gen-env-docs.mjs --check
+          node --test scripts/gen-env-docs.test.mjs
       - name: Check committed admin assets
         id: admin_assets
         working-directory: worker

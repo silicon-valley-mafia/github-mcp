@@ -27,6 +27,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 
 | You want to | Read |
 |---|---|
+| **respond to an incident or stop an agent** | **[First 5 minutes](docs/INCIDENT.md)** · [Operator runbooks](docs/runbooks/README.md) |
 | **clone, set up and run - pick a way (local / self-hosted / hosted) and a level (just run it / recommended / full customisation)** | **[docs/QUICKSTART.md](docs/QUICKSTART.md)** |
 | run your own copy (about 20 minutes, no command line) | [docs/SETUP.md](docs/SETUP.md), then [docs/OWNER-SETUP.md](docs/OWNER-SETUP.md) for the optional extras |
 | connect a client and use the tools | [docs/USAGE.md](docs/USAGE.md) |
@@ -38,6 +39,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | every command explained one by one (this server's and the official GitHub tools): when to use, example call and reply, limits | [docs/commands/](docs/commands/README.md) |
 | give an AI agent the rules for using this server | [docs/AGENT-INSTRUCTIONS.md](docs/AGENT-INSTRUCTIONS.md) |
 | use the admin page (permissions, extra tokens, status, hand-over, emergency stop) | [docs/ADMIN.md](docs/ADMIN.md) |
+| look up an environment setting, schedule, workflow timeout or required credential | [Environment and settings](docs/ENV.md) · [GitHub Actions workflows](docs/WORKFLOWS.md) |
 | keep the local audit log across crashes (durable journal, preview) | [docs/JOURNAL.md](docs/JOURNAL.md) |
 | fix something that does not work | [docs/TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md) |
 | understand keys and tokens | [docs/AUTH.md](docs/AUTH.md), [docs/PERMISSIONS.md](docs/PERMISSIONS.md) |
@@ -80,7 +82,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | `worker/` | the Cloudflare Worker (front door: keys, permissions, wake-up, listing) and its tests |
 | `runner/` | the runner: `server.mjs` (entry), `aggregator.mjs` (official server + hosted bridge), one module per tool group, tests, live end-to-end suites (`e2e-*.mjs`) |
 | `scripts/` | small helpers used by the workflows; `gen-tools-doc.mjs` writes `docs/TOOLS.md`; `gen-commands-doc.mjs` writes `docs/commands/` (per-command reference) and `snapshot-official-tools.mjs` refreshes its official-tool snapshot |
-| `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, backups, housekeeping (full list: [DESIGN.md](docs/DESIGN.md#workflows)) |
+| `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, backups, housekeeping (full list: [WORKFLOWS.md](docs/WORKFLOWS.md)) |
 | `docs/` | everything above |
 
 ## License
