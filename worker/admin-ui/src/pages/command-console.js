@@ -101,10 +101,13 @@ function resultBox(host, title, value) {
   host.replaceChildren(details);
 }
 
-export function confirmCommand(title, description, danger, execute) {
+export function confirmCommand(title, description, danger, execute, onCancel) {
   const sheet = agentSheet(title);
   if (danger) sheet.classList.add('agent-risk');
   const cancel = action('Cancel',()=>sheet.close());
+  if (onCancel) sheet.addEventListener('close',()=>{
+    if (!confirm.disabled) onCancel();
+  },{once:true});
   const confirm = action('Confirm and continue',()=>{
     confirm.disabled = true;
     sheet.close();
@@ -211,7 +214,9 @@ export function consoleBox(schema) {
     if (isPreview) return send();
     confirmCommand('Run '+label+' · Risk '+risk,
       'Execute the reviewed request for '+(/^[a-z0-9-]{1,39}$/i.test(body.account || '') ? body.account : 'the resolved installation')+'? '+
-      (risk >= 4 ? 'This can change or delete data or permissions.' : 'This is not a dry run.'),risk >= 4,send);
+      (risk >= 4 ? 'This can change or delete data or permissions.' : 'This is not a dry run.'),risk >= 4,send,()=>{
+        if (revision === current && preview === snapshot) status.textContent = 'Not run - cancelled';
+      });
   }
   box.append(dry,run,status,output);
   return box;

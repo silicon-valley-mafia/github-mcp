@@ -1004,7 +1004,10 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Dry run fixture-write'));
         await click(button('Run fixture-write'));
         await page.locator('dialog.agent-risk').waitFor();
+        await click(page.locator('dialog.agent-risk').getByRole('button',{name:'Cancel',exact:true}));
+        await page.getByText('Not run - cancelled',{exact:true}).waitFor();
         assert.ok(!catalogBodies.has('run-confirmed'));
+        await click(button('Run fixture-write'));
         await click(button('Confirm and continue'));
         await page.getByText('Request completed.',{exact:true}).waitFor();
         assert.equal(JSON.parse(catalogBodies.get('run-confirmed')).dry_run,false);

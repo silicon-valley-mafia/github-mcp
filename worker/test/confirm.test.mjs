@@ -61,12 +61,21 @@ test("state: round trip ok; tampered, foreign, expired, other args detected", as
 test("gate: ordinary calls pass, destructive calls fail closed without a signing root", async () => {
   assert.deepEqual(await confirmGate({ env: ENV, name: "get_me", args: {}, outer: {}, caps: CAPS, principal: "c" }), { pass: true });
   assert.deepEqual(await confirmGate({ env: ENV, name: "delete_branch", args: DEL, outer: {}, caps: {}, principal: "c" }), { pass: true });
-  for(const caps of [CAPS,{}]){
-    const result=await confirmGate({env:{},name:"delete_branch",args:DEL,outer:{},caps,principal:"c"});
-    assert.equal(result.pass,undefined);
-    assert.match(result.error.message,/no signing root.*Nothing was changed/);
+  for(const env of [{},{RUNNER_KEY:'short'},{SIGNING_KEY_MODE:'separate',MCP_SIGNING_KEY:'short'}]){
+    assert.deepEqual(await confirmGate({env,name:'get_me',args:{},caps:CAPS}),{pass:true});
+    for(const caps of [CAPS,{}]){
+      const result=await confirmGate({env,name:"delete_branch",args:DEL,outer:{},caps,principal:"c"});
+      assert.equal(result.pass,undefined);
+      assert.equal(result.error.code,-32603);
+      assert.match(result.error.message,/no signing root.*Nothing was changed/);
+    }
   }
-  assert.deepEqual(await confirmGate({env:{},name:'get_me',args:{},caps:CAPS}),{pass:true});
+  let reads=0;
+  const env={get RUNNER_KEY(){reads++;throw Error('unavailable')}};
+  assert.deepEqual(await confirmGate({env,name:'get_me',args:{},caps:CAPS}),{pass:true});
+  assert.equal(reads,0);
+  assert.equal((await confirmGate({env,name:'delete_branch',args:DEL,caps:CAPS})).error.code,-32603);
+  assert.equal(reads,1);
 });
 
 test("gate: ask -> accept runs; decline / cancel / unticked cancel; tamper is an error", async () => {

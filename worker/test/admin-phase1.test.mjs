@@ -47,11 +47,11 @@ test('classic App execution sends confirm only after acceptance, never on a prev
   const handlers=js.slice(js.indexOf('const faGql='),js.indexOf('$("fagdry").onclick'))+
     js.slice(js.indexOf('const faArgs='),js.indexOf('$("fadry").onclick'));
   for(const [risk,graphql] of [[1,'query { viewer { login } }'],[4,'mutation { example }'],[5,'mutation { example }']]){
-    const sent=[],dialogs=[];
+    const sent=[],dialogs=[],nodes={};
     let accept=false;
     const {faRun,faGql}=vm.runInNewContext(handlers+';({faRun,faGql})',{
       faCmd:{risk,command:'fixture'},document:{querySelectorAll:()=>[]},
-      $:id=>({value:id==='fagq'?graphql:''}),
+      $:id=>nodes[id]??={value:id==='fagq'?graphql:''},
       confirm:message=>{dialogs.push(message);return accept},
       api:async(path,body)=>{sent.push(body);return {s:200,d:{text:'ok'}}}
     });
@@ -65,6 +65,7 @@ test('classic App execution sends confirm only after acceptance, never on a prev
       await run(false);
       assert.equal(dialogs.length,1);
       assert.equal(sent.length,1);
+      assert.equal(nodes[run===faRun?'farmsg':'fagmsg'].textContent,'Not run - cancelled');
       accept=true;
       await run(false);
       assert.equal(dialogs.length,2);

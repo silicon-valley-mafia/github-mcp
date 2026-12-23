@@ -63,7 +63,7 @@ test('no downgrade for invalid mode or missing, weak or reused Worker key',async
     assert.throws(()=>signingRoot(env));
     await assert.rejects(sign(env,'gma',{}));
     assert.equal(await verify(env,'gma',await sign(legacy,'gma',{})),null);
-    await assert.rejects(confirmGate({env,name:'delete_file'}));
+    assert.equal((await confirmGate({env,name:'delete_file'})).error.code,-32603);
     for (const path of ['/oauth/authorize','/mcp','/mcp/files/sample']) {
       const r=await worker.fetch(new Request('https://worker.example'+path),env,{waitUntil(){}});
       assert.equal(r.status,503);

@@ -1074,7 +1074,8 @@ try {
           calls.length===1 && calls[0].dry_run===true && !Object.hasOwn(calls[0],'confirm'));
         cur.dialogs=[];dialogMode='dismiss';
         await page.click(run);
-        step(action+' cancel sends nothing',cur.dialogs.length===1 && calls.length===1);
+        step(action+' cancel sends nothing and reports cancellation',cur.dialogs.length===1 && calls.length===1 &&
+          (await page.innerText(msg))==='Not run - cancelled');
         dialogMode='accept';
         await page.click(run);
         step(action+' accepted execution carries confirm:true',await until(async()=> (await page.innerText(msg))==='done') &&
