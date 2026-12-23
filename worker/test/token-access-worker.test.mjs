@@ -74,6 +74,21 @@ test("Worker forwards the list as headers; a client's own copies are replaced", 
   }
 });
 
+test('6i: profiles off admits secondary keys without granting owner diagnostics',async()=>{
+  _resetMemory();_resetSettings();
+  const second='secondary-key-0000000000';
+  const env={MCP_KEY:`${MCP_KEY},${second}`,RUNNER_KEY,PROFILES:'off',STATE:kv(),AUDIT:'off'};
+  env.STATE.m.set('runner',JSON.stringify({url:TUNNEL,run_id:'7',at:Date.now()}));
+  for(const key of [MCP_KEY,second])for(const name of ['server_info','list_files']){
+    forwarded=[];
+    await worker.fetch(new Request('https://w.example.workers.dev/mcp',{method:'POST',
+      headers:{authorization:`Bearer ${key}`,'content-type':'application/json','x-mcp-info-owner':'1'},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:{}}})}),env,{waitUntil(){}});
+    assert.equal(forwarded.length,1);
+    assert.equal(forwarded[0].headers['x-mcp-info-owner'],key===MCP_KEY?'1':undefined);
+  }
+});
+
 // ---- presets: what each one allows, through the real permission check ----
 test('server_info: only the Worker selects rate scope and owner visibility',async()=>{
   for(const tier of ['read-only','read-write','full']){

@@ -1392,7 +1392,8 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   if (method === 'tools/call') {
     const connectionId=conn ? String(conn.id) : await keyId(clientKey);
     auditExtra = { ...auditExtra, 'x-mcp-conn': connectionId };
-    if (!conn || conn.profile.tier === 'full') auditExtra['x-mcp-info-owner'] = '1';
+    // Profiles-off also admits secondary keys. Only the primary static key is the owner fallback.
+    if (conn ? conn.profile.tier==='full' : await safeEqual(clientKey,clientKeys(env)[0])) auditExtra['x-mcp-info-owner']='1';
     // Full tier receives owner diagnostics even with repository filters. Only restricted tiers need rate scope.
     else if(params?.name==='server_info' && conn && conn.profile.tier!=='full'){
       const p=conn.profile;

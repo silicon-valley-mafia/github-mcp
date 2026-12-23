@@ -80,6 +80,20 @@ test('6i: refusal and partial-result paths use placeholders; successful exact by
   assert.equal(JSON.parse(shell.result.content[0].text).stderr,'<uploads>/piece and <scratch>/work');
 });
 
+test('6i: actionable retry guidance survives system codes and causes',async()=>{
+  for(const unknown of [true,false]){
+    const meta=unknown?{outcome_unknown:true,commit:'abc',code:'EIO'}:
+      {code:'QUEUE_TIMEOUT',retry_after_s:3,cause:{code:'ETIMEDOUT'}};
+    const h=createHandler({runnerKey,tools:{write_binary:()=>{
+      throw Object.assign(Error(`Check before retrying: ${uploadDir()}/piece`),meta);
+    }}});
+    const {result}=await call(h,'write_binary');
+    assert.equal(result.content[0].text,'Check before retrying: <uploads>/piece');
+    if(unknown)assert.deepEqual(result._meta,{outcome_unknown:true,commit:'abc'});
+    else assert.equal(result._meta.retry_after_s,3);
+  }
+});
+
 test('6i: keeper, live-log and network retry diagnostics scrub before retention',async()=>{
   const token='ghp_'+'a'.repeat(36);
   const fail=async()=>{throw Object.assign(Error(`cannot read /private/fixture ${token}`),{status:503})};
@@ -93,7 +107,10 @@ test('6i: keeper, live-log and network retry diagnostics scrub before retention'
     assert.doesNotMatch(stats.last_error,/fixture|ghp_/);
   }
   const gh=makeGh('fixture',fail,{sleep:async()=>{},retries:1});
-  await assert.rejects(gh('GET','/repos/private/fixture'));
+  await assert.rejects(gh('GET',`/repos/o/r/contents/${token}?private=fixture`));
   assert.equal(ghRetryStats.last.why,'network');
+  assert.match(ghRetryStats.last.path,/^\/repos\/o\/r\/contents\/\[redacted/);
   assert.doesNotMatch(JSON.stringify(ghRetryStats.last),/fixture|ghp_/);
+  await assert.rejects(gh('GET',`${uploadDir()}/piece`));
+  assert.equal(ghRetryStats.last.path,'<uploads>/piece');
 });

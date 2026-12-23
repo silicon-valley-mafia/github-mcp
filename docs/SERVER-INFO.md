@@ -2,7 +2,8 @@
 
 The Worker constructs `x-mcp-conn` and `x-mcp-info-owner: 1` from the
 authenticated key, not client headers or tool arguments. Only the `full`
-tier or profiles-off owner keys get the marker. A runner machine file can
+tier gets the marker when profiles are enabled. Without profiles, only the
+first valid static `MCP_KEY` entry gets it. Keep that key private. A runner machine file can
 remove it, never grant it. After runner-key authentication, `withCallContext`
 requires a valid connection ID and the exact marker inside the queue. An
 older Worker without the marker gets limited results. Diagnostics bypass

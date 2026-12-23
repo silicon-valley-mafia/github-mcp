@@ -37,7 +37,7 @@ test("GET: 503 then 200 -> answer, one retry, recovered", async () => {
   assert.equal(ghRetryStats.recovered, 1);
   assert.equal(ghRetryStats.gave_up, 0);
   assert.equal(ghRetryStats.last.why, "HTTP 503");
-  assert.equal(ghRetryStats.last.path, "[path]");
+  assert.equal(ghRetryStats.last.path, "/repos/o/r");
 });
 
 test("GET raw (archive): 502, 504, 200 -> bytes after two retries", async () => {

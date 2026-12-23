@@ -203,7 +203,8 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       const ra = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
       if (res && typeof res.arrayBuffer === "function") await res.arrayBuffer().catch(() => {}); // free the connection
       ghRetryStats.retried++;
-      ghRetryStats.last = { at: new Date().toISOString(), method, path: statsError(String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0],120), why: statsError(why,32) };
+      const route=String(url).replace(/^https?:\/\/[^/]+/, "").split(/[?#]/)[0];
+      ghRetryStats.last = { at: new Date().toISOString(), method, path: logRedactor.redact(hideRoots(route),'route').slice(0,120), why: statsError(why,32) };
       await sleep(transientWaitMs(i, ra));
     }
     // Live 2026-12-10 (GitHub answered 503s for minutes): the error said only "GitHub API 503: no healthy upstream".
@@ -1556,8 +1557,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
         return { jsonrpc: "2.0", id, result };
       } catch (e0) {
         if(e0?.code==='QUEUE_TIMEOUT' && Number.isSafeInteger(e0.retry_after_s))
-          return {jsonrpc:'2.0',id,result:{isError:true,...retryMeta(e0.retry_after_s,{retry_after_s:e0.retry_after_s}),content:[{type:'text',text:failureMessage(e0)}]}};
-        if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:failureMessage(e0)}]}};
+          return {jsonrpc:'2.0',id,result:{isError:true,...retryMeta(e0.retry_after_s,{retry_after_s:e0.retry_after_s}),content:[{type:'text',text:hideRoots(e0.message)}]}};
+        if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:hideRoots(e0.message)}]}};
         let e = e0;
         // 404, or GitHub's 422 "No commit found for SHA: x" (wait_for_checks / commit reads on a missing branch)
         if (explainNotFound && /^GitHub API (404\b|422: No commit found)/.test(String(e && e.message))) { try { e = (await explainNotFound(params.arguments || {})) || e0; } catch {} }
