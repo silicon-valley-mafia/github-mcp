@@ -21,7 +21,15 @@ export function machineRules(next,env) {
     };
     if(verdict.code)return deny(verdict.code);
     const cap=verdict.headers;
-    if(!cap['x-mcp-info-owner'])delete headers['x-mcp-info-owner'];
+    if(msg.params?.name==='server_info' && !headers['x-mcp-info-owner'])
+      headers['x-mcp-machine-scope']=cap['x-mcp-tool-scope']||'-';
+    if(!cap['x-mcp-info-owner']){
+      // Narrow an owner to the machine policy, never replace a restricted
+      // connection's own rules with a potentially broader machine file.
+      if(msg.params?.name==='server_info' && headers['x-mcp-info-owner']==='1')
+        headers['x-mcp-tool-scope']=cap['x-mcp-tool-scope'];
+      delete headers['x-mcp-info-owner'];
+    }
     if(!cap['x-mcp-workflows'])delete headers['x-mcp-workflows'];
     for(const k of ['x-mcp-read-only','x-mcp-copy-guard','x-mcp-branch-limited'])if(cap[k])headers[k]='1';
     for(const k of ['x-mcp-tokens','x-mcp-token-access'])headers[k]=intersectNames([headers[k]??'*',cap[k]]);

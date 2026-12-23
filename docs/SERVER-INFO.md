@@ -18,7 +18,9 @@ ownership.
 
 Use `server_info {}` for the full **permitted** reply with a `views` hint. Select `{"view":["summary"]}` for a short health and quota check, or combine `rate`, `apps`, `tokens`, `health`, `logs`, `usage`, `tools` and `full`. Unknown selections return valid names. See [examples](commands/server_info.md).
 
-`rate` is based on existing observations. Restricted connections receive eligible identities and totals recomputed for those identities; absent or expired balances are not zero. The restricted `tokens` view groups permitted rate rows, not private pool diagnostics. `own_tools` is an inventory, not the caller's catalogue. Use [tool discovery](TOOL-CHOOSER.md#discovery-and-identity).
+`rate` is based on existing observations. Restricted connections receive eligible identities and totals recomputed for those identities; absent or expired balances are not zero. The restricted `tokens` view groups permitted rate rows, not private pool diagnostics.
+
+Owners and full-tier connections see the runner inventory in `own_tools`. Restricted connections see only runner tools permitted by their tier and tool rules, or an empty list when visibility cannot be verified. Repository and argument checks still apply to each call. Use [tool discovery](TOOL-CHOOSER.md#discovery-and-identity) for schemas and official tools.
 
 ## Provider inventory
 

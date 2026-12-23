@@ -9,6 +9,7 @@
 // size, the stop summary's call/error counts). The row is built from the branch head of each commit attempt, so two
 // runners copying at once (hand-over overlap) never drop each other's rows. Logs already in the folder without a row
 // (copied before the index existed) get a short row at the next copy.
+import { statsError, statsFailure } from './redact.mjs';
 import { registry } from '../worker/src/storage-roles.js';
 const REPO_RE = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
 
@@ -137,7 +138,7 @@ export function makeLogKeeper({ gh, commit, config, live, writer, log = () => {}
       out.checked_runs++;
       let jobs = [];
       try { jobs = (await gh("GET", `/repos/${s.owner}/${s.repo}/actions/runs/${run.id}/jobs?filter=latest&per_page=100`)).data.jobs || []; }
-      catch (e) { out.errors.push(`run ${run.id}: ${String(e && e.message).slice(0, 120)}`); continue; }
+      catch (e) { out.errors.push(`run ${run.id}: ${statsFailure(e,120)}`); continue; }
       for (const job of jobs) {
         if (out.copied.length >= max_per_sweep) break;
         if (job.status !== "completed") { out.skipped_running++; continue; }
@@ -178,7 +179,7 @@ export function makeLogKeeper({ gh, commit, config, live, writer, log = () => {}
           }else await commit({ owner: d.owner, repo: d.repo, branch, message: `runner log: run ${run.id} job ${job.id} (${buf.length} B)`, files, build });
           cache.get(`${role.repo}/${dir}`).add(name);
           out.copied.push({ path: p, bytes: buf.length });
-        } catch (e) { await live?.failed(role.repo,e); out.errors.push(`job ${job.id}: ${String(e && e.message).slice(0, 160)}`); }
+        } catch (e) { await live?.failed(role.repo,e); out.errors.push(`job ${job.id}: ${statsFailure(e,160)}`); }
       }
     }
     await Promise.all(staged.map(async ({id,path})=>{
@@ -195,11 +196,11 @@ export function makeLogKeeper({ gh, commit, config, live, writer, log = () => {}
     running = sweepOnce().then((r) => {
       stats.sweeps++; stats.copied += r.copied.length; stats.errors += r.errors.length; stats.last_sweep = new Date().toISOString();
       if (r.copied.length) stats.last_copied = r.copied[r.copied.length - 1].path;
-      if (r.errors.length) stats.last_error = r.errors[0];
+      if (r.errors.length) stats.last_error = statsError(r.errors[0],200);
       if (r.copied.length || r.errors.length) log(`log keeper: copied ${r.copied.length} job log(s), ${r.errors.length} error(s)${r.errors.length ? ": " + r.errors[0] : ""}`);
       return r;
     }, (e) => {
-      stats.sweeps++; stats.errors++; stats.last_sweep = new Date().toISOString(); stats.last_error = String(e && e.message).slice(0, 200);
+      stats.sweeps++; stats.errors++; stats.last_sweep = new Date().toISOString(); stats.last_error = statsFailure(e,200);
       log(`log keeper: sweep failed: ${stats.last_error}`);
       return { error: stats.last_error };
     }).finally(() => { running = null; });

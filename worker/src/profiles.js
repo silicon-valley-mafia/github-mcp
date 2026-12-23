@@ -400,6 +400,15 @@ export function parseTokenAccess(v) {
 // Header x-mcp-token-access for the runner: "*" = all of the server's own tokens, "-" = neither, else main/reserve.
 // Internal server_info visibility only. Keep each policy layer separate:
 // joining patterns into one list would turn intersection into union.
+// Only the tool-name policy crosses this boundary. Do not send profile data
+// such as repository lists, labels, credentials or per-call arguments.
+export function toolScopeHeader(profiles,fullApp=false) {
+  try {
+    const rules=profiles.map(({tier,allow_tools,deny_tools})=>({tier,allow_tools,deny_tools}));
+    const value=encodeURIComponent(JSON.stringify({rules,fullApp}));
+    return value.length<=8192 ? value : '-';
+  } catch { return '-'; }
+}
 export function rateScopeHeader(profiles,fullApp=null) {
   try {
     const text=encodeURIComponent(JSON.stringify({repos:profiles.map(p=>p.repos),fullApp}));

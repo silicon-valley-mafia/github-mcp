@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { permissionHint, ghError, makeGh } from "../aggregator.mjs";
+import {runWithContext,contextFromHeaders} from '../call-context.mjs';
 
 const H = (o) => new Headers(o);
 
@@ -11,10 +12,22 @@ test("permissionHint: fine-grained sets (; = OR, , = AND), classic scopes with w
     " (this needs the permission repository_projects=write OR organization_projects=admin - GitHub App / fine-grained token setting)");
   assert.equal(permissionHint(403, H({ "x-accepted-github-permissions": "contents=read,metadata=read" })),
     " (this needs the permission contents=read + metadata=read - GitHub App / fine-grained token setting)");
-  assert.equal(permissionHint(403, H({ "x-accepted-oauth-scopes": "repo, delete_repo", "x-oauth-scopes": "repo" })),
+  const owner=fn=>runWithContext(contextFromHeaders({'x-mcp-conn':'test','x-mcp-info-owner':'1'}),fn);
+  assert.equal(owner(()=>permissionHint(403, H({ "x-accepted-oauth-scopes": "repo, delete_repo", "x-oauth-scopes": "repo" }))),
     " (this needs the classic token scope repo or delete_repo; the token has: repo)");
-  assert.equal(permissionHint(403, H({ "x-accepted-oauth-scopes": "delete_repo", "x-oauth-scopes": "" })),
+  assert.equal(owner(()=>permissionHint(403, H({ "x-accepted-oauth-scopes": "delete_repo", "x-oauth-scopes": "" }))),
     " (this needs the classic token scope delete_repo; the token has: no scopes)");
+});
+
+test('6i: only authenticated owner context learns held classic scopes',()=>{
+  const headers=H({'x-accepted-oauth-scopes':'repo','x-oauth-scopes':'admin:org, workflow'});
+  const hint=()=>ghError(403,{message:'Forbidden'},headers).message;
+  for(const h of [{},{'x-mcp-conn':'read'},{'x-mcp-info-owner':'1'}]){
+    const text=runWithContext(contextFromHeaders(h),hint);
+    assert.match(text,/needs the classic token scope repo/);
+    assert.doesNotMatch(text,/token has|admin:org|workflow/);
+  }
+  assert.match(runWithContext({infoOwner:true},hint),/token has: admin:org, workflow/);
 });
 
 test("permissionHint: nothing on 404 / 422 / rate limits / odd or missing headers", () => {
