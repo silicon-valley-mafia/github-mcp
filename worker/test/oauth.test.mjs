@@ -67,7 +67,7 @@ async function signIn(env, ctx, reg = {}) {
   return { client, code, tok: await t.json(), status: t.status };
 }
 
-const longRegistration = tail => ({ redirect_uris: [CB, `https://example.org/${'x'.repeat(650)}${tail}`] });
+const longRegistration = tail => ({ redirect_uris: [CB, `https://client.example/${'x'.repeat(400)}`, `https://client.example/${tail}`] });
 const refreshGrant = (env, ctx, client_id, refresh_token) => call(env, ctx, '/oauth/token',
   form({ grant_type: 'refresh_token', client_id, refresh_token }));
 
