@@ -403,32 +403,45 @@ test("round 13: sync-a-fork (merge-upstream) is refused unless workflow writes a
 const request={command:'get-a-repository',params:{owner:'me',repo:'proj'}};
 const query={action:'graphql',graphql:'{viewer{login}}',account:'me'};
 const appRead={command:'get-the-authenticated-app'};
-function isolated(fetchImpl){
+function isolated(fetchImpl,allowedOwners='me'){
   const appTokens={...fakeTokens(),async fullAppJwtFetch({path,method}){
     return {response:await fetchImpl(path,{method})};
   }};
-  return makeFullAppTool({appTokens,allowedOwners:'me',fetchImpl,env:{WORKER_URL:'https://w'}}).tools.full_app;
+  return makeFullAppTool({appTokens,allowedOwners,fetchImpl,env:{WORKER_URL:'https://w'}}).tools.full_app;
 }
-test('App lists intersect deployment and approval, dropping unknown and mismatched rows',()=>as(hdr(ALL),async()=>{
+test('pending requests include allowed or approved accounts; deliveries require both',()=>as(hdr(ALL),async()=>{
   const run=isolated(async path=>J(200,path.endsWith('deliveries')?
     [{installation_id:1},{installation_id:2},{installation_id:3},{installation_id:1,account:{login:'friend'}},{}]:
-    [{account:{login:'Me'}},{account:{login:'friend'}},{account:{login:'other'}},{}]));
+    [{account:{login:'Me'}},{account:{login:'friend'}},{account:{login:'pending'}},{account:{login:'other'}},{}]),'me,pending');
   assert.deepEqual((await run({command:'list-deliveries-for-an-app-webhook'})).data,[{installation_id:1}]);
-  assert.deepEqual((await run({command:'list-installation-requests-for-the-authenticated-app'})).data,[{account:{login:'Me'}}]);
+  assert.deepEqual((await run({command:'list-installation-requests-for-the-authenticated-app'})).data,[{account:{login:'Me'}},{account:{login:'friend'}},{account:{login:'pending'}}]);
 }));
-test('advertised and actual byte caps cancel streams across REST, GraphQL and JWT',()=>as(hdr(ALL),async()=>{
+test('oversized text returns a bounded prefix across REST, GraphQL and JWT',()=>as(hdr(ALL),async()=>{
   for(const args of [request,query,appRead]){
     for(const declared of ['8000001','1',null]){
       let cancelled=false;
       const run=isolated(async()=>new Response(new ReadableStream({
         pull(c){c.enqueue(new Uint8Array(1000000).fill(97))},cancel(){cancelled=true}
       }),{headers:declared?{'content-length':declared}:{}}));
-      await assert.rejects(run(args),declared==='8000001'?/too large.*8000001.*8000000/:/too large.*9000000.*8000000/);
+      const reply=await run(args);
+      assert.equal(reply.truncated,true);
+      assert.equal(reply.data.truncated_text.length,8000000);
       assert.equal(cancelled,true);
     }
   }
   const binary=isolated(async()=>new Response(null,{headers:{'content-type':'application/zip','content-length':'8888888'}}));
-  await assert.rejects(binary(request),/too large.*8888888/);
+  const declared=(await binary(request)).binary;
+  assert.equal(declared.bytes,8888888);
+  assert.match(declared.note,/save it with fetch_url/);
+  const streamed=isolated(async()=>new Response(new ReadableStream({
+    start(c){for(let n=0;n<10;n++)c.enqueue(new Uint8Array(900000));c.close()}
+  }),{headers:{'content-type':'application/zip'}}));
+  assert.equal((await streamed(request)).binary.bytes,9000000);
+  const write=isolated(async()=>new Response('a'.repeat(7999999)+'éé',{status:201}));
+  const reply=await write({command:'create-an-issue',params:{owner:'me',repo:'proj',title:'a'}});
+  assert.equal(reply.status,201);
+  assert.equal(reply.truncated,true);
+  assert.equal(reply.data.truncated_text.length,7999999);
   const exact=isolated(async()=>new Response('é'.repeat(4000000)));
   assert.equal((await exact(request)).data.length,4000000);
 }));
@@ -456,4 +469,21 @@ test('additional response credentials and GitHub error text are redacted',()=>as
   assert.deepEqual(result.errors[0].path,['viewer']);
   assert.equal(result.errors[0].extensions.code,'DENIED');
   assert.doesNotMatch(JSON.stringify(result),/ghp_|secret1/);
+}));
+
+test('cut page retains earlier pages and masks the unfinished secret',()=>as(hdr(ALL),async()=>{
+  let count=0;
+  const run=isolated(async()=>++count===1?J(200,[{id:1}],{link:'<https://api.github.com/repos/me/proj/issues?page=2>; rel="next"'}):
+    new Response('[{"password":"never-visible'+'x'.repeat(8000000)));
+  const r=await run({command:'list-repository-issues',params:{owner:'me',repo:'proj'},all_pages:true});
+  assert.deepEqual(r.data,[{id:1}]);
+  assert.equal(r.pages,2);
+  assert.equal(r.truncated,true);
+  assert.doesNotMatch(r.partial_page.truncated_text,/never-visible/);
+}));
+test('truncated App lists never return raw unfiltered text',()=>as(hdr(ALL),async()=>{
+  const run=isolated(async()=>new Response('[{"account":{"login":"me"}},{"account":{"login":"other"}},{"field":"'+'x'.repeat(8000000)));
+  const r=await run({command:'list-installation-requests-for-the-authenticated-app'});
+  assert.equal(r.truncated,true);
+  assert.deepEqual(r.data,[{account:{login:'me'}}]);
 }));

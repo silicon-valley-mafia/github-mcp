@@ -53,25 +53,62 @@ function redirectCheck(r,method){
 async function readReply(r,binary=false){
   const length=r.headers?.get?.('content-length');
   const declared=/^\d+$/.test(length??'')?Number(length):null;
-  const large=size=>Error(`full_app: GitHub reply too large (${size} bytes; limit ${MAX_TEXT} bytes)`);
-  if(declared>MAX_TEXT || (binary && declared!==null)){
+  if(binary && declared!==null && !r.headers.get('content-encoding')){
     void r.body?.cancel?.().catch(()=>{});
-    if(declared>MAX_TEXT)throw large(declared);
     return declared;
   }
-  if(!r.body)return binary?0:'';
+  if(!r.body)return binary?0:{text:'',cut:false};
   const reader=r.body.getReader(),decoder=new TextDecoder();
   let bytes=0,text='';
   try{
     for(;;){
       const {done,value}=await reader.read();
       if(done)break;
+      const remaining=MAX_TEXT-bytes;
       bytes+=value.byteLength;
-      if(bytes>MAX_TEXT){void reader.cancel().catch(()=>{});throw large(`at least ${bytes}`)}
-      if(!binary)text+=decoder.decode(value,{stream:true});
+      if(binary)continue; // count and discard; no binary data is retained
+      text+=decoder.decode(value.subarray(0,remaining),{stream:true});
+      if(bytes>MAX_TEXT){
+        void reader.cancel().catch(()=>{});
+        // Do not flush an incomplete UTF-8 character at the boundary.
+        return {text,cut:true};
+      }
     }
-    return binary?bytes:text+decoder.decode();
+    return binary?bytes:{text:text+decoder.decode(),cut:false};
   }finally{reader.releaseLock()}
+}
+function partialText(text,show){
+  // A cut JSON object can't go through the normal recursive credential mask.
+  if(!show){
+    const key=/"(?:token|access_token|refresh_token|password|encoded_jit_config|secret|client_secret|private_key|pem|webhook_secret|temp_clone_token)"\s*:\s*"/ig;
+    let m,from=0,out='';
+    while((m=key.exec(text))){
+      out+=text.slice(from,key.lastIndex)+TOKEN_HIDDEN+'"';
+      let i=key.lastIndex;
+      while(i<text.length && text[i]!=='"')i+=text[i]==='\\'?2:1;
+      from=key.lastIndex=i+1;
+    }
+    text=out+text.slice(from);
+  }
+  return {truncated:true,truncated_text:text,note:`reply cut at ${MAX_TEXT} bytes`};
+}
+// Only complete, independently filterable rows may leave a cut App list.
+function completeRows(text){
+  if(!text.trimStart().startsWith('['))return [];
+  const end=text.lastIndexOf('}');
+  if(end<0)return [];
+  // Track strings and nesting so a partial row cannot become a top-level row.
+  let depth=0,quoted=false,last=0;
+  for(let i=0;i<=end;i++){
+    const ch=text[i];
+    if(quoted && ch==='\\'){i++;continue}
+    if(ch==='"')quoted=!quoted;
+    if(quoted)continue;
+    if(ch==='['||ch==='{')depth++;
+    if(ch===']'||ch==='}')depth--;
+    if(ch==='}' && depth===1)last=i+1;
+  }
+  try{return last?JSON.parse(text.slice(0,last)+']'):[]}catch{return []}
 }
 // the list in a reply: the array itself, or the one array field of an object page ({total_count, items: [...]})
 function listKey(d) {
@@ -196,12 +233,13 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const r = await fetchImpl(API + "/graphql", { ...requestOptions("POST"), method: "POST", headers: { authorization: `Bearer ${t.token}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "custom-github-mcp" },
       body: JSON.stringify({ query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) }) });
     redirectCheck(r,'POST');
-    const text=await readReply(r);
+    const {text,cut}=await readReply(r);
     let data = text; try { data = JSON.parse(text); } catch {}
     if (r.status >= 400) throw new Error(`full_app: GitHub answered ${r.status} for ${c.name} on ${t.account}: ${cleanError(data?.message || text)}`);
     if(Array.isArray(data?.errors))data.errors=graphqlErrors(data.errors);
     const hidden = { n: 0 };
     const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
+    if(cut)return {command:c.name,risk:c.risk,app:ctx.app,account:t.account,status:r.status,truncated:true,data:partialText(text,showTokens)};
     const out = showTokens ? data : hideCreds(hideTokens(data, hidden), hidden);
     return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status: r.status, data: out, ...(hidden.n ? { note: `${hidden.n} token value(s) hidden` } : {}) };
   }
@@ -211,7 +249,8 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const req = toRequest(c, args);
     if (req.error) fail(req.error);
     if (req.query && Object.values(req.query).some((v) => !["string", "number", "boolean"].includes(typeof v))) fail("query values must be strings, numbers or booleans");
-    const approved = (appTokens?.fullAppAccounts?.(ctx.app) || []).filter(x=>visible(ctx,x.account));
+    const installations=appTokens?.fullAppAccounts?.(ctx.app) || [];
+    const approved=installations.filter(x=>visible(ctx,x.account));
     const installation = req.path.match(/^\/app\/installations\/([^/]+)/);
     if (installation && !approved.some(x=>String(x.installation)===installation[1])) fail('installation not approved for ALLOWED_OWNERS');
     const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
@@ -222,17 +261,28 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (o.problem) fail(o.problem);
     stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: "(App)", at: new Date().toISOString() };
     redirectCheck(o.response,req.method);
-    const text=await readReply(o.response);
+    const {text,cut}=await readReply(o.response);
     let data = text; try { data = text ? JSON.parse(text) : null; } catch {}
     if (o.response.status >= 400) throw new Error(`full_app: GitHub answered ${o.response.status} for ${c.name} (${req.method} ${req.path}): ${cleanError(data?.message || text)}`);
-    if(req.path==='/app/installation-requests' || req.path==='/app/hook/deliveries'){
+    const list=['/app/installation-requests','/app/hook/deliveries','/app/installations'].includes(req.path);
+    if(cut && list)data=completeRows(text);
+    if(req.path==='/app/installation-requests'){
+      if(!Array.isArray(data))fail('invalid App list');
+      // Requests precede installation. Match an allowed or explicitly approved
+      // account, never the requester or a not-yet-assigned installation ID.
+      const accounts=new Set(installations.map(a=>String(a.account).toLowerCase()));
+      data=data.filter(x=>{
+        const login=x?.account?.login;
+        return typeof login==='string' && !!login && (visible(ctx,login)||accounts.has(login.toLowerCase()));
+      });
+    }
+    if(req.path==='/app/hook/deliveries'){
       if(!Array.isArray(data))fail('invalid App list');
       data=data.filter(x=>approved.some(a=>{
         const id=x?.installation_id??x?.installation?.id;
         const login=x?.account?.login??x?.repository?.owner?.login;
-        if(id!=null && String(a.installation)!==String(id))return false;
-        if(login && String(a.account).toLowerCase()!==String(login).toLowerCase())return false;
-        return req.path==='/app/hook/deliveries'?id!=null:!!login;
+        return id!=null && String(a.installation)===String(id) &&
+          (!login || String(a.account).toLowerCase()===String(login).toLowerCase());
       }));
     }
     if (req.path === '/app/installations') {
@@ -241,7 +291,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     }
     const hidden = { n: 0 };
     const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
-    return { command: c.name, risk: c.risk, app: ctx.app, signed_with: "the App's key", status: o.response.status, data: showTokens ? data : hideCreds(hideTokens(data, hidden), hidden), ...(hidden.n ? { note: `${hidden.n} credential value(s) hidden` } : {}) };
+    return { command: c.name, risk: c.risk, app: ctx.app, signed_with: "the App's key", status: o.response.status, ...(cut?{truncated:true}:{}), data: cut&&!list ? partialText(text,showTokens) : showTokens ? data : hideCreds(hideTokens(data, hidden), hidden), ...(hidden.n ? { note: `${hidden.n} credential value(s) hidden` } : {}) };
   }
   async function full_app(args = {}) {
     stats.calls++;
@@ -325,6 +375,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const qs = req.query ? "?" + new URLSearchParams(Object.entries(req.query).map(([k, v]) => [k, String(v)])).toString() : "";
     let url = API + req.path + qs;
     const pages = [];
+    let partial=null;
     let status = 0, last = null, items = 0, more = null, binary = null;
     const maxItems = Number(req.max_items) > 0 ? Number(req.max_items) : Infinity;
     const paging = req.all_pages === true && req.method === "GET";
@@ -340,11 +391,16 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
         binary = { content_type: ctype, bytes, note: "binary reply not returned as text; save it with fetch_url (link from the redirect) or a github_api download" };
         break;
       }
-      const text=await readReply(r);
+      const {text,cut}=await readReply(r);
       let data=text;
       try { data=text?JSON.parse(text):null; } catch {}
       last = data;
       if (status >= 400) break;
+      if(cut){
+        partial=partialText(text,args.show_tokens===true && ctx.policy.tokens===true);
+        more=null;
+        break;
+      }
       pages.push(data);
       items += listOf(data).length;
       const next = /<([^>]+)>;\s*rel="next"/.exec(hget("link"));
@@ -365,13 +421,14 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     }
     if (binary) return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, binary };
     // gaAA01 #6: object pages ({total_count, workflow_runs: [...]}) are merged on their list field too
-    let data = mergePages(pages);
+    let data = pages.length ? mergePages(pages) : partial;
     const list = listOf(data);
     let cutItems = false;
     if (list.length > maxItems) { cutItems = true; data = setList(data, list.slice(0, maxItems)); }
-    const paging_info = paging ? { pages: pages.length, ...(status >= 400 ? { stopped_by_error: `${status}: ${errMsg()}` } : {}),
+    const paging_info = paging ? { pages: pages.length+(partial?1:0), ...(status >= 400 ? { stopped_by_error: `${status}: ${errMsg()}` } : {}),
       ...(more && !cutItems && items < maxItems ? { truncated: true, next: more.slice(API.length), note: `stopped after ${MAX_PAGES} pages` } : {}) } : {};
     return { command: c.name, risk: c.risk, app: ctx.app, account: t.account, status, ...paging_info,
+      ...(partial?{truncated:true,...(pages.length?{partial_page:partial}:{})}:{}),
       data: hide(data), ...(hidden.n ? { note: hidden.refused ? `${hidden.n} token value(s) hidden; this connection may not see credentials (owner: admin page -> App commands, add the word "tokens")` : `${hidden.n} token value(s) hidden; show_tokens: true shows them` } : {}) };
   }
   return { tools: { full_app }, stats: () => ({ ...stats, commands: catalog().size }) };

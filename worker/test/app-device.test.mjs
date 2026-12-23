@@ -230,17 +230,74 @@ test('reserved logins cannot be added or removed',async()=>{
     await assert.rejects(storeUserToken(env,(await loadExtra(env)).tokens[0],login,{}),/Invalid/);
   }
 });
-test('legacy App records open, migrate on write and cannot move between entries or fields',async()=>{
+test('legacy values stay byte-identical; only newly sealed values bind to entries and fields',async()=>{
   const env=await setup({client_secret:await sealToken(RUNNER_KEY,'client'),
     user_tokens:{me:{access:await sealToken(RUNNER_KEY,'access'),refresh:await sealToken(RUNNER_KEY,'refresh')}}});
+  const before=(await loadExtra(env)).tokens[0];
   assert.equal((await runnerTokens(env)).tokens[0].users.me.token,'access');
   await extraAdmin(env,{action:'default',prefer:'this'});
   const row=(await loadExtra(env)).tokens[0],{openToken}=await import('../src/extra-tokens.js');
   for(const [rec,field] of [[row,'key'],[row.client_secret,'client'],[row.user_tokens.me.access,'access:me'],[row.user_tokens.me.refresh,'refresh:me']]){
-    assert.equal(rec.bound,1);
-    assert.ok(await openToken(RUNNER_KEY,rec,row,field));
-    await assert.rejects(openToken(RUNNER_KEY,rec,{...row,name:'different'},field));
-    await assert.rejects(openToken(RUNNER_KEY,rec,row,'other'));
-    await assert.rejects(openToken(RUNNER_KEY,{...rec,bound:undefined},row,field));
+    assert.deepEqual(row,before);
+    assert.equal(rec.bound,undefined);
+    const value=await openToken(RUNNER_KEY,rec,row,field);
+    const sealed=await sealToken(RUNNER_KEY,value,row,field);
+    assert.equal(sealed.bound,1);
+    assert.equal(await openToken(RUNNER_KEY,sealed,row,field),value);
+    await assert.rejects(openToken(RUNNER_KEY,sealed,{...row,name:'different'},field));
+    await assert.rejects(openToken(RUNNER_KEY,sealed,row,'other'));
+    await assert.rejects(openToken(RUNNER_KEY,{...sealed,bound:undefined},row,field));
   }
+});
+
+test('one-use refresh survives concurrent re-sealing, metadata edits and disabling sign-in',async t=>{
+  const env=await signedIn();
+  const {openToken}=await import('../src/extra-tokens.js');
+  const mock=t.mock.method(globalThis,'fetch',async()=>{
+    const d=await loadExtra(env),app=d.tokens[0],user=app.user_tokens.me;
+    Object.assign(app,await sealToken(RUNNER_KEY,await openToken(RUNNER_KEY,app),app));
+    user.refresh=await sealToken(RUNNER_KEY,'refresh',app,'refresh:me');
+    user.label='concurrent';
+    app.user_signin=false;
+    d.version++;
+    env.STATE.m.set('extra_tokens',JSON.stringify(d));
+    return Response.json({access_token:'new-access',refresh_token:'new-refresh',expires_in:3600});
+  });
+  const result=await runnerTokens(env);
+  assert.equal(mock.mock.callCount(),1);
+  assert.equal(result.tokens[0].users,undefined);
+  const app=(await loadExtra(env)).tokens[0],user=app.user_tokens.me;
+  assert.equal(app.user_signin,false);
+  assert.equal(user.label,'concurrent');
+  assert.equal(await openToken(RUNNER_KEY,user.refresh,app,'refresh:me'),'new-refresh');
+  assert.equal(await openToken(RUNNER_KEY,user.access,app,'access:me'),'new-access');
+});
+
+test('transient KV failure retries the merge without spending another refresh token',async t=>{
+  const env=await signedIn();
+  const initial=await loadExtra(env);
+  const put=env.STATE.put;
+  let attempts=0;
+  env.STATE.put=async(...args)=>{
+    if(++attempts===1){
+      const live=await loadExtra(env);
+      live.tokens[0].approved={};
+      live.version++;
+      await put('extra_tokens',JSON.stringify(live));
+      throw Error('temporary failure');
+    }
+    return put(...args);
+  };
+  const mock=t.mock.method(globalThis,'fetch',async()=>Response.json({
+    access_token:'new-access',refresh_token:'new-refresh',expires_in:3600
+  }));
+  const result=await runnerTokens(env);
+  assert.equal(mock.mock.callCount(),1);
+  assert.equal(attempts,2);
+  assert.deepEqual(result.tokens[0].approved,[]);
+  assert.equal(result.tokens[0].users.me.token,'new-access');
+  const stored=(await loadExtra(env)).tokens[0];
+  assert.equal(stored.enc,initial.tokens[0].enc);
+  assert.deepEqual(stored.client_secret,initial.tokens[0].client_secret);
+  assert.equal(stored.user_tokens.me.refresh.bound,1);
 });

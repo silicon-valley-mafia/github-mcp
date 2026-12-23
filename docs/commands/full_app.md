@@ -124,8 +124,9 @@ then run.
 - **App-level commands** (kind `A`, 10 commands): the App itself, signed with its key - get the App, list / get
   installations and installation requests, suspend (risk 5) / unsuspend (risk 5) / delete (risk 5) an installation,
   webhook configuration and deliveries. No account needed; refused for repo-limited connections; `kind:A` patterns
-  select them. Installation requests and webhook deliveries show only approved installations or accounts
-  inside `ALLOWED_OWNERS`. Approving an account outside that list is refused.
+  select them. Pending requests include accounts in `ALLOWED_OWNERS` or already approved for the App.
+  Deliveries require an approved installation inside `ALLOWED_OWNERS`. Outside that list, approval
+  succeeds with a warning: ordinary tools can use the installation, but App commands cannot target it.
 - **Risk by arguments**: `update-a-repository` that changes only harmless fields (description, homepage, feature
   switches, merge options, template / forking flags) is risk 3; renaming, visibility or archiving stays risk 5.
 - **Missing permissions**: `{action: "accounts"}` lists, per approved installation, the catalog permissions it does
@@ -143,7 +144,9 @@ then run.
   when more pages are left the reply says `truncated: true` and `next`; an error on a later page keeps the pages
   already read (`stopped_by_error`).
 - Binary replies (archives, artifacts, logs) are not returned as text: the reply gives `binary: {content_type,
-  bytes}`. Replies over 8,000,000 bytes per response are refused, including streamed replies.
+  bytes}`. Binary sizes are reported even above 8,000,000 bytes. Text is cut at 8,000,000 bytes per
+  response (`truncated: true`, `data.truncated_text` or `partial_page.truncated_text` after complete pages).
+  Filtered App lists return only complete visible rows. A truncated success is not a reason to repeat a write.
   Each request has a 30-second timeout. Non-GET redirects are never followed; verify the new destination
   named in the error and retry there so policy is checked again.
 - Removing a signed-in user or App deletes local credentials first. Revoking user tokens at GitHub is

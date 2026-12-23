@@ -69,40 +69,19 @@ const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
 const byName=(doc,name)=>doc.tokens.find(t=>t.name===name);
 class Conflict extends Error {}
 function conflict(){throw new Conflict('Credentials changed while saving. Reload and retry.')}
-async function upgrade(secret,t){
-  async function bind(rec,field){
-    if(!rec?.enc || rec.bound!==undefined)return;
-    // An unreadable legacy entry must not prevent revocation of a different one.
-    let value;
-    try{value=await openToken(secret,rec)}catch{return}
-    Object.assign(rec,await sealToken(secret,value,t,field));
-  }
-  await bind(t,'key');
-  await bind(t.client_secret,'client');
-  for(const [login,u] of Object.entries(t.user_tokens||{})){
-    if(!validLogin(login))continue;
-    await bind(u.access,'access:'+login);
-    await bind(u.refresh,'refresh:'+login);
-  }
-}
 // Merge only the edited fields, never a stale copy of the complete document.
 // Compare the preimage of a changed field; an overlapping edit must be retried.
-function mergeFields(old,next,live,skip=[],refresh=false){
+function mergeFields(old,next,live,skip=[]){
   for(const key of new Set([...Object.keys(old),...Object.keys(next)])){
     if(skip.includes(key)||same(old[key],next[key]))continue;
     if(!same(old[key],live[key])){
-      if(refresh)continue;
       conflict();
     }
     if(Object.hasOwn(next,key))Object.defineProperty(live,key,{value:next[key],enumerable:true,writable:true,configurable:true});
     else delete live[key];
   }
 }
-async function commitExtra(env,before,d,refresh=false){
-  // Prepare legacy upgrades before the final read. Do not mix migration with
-  // the action's write set: unchanged fields must not overwrite newer bytes.
-  const upgraded=structuredClone(d);
-  for(const t of upgraded.tokens)await upgrade(env.RUNNER_KEY,t);
+async function commitExtra(env,before,d){
   // KV has no atomic compare-and-swap. No await between this read and put.
   const live=await loadExtra(env);
   if(live.version<before.version)conflict();
@@ -113,7 +92,6 @@ async function commitExtra(env,before,d,refresh=false){
     const current=byName(live,old.name);
     if(!current || current.kind!==old.kind || current.app_id!==old.app_id ||
         current.added_at!==old.added_at || current.enc!==old.enc || current.iv!==old.iv){
-      if(refresh)continue;
       conflict();
     }
     if(!next){live.tokens.splice(live.tokens.indexOf(current),1);continue}
@@ -121,27 +99,16 @@ async function commitExtra(env,before,d,refresh=false){
     for(const field of ['approved','user_tokens']){
       if(same(old[field],next[field]))continue;
       if(field==='user_tokens' && current.user_signin!==old.user_signin){
-        if(refresh)continue;
         conflict();
       }
       const map=current[field]??={};
-      mergeFields(old[field]||{},next[field]||{},map,[],refresh);
+      mergeFields(old[field]||{},next[field]||{},map);
       if(field==='user_tokens' && Object.keys(map).length>USER_TOKENS_MAX)conflict();
     }
   }
   for(const next of d.tokens)if(!byName(before,next.name)){
     if(byName(live,next.name)||live.tokens.length>=EXTRA_MAX)conflict();
     live.tokens.push(next);
-  }
-  for(const t of live.tokens){
-    const next=byName(d,t.name);
-    if(!next || t.kind!==next.kind || t.app_id!==next.app_id)continue;
-    const migrated=byName(upgraded,t.name);
-    if(t.enc===next.enc && t.iv===next.iv && migrated.bound===1 && !t.bound)
-      Object.assign(t,{enc:migrated.enc,iv:migrated.iv,bound:1});
-    if(same(t.client_secret,next.client_secret)&&migrated.client_secret)t.client_secret=migrated.client_secret;
-    for(const [login,u] of Object.entries(t.user_tokens||{}))
-      if(validLogin(login)&&same(u,next.user_tokens?.[login]))t.user_tokens[login]=migrated.user_tokens[login];
   }
   live.version++;
   await env.STATE.put(EXTRA_KV,JSON.stringify(live));
@@ -357,11 +324,12 @@ async function editExtra(env, b, { fetchImpl = fetch, primaryLogin = null, prepa
     const row = rs && rs.tokens.find((x) => x.name === name);
     const inst = row && Array.isArray(row.installations) ? row.installations.find((x) => x.id === id) : null;
     if (!inst) return { status: 404, error: "the runner has not reported this installation yet (wait a minute and reload), or it was uninstalled" };
-    if(!validLogin(inst.account)||!deploymentOwners(env).includes(inst.account.toLowerCase()))
-      return {status:403,error:'Installation account is not in ALLOWED_OWNERS. Add the account to deployment settings before approving.'};
+    if(!validLogin(inst.account))return {status:400,error:'Invalid GitHub account'};
+    const warning=deploymentOwners(env).includes(inst.account.toLowerCase()) ? null :
+      'This account is not in ALLOWED_OWNERS. Ordinary tools can use this installation, but App commands cannot.';
     t.approved[id] = { account: inst.account, at: now().toISOString() };
     await saveExtra();
-    return { ok: true, approved: { name, id, account: inst.account }, ...publicView(d) };
+    return { ok: true, ...(warning?{warning}:{}), approved: { name, id, account: inst.account }, ...publicView(d) };
   }
   // 2026-12-15: a token's class (use) and scope.
   if (action === "class") {
@@ -527,6 +495,68 @@ export async function loadRunnerStatus(env) {
   return d && Array.isArray(d.tokens) ? d : null;
 }
 
+// A refresh consumes a single-use token. Merge its result by App identity
+// and login, not by serialized record: metadata edits and key re-seals are
+// unrelated. Never recreate a removed login or overwrite a newer sign-in.
+async function commitRefresh(env,before,d){
+  const updates=[];
+  for(const old of before.tokens){
+    if(old.kind!=='app'||!old.user_signin)continue;
+    const next=byName(d,old.name);
+    for(const [login,user] of Object.entries(old.user_tokens||{})){
+      const fresh=next.user_tokens[login];
+      if(fresh && !same(user,fresh))updates.push({old,login,user,fresh});
+    }
+  }
+  const matches=(a,b)=>a?.kind==='app' && a.app_id===b.app_id && a.added_at===b.added_at;
+  const verified=new Map();
+  for(let attempt=0;attempt<3;attempt++){
+    const live=await loadExtra(env);
+    if(live.version<before.version)continue;
+    let changed=false;
+    const checks=[];
+    for(const update of updates){
+      const {old,login,user,fresh}=update;
+      const app=byName(live,old.name);
+      if(!matches(app,old)||!Object.hasOwn(app.user_tokens||{},login))continue;
+      const current=app.user_tokens[login];
+      if(!current?.refresh)continue;
+      if(!same(current.refresh,user.refresh)){
+        const check=verified.get(update);
+        if(!check||!same(check.record,current.refresh)){
+          checks.push({update,app,record:current.refresh});
+          continue;
+        }
+        if(!check.equal)continue;
+      }
+      app.user_tokens[login]={...current,...fresh};
+      if(!fresh.refresh){
+        delete app.user_tokens[login].refresh;
+        delete app.user_tokens[login].refresh_expires;
+      }
+      changed=true;
+    }
+    if(checks.length){
+      // Only a changed envelope needs a comparison. Re-read after crypto.
+      for(const {update,app,record} of checks){
+        const field='refresh:'+update.login;
+        const previous=await openToken(env.RUNNER_KEY,update.user.refresh,update.old,field);
+        const equal=await openToken(env.RUNNER_KEY,record,app,field).then(v=>v===previous,()=>false);
+        verified.set(update,{record,equal});
+      }
+      continue;
+    }
+    if(changed){
+      live.version++;
+      try{await env.STATE.put(EXTRA_KV,JSON.stringify(live))}
+      catch(error){if(attempt<2)continue;throw error}
+    }
+    Object.assign(d,live);
+    return;
+  }
+  conflict();
+}
+
 // GET /runner/tokens (runner key checked by the caller): the decrypted list for the runner.
 export async function runnerTokens(env) {
   const before=await loadExtra(env);
@@ -537,7 +567,7 @@ export async function runnerTokens(env) {
   for(const t of d.tokens)if(t.kind==='app' && t.user_signin===true && t.user_tokens)
     if(await refreshUserTokens(env,t).catch(()=>false))refreshed=true;
   if(refreshed){
-    try{await commitExtra(env,before,d,true)}
+    try{await commitRefresh(env,before,d)}
     catch{
       Object.assign(d,await loadExtra(env));
       errors.push('App refresh could not be saved; retry later');
