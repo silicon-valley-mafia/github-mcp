@@ -60,6 +60,8 @@ globalThis.fetch = async (url, init) => {
     if (method === "DELETE") return new Response(null, { status: vars.delete(vm[1]) ? 204 : 404 });
   }
   // Weekly event files (the card under Recent admin events): the contents API of me/site, in memory.
+  if (u === "https://api.github.com/repos/me/public-events") return Response.json({private:false});
+  if (u === "https://api.github.com/repos/me/site") return Response.json({private:true,default_branch:"main"});
   const em = u.match(/^https:\/\/api\.github\.com\/repos\/me\/site(?:\/(contents|branches)\/([^?]*))?/);
   if (em) {
     const method = (init && init.method) || "GET";
@@ -353,6 +355,10 @@ try {
     && (await page.locator("#evwith").innerText()) === "the main token" && (await page.locator("#evid").count()) === 0 && await page.locator("#evflush").isDisabled(), await page.locator("#evstat").innerText());
   step("events card: repository choices from the page's list", await until(async () => (await page.locator('#evrepos option[value="me/site"]').count()) === 1) && (await page.locator('#evrepos option[value="me/*"]').count()) === 0);
   await page.locator("#evon").check();
+  await page.fill("#evrepo", "me/public-events");
+  await page.click("#evsave");
+  step("events card: public repository refused without saving", await until(async () =>
+    /must be a private repository/.test(await page.locator("#evmsg").innerText())) && !m.has("events_cfg"));
   await page.fill("#evrepo", "me/site");
   const evC = await cancelled(() => page.click("#evsave"), "/admin/api/events", '"action":"config"');
   step("events card: switching on asks; Cancel sends nothing", /Write every admin event to me\/site/.test(evC.asked) && evC.sent.length === 0 && !m.has("events_cfg"), evC.asked + " | sent " + evC.sent.length);

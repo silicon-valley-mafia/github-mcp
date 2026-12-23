@@ -18,7 +18,7 @@ export class PolicyBook extends DurableObject {
   mode() { return this.#book.mode(); }
   setMode(mode, expected, from) { return this.#book.setMode(mode, expected, from); }
   clearMarkers(expected,generation) { return this.#book.clearMarkers(expected,generation); }
-  beginClassic(epoch) { return this.#book.beginClassic(epoch); }
+  beginClassic(epoch,deadline) { return this.#book.beginClassic(epoch,deadline); }
   endClassic(token,digest) { return this.#book.endClassic(token,digest); }
   reviews(offset) { return this.#book.reviews(offset); }
   reviewBytes(key,side) { return this.#book.reviewBytes(key,side); }

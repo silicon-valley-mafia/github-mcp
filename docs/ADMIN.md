@@ -1060,6 +1060,10 @@ The authenticated import response reports the number listed (`imported`), the nu
 
 ## Policy store
 
+**Clear Stop intent.** In classic, choose **Compare copies → Clear Stop intent**. In `/admin/next`, open **More → Server settings → Emergency stop scope → Clear Stop intent**. Verify that no Stop is running. Clearing an abandoned intent does not resume agents.
+
+Two optional fields support recovery. `GET /admin/api/home` includes `policyFollow: true` when policy following is enabled. `GET /admin/api/policy/digests` includes `stop_intent` (the ISO timestamp) only for an unconfirmed dated intent in Book mode. The clear request confirms that timestamp and both digests. If the comparison is stale, compare again.
+
 **Retention and comparison.** Status and digest comparisons report current drift without saving flags or changing Stop leases. Each reviewed reconciliation keeps the current live/pending pair and the 19 most recently inserted other pairs. Retries with different live digests count separately. At most 2 older pairs are removed per transaction, including all their parts. Download older comparisons before they rotate out.
 
 **Timed shadow retention.** Set `TIMED_HISTORY_DAYS` as a deployment variable (1–365 whole days, default 30, never shorter than `receipt_days`). Each existing maintenance transaction handles at most 20 ended grants, 20 command tombstones and 20 old events toward the newest 1,024. Ended grants age from the later of ending and recording. Active grants and their protected receipts are excluded. The retry window is 7 days by default (1–30 days); command tombstone bodies expire one history window after that retry window (37 days from issuance by default). Deletion is incremental, not a scheduled purge. The ID alone stays in a separate indexed table: opaque IDs have no verifiable creation time and must never run twice. This index grows by one key per retired ID; admission does not read it or historical bodies. Seed tombstones retain their existing two-window rule (14 days by default). Weekly event files are unchanged.

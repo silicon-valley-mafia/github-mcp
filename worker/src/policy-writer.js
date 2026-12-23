@@ -25,6 +25,7 @@ async function boundedStop(operation,deadline){
   }finally{clearTimeout(timer)}
 }
 async function markStop(book,data,deadline){
+  if(Date.now()>=deadline)return false;
   try{return await boundedStop(book?.markStop?.(data.updated_at),deadline)!==false}
   catch{return false}
 }
@@ -38,16 +39,22 @@ async function emergency(book,data,put){
 export async function guardedPut(data,text,put,kind) {
   const old=classicBases.get(data);
   if (!old) return put(text);
-  let token;
+  let token,call;
   try {
-    const call=old.book.beginClassic(old.epoch);
+    if(kind==='stop' && Date.now()>=old.deadline)return emergency(old.book,data,put);
+    call=kind==='stop'?old.book.beginClassic(old.epoch,old.deadline):old.book.beginClassic(old.epoch);
     token=kind==='stop'?await boundedStop(call,old.deadline):await call;
   }
   catch { if (kind!=='stop') throw new PolicyError(); }
   if (!token) {
     if (kind!=='stop') throw new Retry();
     await markStop(old.book,data,old.deadline);
-    return emergency(old.book,data,put);
+    try{return await emergency(old.book,data,put)}
+    finally{
+      // A late reply may carry a token allocated just before the deadline.
+      // Release only that token, after the emergency write has settled.
+      if(call)Promise.resolve(call).then(late=>late && old.book.endClassic(late)).catch(()=>{});
+    }
   }
   let digest;
   try {
@@ -86,9 +93,10 @@ export function replayPolicy(env,fn) {
 }
 export async function readForWrite(env,classic,stop=false) {
   let snapshot,book;
-  const deadline=Date.now()+5000;
+  const deadline=stop ? env.__stopDeadline ?? Date.now()+5000 : undefined;
   try {
     book=(env[source] || env[candidate])(env);
+    if(stop && Date.now()>=deadline)throw new Error('Stop fallback');
     const call=book.writerRead(stop);
     snapshot=stop?await boundedStop(call,deadline):await call;
     if (snapshot.mode==='kv'||snapshot.mode==='follow') {
@@ -115,6 +123,7 @@ export function bookBase(data) { return bases.get(data); }
 export async function bookPut(env,kind,data,text,base,put) {
   let result;
   if (kind==='stop' && !await markStop(base.book,data,base.deadline))return emergency(base.book,data,put);
+  if (kind==='stop' && Date.now()>=base.deadline)return emergency(base.book,data,put);
   if (!base.emergency) {
     try {
       const call=base.book.commit(base.digest,text,kind);
@@ -127,7 +136,7 @@ export async function bookPut(env,kind,data,text,base,put) {
         if (env[notice]) env[notice].pending=!!result.publish_pending;
         return result;
       }
-    } else if (result?.code==='base_changed' && !(kind==='stop' && env.__lastPolicyAttempt)) throw new Retry();
+    } else if (result?.code==='base_changed' && !(kind==='stop' && (env.__lastPolicyAttempt || Date.now()>=base.deadline))) throw new Retry();
     else if (result?.code==='fenced' && kind!=='stop') throw new PolicyError('live copy differs',409);
   }
   if (kind!=='stop'||!data.paused?.at) throw new PolicyError();

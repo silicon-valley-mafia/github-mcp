@@ -543,6 +543,7 @@ export async function eventsPost(env, b, opts = {}) {
   // the name that was sent is never repeated in the answer
   if (cfg.identity !== "main") return { status: 400, body: { error: 'identity: only "main" (the main token) can be chosen in this version' } };
   if (cfg.on) {
+    if(typeof opts.repoWritable!=='function')return {status:503,body:{error:'Cannot verify a private repository. Nothing was changed.'}};
     const why = await opts.repoWritable(env,cfg.repo,true);
     if (why) return {status:400,body:{error:clean(why)}};
   }

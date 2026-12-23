@@ -21,9 +21,9 @@ Open `https://<worker-host>/health` without a key and check the repository's **A
 
 Cancellation loses uncommitted uploads and runner-local git/CLI sessions. Final audit messages may not flush. Verify the destination before retrying an unknown-outcome write; do not switch keys or identities to force a retry.
 
-**If a policy write hangs:** Stop waits at most 5 seconds for the policy store before using emergency KV. That wait is in addition to the KV operation and propagation below. The store repairs a late overwrite from the confirmed stopped copy when the previous write settles. Verify the live Stop; if KV itself fails, use the independent containment options above. Turning admin off still works but does not stop agent calls.
+**If a policy write hangs:** Stop shares one 5-second policy-store deadline across all attempts, including retries after a revision conflict. It then uses emergency KV. KV operation and propagation time are separate. After the write, confirmation can add up to 250 ms to the response, not the effect. The store repairs a late overwrite from the confirmed stopped copy when the previous write settles. Verify the live Stop; if KV itself fails, use the independent containment options above. Turning admin off still works but does not stop agent calls.
 
-An abandoned preparation expires after 60 seconds. A dated, unconfirmed intent expires after 10 minutes on recovery if KV is not stopped. Only after ruling out a running Stop, use **Policy store → Compare copies → Clear Stop intent** (classic) or **Home → Stop → Clear Stop intent** (next). The action rechecks both versions and the intent; it never resumes agents.
+An abandoned preparation expires after 60 seconds. A dated, unconfirmed intent expires after 10 minutes on recovery if KV is not stopped. Only after ruling out a running Stop, use **Policy store → Compare copies → Clear Stop intent** (classic) or **More → Server settings → Emergency stop scope → Clear Stop intent** (next). The action rechecks both versions and the intent; it never resumes agents.
 
 **Stop timing:** An agent Stop takes effect immediately in the saving Worker isolate and within 5 seconds in other isolates when AuthGuard confirms the save; if the save is unconfirmed an old proof can survive for up to 120 seconds, KV fallback depends on propagation, and calls already dispatched are not cancelled.
 

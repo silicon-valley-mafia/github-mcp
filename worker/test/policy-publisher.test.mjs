@@ -10,6 +10,29 @@ async function fixture(t) {
   const p=publisher(t,kv),seed=await p.book.seed(kv.value);
   return {...p,kv,writes,seed,activate:async()=>assert.equal((await p.book.setMode('book',seed.digest)).ok,true)};
 }
+test('6h: expired classic Stop request cannot allocate a marker; late replies release theirs',bookOptions,async t=>{
+  const {book}=await fixture(t);
+  assert.equal(await book.beginClassic(0,Date.now()-1),null);
+  assert.equal((await book.status()).outstanding_markers,0);
+  t.mock.timers.enable({apis:['setTimeout']});
+  let reply,entered,stored=false;
+  const started=new Promise(resolve=>entered=resolve);
+  const late=new Promise(resolve=>reply=resolve);
+  const token=await book.beginClassic(0);
+  const env=writerScope({STATE:{get:async()=>JSON.parse(doc(0)),put:async()=>{stored=true}}},()=>({
+    writerRead:()=>({mode:'kv',epoch:0}),
+    beginClassic:()=>{entered();return late},
+    endClassic:t=>book.endClassic(t)
+  }));
+  const data=await loadForWrite(env,true);
+  data.paused={at:new Date().toISOString(),ids:[]};
+  const saving=policyTxn(env,'stop',data);
+  await started;t.mock.timers.tick(5000);
+  await saving;assert.equal(stored,true);
+  reply(token);await new Promise(r=>setImmediate(r));
+  assert.equal((await book.status()).outstanding_markers,0);
+});
+
 test('6h: a failed Stop mark leaves only the preparation lease, not a permanent fence',bookOptions,async t=>{
   const {book,activate,seed,kv,reopen}=await fixture(t);await activate();
   let now=Date.now(),release,entered;

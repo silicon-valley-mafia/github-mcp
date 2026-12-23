@@ -153,13 +153,6 @@ export function stopButton() {
       });
     }
     body.append(action("Save scope", () => run(save)), action(paused ? "Stop again" : "Stop now", () => submit({ action: "stop", confirm: "stop", again: !!paused }), "danger"));
-    if (data.policyFollow) body.append(action("Clear Stop intent", () => run(async () => {
-      const d = await request("/admin/api/policy/digests");
-      if (!d.stop_intent) { note.textContent = "No unconfirmed Stop intent."; return; }
-      if (!confirm("Clear Stop intent from " + d.stop_intent + "? Only after verifying no Stop is running. This does not resume agents.")) return;
-      await request("/admin/api/policy/clear-stop", {confirm:"clear-stop",from:d.mode,intent:d.stop_intent,digest:d.kv_digest,prior:d.digest});
-      note.textContent = "Stop intent cleared. Agents unchanged.";
-    })));
     if (paused) {
       body.append(element("p", "Resume ends the stop. Only ticked agents turn on. App commands and code lock stay as they are."));
       const agents = paused.ids.map(id => tick(body, id, id, true));

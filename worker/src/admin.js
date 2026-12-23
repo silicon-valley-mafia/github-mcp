@@ -823,6 +823,8 @@ export async function handleAdmin(request, env, path, deps) {
 }
 async function dispatchAdmin(request, env, path, deps) {
   if (!hasWriter(env)) return adminAttempt(request,env,path,deps);
+  // One deadline for this request, inherited by all retry and lock scopes.
+  if(path==='/admin/api/stop')env=Object.assign(Object.create(env),{__stopDeadline:Date.now()+5000});
   // Each attempt gets its own request body, admin document and after-lock list.
   // Only an explicit pre-commit CAS refusal can trigger a replay.
   try {

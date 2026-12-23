@@ -393,7 +393,8 @@ export class PolicyPublisher {
         if(!d || d.paused || Date.now()<Date.parse(marker)+INTENT_MS || this.#stop()!==marker)return head;
         this.#clearStop();marker=undefined;
       }
-      // Matching fallback observed. Retire only together with adoption below.
+      // Even an older stopped KV copy wins over an enabled head. A different
+      // stamp is not permission to resume; adopt the restrictive copy below.
       if (marker && digest===head.digest && this.#stop()===marker) this.#clearStop();
     }
     if (digest === head.digest) {
@@ -438,8 +439,9 @@ export class PolicyPublisher {
   // Serialize the last classic put with setMode without making the Book a KV writer.
   // An interrupted classic put leaves a fail-closed interlock until a
   // confirmed release. Never expire a potentially live write by wall clock.
-  beginClassic(epoch) {
+  beginClassic(epoch,deadline) {
     return this.#run(()=>{
+      if(deadline!==undefined && Date.now()>=deadline)return null;
       const state=this.#state();
       if (state.mode==='book' || (state.epoch||0)!==epoch) return null;
       // Opaque marker: fixed width for SQLite ordering. Legacy UUIDs sort before t.
