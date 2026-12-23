@@ -2,6 +2,7 @@ name: "dev: regenerate docs"
 # Runs the doc generators on a FEATURE branch and commits the result back to that branch (never main/master):
 #   scripts/gen-tools-doc.mjs    -> docs/TOOLS.md
 #   scripts/gen-commands-doc.mjs -> docs/commands/ (per-command pages + index)
+#   scripts/gen-env-docs.mjs     -> docs/ENV.md and docs/WORKFLOWS.md
 # merge_files (optional): comma list of saved tool replies under scripts/snapshot-input/ (e.g. a `github {schema:[...]}`
 # reply) merged into docs/commands/official-tools.json first (scripts/snapshot-official-tools.mjs --merge); the input files
 # are deleted in the same commit. Pushes with MCP_GH_PAT so the PR's checks run again on the new commit (a GITHUB_TOKEN
@@ -59,6 +60,8 @@ jobs:
       - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: 22
+      - name: Install workflow YAML reader
+        run: python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
       - name: "Merge snapshot inputs, regenerate (no secrets in this job)"
         id: gen
         env:
@@ -75,6 +78,8 @@ jobs:
           fi
           node scripts/gen-tools-doc.mjs
           node scripts/gen-commands-doc.mjs
+          node scripts/gen-env-docs.mjs
+          node scripts/gen-env-docs.mjs --check
           node scripts/gen-tools-doc.mjs --check
           node scripts/gen-commands-doc.mjs --check
           git add -A docs
