@@ -1,5 +1,5 @@
 import {deferredScan} from './cron-state.js';
-import {clientIdDigest, reserveAuthorize, reserveMetadata, approveMetadata, metadataEvent, evCall} from './auth-guard.js';
+import {matchesGrantClient, clientIdDigest, reserveAuthorize, reserveMetadata, approveMetadata, metadataEvent, evCall} from './auth-guard.js';
 import {scrubEvent} from './admin-events.js';
 // custom GitHub MCP - OAuth 2.1 sign-in for chat apps (TODO-6 #76 Part A1, #104).
 // Claude (claude.ai / Desktop / mobile, Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity only
@@ -57,6 +57,11 @@ async function hmacKey(env) {
 }
 // Legacy opaque refresh tokens used unkeyed hashes. Bind new ones to this
 // signing root too, including clients identified by a metadata URL.
+// Keep the prefix for metadata throttling and pre-upgrade grants only.
+async function grantClient(id) {
+  return { client: id.slice(0, 600), client_sha256: await sha256hex(id) };
+}
+
 async function refreshDigest(env, token) {
   return signingStatus(env).mode === 'runner_key' ? sha256hex(token) : sha256hex(await mac(env, `refresh.v1.${token}`));
 }
@@ -512,20 +517,21 @@ async function token(request, env) {
       await queueRegistration(env,conn,k.g,hostOf(k.ru));
       data = {connections:{}};
     }
-    return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_name: k.n, conn, created: new Date().toISOString() }, data);
+    return issueTokens(env, o, { gid: k.g, client_id: client.id.slice(0, 600), client_sha256: await sha256hex(client.id), client_name: k.n, conn, created: new Date().toISOString() }, data);
   }
 
   if (f.grant_type === "refresh_token") {
     const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(String(f.refresh_token || ""));
     const grant = m ? await env.STATE.get(`oauth_grant:${m[1]}`, "json") : null;
-    if (!grant || grant.client_id !== client.id.slice(0, 600)) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
+    const binding = await grantClient(client.id);
+    if (!matchesGrantClient(grant, binding)) return oauthError("invalid_grant", "refresh_token is invalid, expired or revoked");
     const h = await refreshDigest(env, f.refresh_token);
     // G12: the rotation runs serialized in the AuthGuard object (two refreshes at once no longer sign the app out);
     // a refresh token that was already retired is a stolen copy -> the whole sign-in ends (reuse detection)
     let days = OAUTH_IDLE_DAYS_DEFAULT;
     try { days = idleDaysOf(await loadProfiles(env), grant.conn, env); } catch {}
     const refresh = `gmr.${grant.gid}.${randomHex(32)}`;
-    const r = await guard.refresh(env, { gid: m[1], client: client.id.slice(0, 600), presented: h, next: await refreshDigest(env, refresh), ttl_s: days > 0 ? days * DAY_S : 0, idle_days: days });
+    const r = await guard.refresh(env, { gid: m[1], ...binding, presented: h, next: await refreshDigest(env, refresh), ttl_s: days > 0 ? days * DAY_S : 0, idle_days: days });
     if (r.reuse) {
       grantSeen.set(m[1], { ok: false, at: Date.now() });
       try { await forgetSignIn(env, await keyId(`oauth:${m[1]}`)); } catch {}
@@ -551,15 +557,16 @@ async function revoke(request, env) {
   const m = /^gmr\.([a-f0-9]{32})\.[a-f0-9]{64}$/.exec(t);
   if (m) {
     // checked in the AuthGuard object: it holds the newest grant (KV here may predate the last refresh)
-    const r = await guard.revoke(env, { gid: m[1], client: a.client.id.slice(0, 600), hash: await refreshDigest(env, t) });
+    const r = await guard.revoke(env, { gid: m[1], ...await grantClient(a.client.id), hash: await refreshDigest(env, t) });
     if (r && r.ok) gid = m[1];
   } else if (t.startsWith("gma.")) {
     const v = await verify(env, "gma", t);
-    const g = v ? await env.STATE.get(`oauth_grant:${v.g}`, "json") : null;
-    if (g && g.client_id === a.client.id.slice(0, 600)) gid = v.g;
+    if (v) {
+      const r = await guard.revoke(env, { gid: v.g, ...await grantClient(a.client.id), verifiedAccess: true });
+      if (r.ok) gid = v.g;
+    }
   }
   if (gid) {
-    await env.STATE.delete(`oauth_grant:${gid}`);
     grantSeen.set(gid, { ok: false, at: Date.now() });
     try { await forgetSignIn(env, await keyId(`oauth:${gid}`)); } catch {} // the sign-in is already ended; tidy-up only
   }

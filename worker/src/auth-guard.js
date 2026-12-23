@@ -458,6 +458,13 @@ async function loadGrant(env, gid, store, now) {
   }
   return env.STATE.get(`oauth_grant:${gid}`, "json");
 }
+// Only legacy grants lack a full-ID binding. Never retry a digest mismatch using the prefix.
+export function matchesGrantClient(grant, b) {
+  if (!grant || typeof b.client !== 'string' || grant.client_id !== b.client) return false;
+  return grant.client_sha256 === undefined ||
+    (typeof b.client_sha256 === 'string' && /^[a-f0-9]{64}$/.test(b.client_sha256) && grant.client_sha256 === b.client_sha256);
+}
+
 async function dropGrant(env, gid, store, now) {
   await env.STATE.delete(`oauth_grant:${gid}`);
   if (store) await store.put(`grant:${gid}`, { gone: true, exp_at: now + 30 * 86400000 });
@@ -465,7 +472,7 @@ async function dropGrant(env, gid, store, now) {
 export async function refreshKV(env, b, now = Date.now(), store = null) {
   const key = `oauth_grant:${b.gid}`;
   const grant = await loadGrant(env, b.gid, store, now);
-  if (!grant || grant.client_id !== b.client) return { ok: false };
+  if (!matchesGrantClient(grant, b)) return { ok: false };
   const r = rotate(grant, b.presented, b.next, now);
   if (r.reuse) { await dropGrant(env, b.gid, store, now); return { ok: false, reuse: true }; }
   if (!r.ok) return { ok: false };
@@ -476,10 +483,11 @@ export async function refreshKV(env, b, now = Date.now(), store = null) {
   return { ok: true, grant };
 }
 
-// Revoke by refresh token: b = {gid, client, hash}. Checked against the newest copy, then removed everywhere.
+// Only the Worker can assert verifiedAccess, after verifying the signed access token.
+// Both paths check the newest client binding and serialize dropGrant with rotation.
 export async function revokeKV(env, b, store = null, now = Date.now()) {
   const grant = await loadGrant(env, b.gid, store, now);
-  if (!grant || grant.client_id !== b.client || !hashValid(grant, b.hash, now)) return { ok: false };
+  if (!matchesGrantClient(grant, b) || (b.verifiedAccess !== true && !hashValid(grant, b.hash, now))) return { ok: false };
   await dropGrant(env, b.gid, store, now);
   return { ok: true };
 }

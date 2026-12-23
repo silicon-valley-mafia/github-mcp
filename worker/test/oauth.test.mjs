@@ -1,4 +1,4 @@
-import {reserveMetadata} from '../src/auth-guard.js';
+import {AuthGuard, reserveMetadata} from '../src/auth-guard.js';
 import {guard as loginGuard, FAIL_MAX_ALL} from '../src/auth-guard.js';
 // #76 A1: OAuth 2.1 sign-in for chat apps (worker/src/oauth.js), end to end through the Worker's fetch handler.
 import test from "node:test";
@@ -66,6 +66,64 @@ async function signIn(env, ctx, reg = {}) {
   const t = await call(env, ctx, "/oauth/token", form({ grant_type: "authorization_code", code, redirect_uri: CB, client_id: client.client_id, code_verifier: VERIFIER }));
   return { client, code, tok: await t.json(), status: t.status };
 }
+
+const longRegistration = tail => ({ redirect_uris: [CB, `https://client.example/${'x'.repeat(400)}`, `https://client.example/${tail}`] });
+const refreshGrant = (env, ctx, client_id, refresh_token) => call(env, ctx, '/oauth/token',
+  form({ grant_type: 'refresh_token', client_id, refresh_token }));
+
+test('S6m-01: a different registered client sharing 600 characters cannot refresh or revoke', async () => {
+  const { env, ctx } = setup();
+  const { client, tok, status } = await signIn(env, ctx, longRegistration('a'));
+  assert.equal(status, 200);
+  const other = await register(env, ctx, longRegistration('b'));
+  assert.equal(other.status, 201);
+  const id = other.j.client_id;
+  assert.notEqual(id, client.client_id);
+  assert.equal(id.slice(0, 600), client.client_id.slice(0, 600));
+  const denied = await refreshGrant(env, ctx, id, tok.refresh_token);
+  assert.equal((await denied.json()).error, 'invalid_grant');
+  for (const token of [tok.access_token, tok.refresh_token]) {
+    assert.equal((await call(env, ctx, '/oauth/revoke', form({ client_id: id, token }))).status, 200);
+  }
+  assert.equal((await refreshGrant(env, ctx, client.client_id, tok.refresh_token)).status, 200);
+});
+
+test('S6m-01: a legacy prefix-only grant still refreshes', async () => {
+  const { env, ctx } = setup();
+  const { client, tok, status } = await signIn(env, ctx, longRegistration('legacy'));
+  assert.equal(status, 200);
+  const key = `oauth_grant:${tok.refresh_token.split('.')[1]}`;
+  const grant = await env.STATE.get(key, 'json');
+  assert.equal(grant.client_id, client.client_id.slice(0, 600));
+  assert.equal(grant.client_sha256, Buffer.from(await crypto.subtle.digest('SHA-256', Buffer.from(client.client_id))).toString('hex'));
+  delete grant.client_sha256;
+  await env.STATE.put(key, JSON.stringify(grant));
+  assert.equal((await refreshGrant(env, ctx, client.client_id, tok.refresh_token)).status, 200);
+});
+
+test('S6m-02: access-token revoke blocks refresh even with stale KV after rotation', async () => {
+  const { env, ctx } = setup();
+  const { client, tok, status } = await signIn(env, ctx);
+  assert.equal(status, 200);
+  const storage = kv();
+  const obj = new AuthGuard({ storage, blockConcurrencyWhile: fn => fn() }, env);
+  env.AUTH_GUARD = { idFromName: name => name, get: () => ({ fetch: (url, init) => obj.fetch(new Request(url, init)) }) };
+  const rotated = await refreshGrant(env, ctx, client.client_id, tok.refresh_token);
+  assert.equal(rotated.status, 200);
+  const { access_token, refresh_token } = await rotated.json();
+  const gid = refresh_token.split('.')[1];
+  const key = `oauth_grant:${gid}`;
+  const stale = await env.STATE.get(key);
+  assert.ok(stale && storage.m.has(`grant:${gid}`));
+  const revoked = await call(env, ctx, '/oauth/revoke', form({ client_id: client.client_id, token: access_token }));
+  assert.equal(revoked.status, 200);
+  assert.equal(await env.STATE.get(key), null);
+  assert.equal(storage.m.get(`grant:${gid}`).gone, true);
+  await env.STATE.put(key, stale);
+  const denied = await refreshGrant(env, ctx, client.client_id, refresh_token);
+  assert.equal((await denied.json()).error, 'invalid_grant');
+  assert.equal(await env.STATE.get(key), stale);
+});
 
 test("OAUTH off (default): no OAuth routes, plain Bearer challenge, API key works", async () => {
   const { env, ctx } = setup({ OAUTH: undefined });
