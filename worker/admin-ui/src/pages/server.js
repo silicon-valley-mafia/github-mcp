@@ -233,7 +233,7 @@ export function serverPage() {
     }
   });
   loadPanel(root,'Emergency stop scope',async box=>{
-    const {scope}=await api('home');
+    const {scope,policyFollow}=await api('home');
     const commands=tick(box,'stop-commands','Disable App commands on Stop',scope.commands);
     const code=tick(box,'stop-code','Lock guarded code on Stop',scope.code);
     const note=feedback(box);
@@ -242,6 +242,16 @@ export function serverPage() {
       review(box,'Future emergency stops',`Disable commands: ${body.commands}. Lock code: ${body.code}.`,async()=>{
         await api('stop-scope',body);note.textContent='Scope saved. No connections stopped.';
       });
+    }));
+    if(policyFollow)box.append(action('Clear Stop intent',async()=>{
+      try{
+        const d=await api('policy/digests');
+        if(!d.stop_intent){note.textContent='No unconfirmed Stop intent.';return}
+        review(box,'Clear Stop intent',`Intent from ${d.stop_intent}. Verify no Stop is running. This does not resume agents.`,async()=>{
+          await api('policy/clear-stop',{confirm:'clear-stop',from:d.mode,intent:d.stop_intent,digest:d.kv_digest,prior:d.digest});
+          note.textContent='Stop intent cleared. Agents unchanged.';
+        },{risk:true});
+      }catch{note.textContent='Cannot compare policies. Refresh and retry.'}
     }));
   });
   root.append(element('p','Deployment settings: DEFAULT_TIER, PROFILES, AUDIT, TOOL_LISTING, RUNNER_LAYOUT, MCP_ALLOWED_ORIGINS and OAUTH are managed by the Worker settings workflow.'),

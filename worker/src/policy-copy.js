@@ -90,6 +90,8 @@ export async function policyResponse(env, action, clientKeys) {
   result.count = ids.length;
   result.follow = followOn(env);
   if (result.follow) {
+    if(copy.mode==='book' && typeof copy.stop_intent==='string' && Number.isFinite(Date.parse(copy.stop_intent)))
+      result.stop_intent=copy.stop_intent;
     const age=copy.oldest_marker_age_ms;
     result.oldest_marker_age_ms=result.outstanding_markers && Number.isSafeInteger(age) && age>=0 ? age : null;
   }
@@ -161,6 +163,12 @@ export async function policyControl(env,action,body,clientKeys) {
       return {ok:false,error:'BLOCKED: publication not confirmed. Compare copies again.'};
     return {ok:true,revision:proof.revision,publish_pending:false,...(result.guardWarning?{warning:result.guardWarning}:{})};
   }
+  if(action==='clear-stop'){
+    if(proof.mode!=='book'||body.from!=='book'||!proof.stop_intent||body.intent!==proof.stop_intent||
+       !validHash(body.digest)||!validHash(body.prior)||body.digest!==proof.kv_digest||body.prior!==proof.digest)return refused;
+    const result=await stub.clearStopIntent(body.digest,body.prior,body.intent);
+    return result?.ok===true?{ok:true}:refused;
+  }
   if(proof.blocked)return {ok:false,blocked:true,error:proof.warning};
   if (proof.publish_pending) return {ok:false,error:'saved, not yet in force (publishing)'};
   if (proof.kv_digest!==body.digest || proof.digest!==body.prior || proof.mode!==body.from) return refused;
@@ -189,7 +197,8 @@ export const writerControls = `<p><button id="policyFlip" type="button" disabled
 <button id="policyBack" type="button" disabled>Flip back to KV</button>
 <button id="policyRetry" type="button" disabled>Retry publication</button>
 <button id="policyReconcile" type="button" hidden disabled>Review and publish pending version</button>
-<button id="policyClear" type="button" disabled>Clear stuck markers</button></p>
+<button id="policyClear" type="button" disabled>Clear stuck markers</button>
+<button id="policyClearStop" type="button" hidden disabled>Clear Stop intent</button></p>
 <p><button id="policyReviews" type="button">List archived versions</button>
 <select id="policyVersion" aria-label="Archived policy version" disabled></select>
 <button id="policyDownload" type="button" disabled>Download selected JSON</button></p>
@@ -245,7 +254,8 @@ if ($('policyCheck')) {
     const flip=$('policyFlip'), back=$('policyBack'), retry=$('policyRetry');
     const clear=$('policyClear');
     const reconcile=$('policyReconcile');
-    const controls=[flip,back,retry,clear,reconcile].filter(Boolean);
+    const clearStop=$('policyClearStop');
+    const controls=[flip,back,retry,clear,reconcile,clearStop].filter(Boolean);
     const last=check.proof;
     check.proof=null;
     for (const button of controls) button.disabled=true;
@@ -272,13 +282,14 @@ if ($('policyCheck')) {
         const d=reseed===true ? await fetchProof() : last;
         if (!d) throw new Error();
         render(d);
-        const action=reseed===true ? (d.follow?'reseed':'seed') : ['retry','clear','reconcile'].includes(reseed)?reseed:'mode';
+        const action=reseed===true ? (d.follow?'reseed':'seed') : ['retry','clear','clear-stop','reconcile'].includes(reseed)?reseed:'mode';
         const question=action==='mode' ? (reseed==='book'?'Flip to new store? Future saves will go through the new store.':'Flip back to KV for future saves?') :
           action==='reconcile'?'RISKY CHANGE: replace live permissions with pending revision '+d.revision+'? Access may expand. Both versions will be archived. Confirm only after reviewing the changes. Different IDs: '+(d.different.join(', ')||'document metadata')+'. Live digest: '+d.kv_digest+'. Pending digest: '+d.digest+'.':
+          action==='clear-stop'?'Clear Stop intent from '+d.stop_intent+'? Only after verifying no Stop is running. This does not resume agents.':
           action==='clear'?'Clear '+d.outstanding_markers+' stuck write markers? Confirm only after checking no save or sign-in is still running. This removes the protection against switching during a write.':
           action==='retry'?'Retry publishing the latest saved permissions to KV?':'Re-seed from live KV? This replaces the stored copy. Investigate unexpected differences first.';
         if (!confirm('All connections identical: '+(d.identical?'yes':'no')+' ('+d.count+'). '+question)) { if(d.blocked)check.proof=d;return; }
-        const reply=await api('/admin/api/policy/'+action,{confirm:action,...(action==='reconcile'?{reviewed:true,revision:d.revision}:{}),mode:reseed,from:d.mode,digest:d.kv_digest,prior:d.digest,generation:d.marker_generation,count:d.outstanding_markers});
+        const reply=await api('/admin/api/policy/'+action,{confirm:action,...(action==='clear-stop'?{intent:d.stop_intent}:{}),...(action==='reconcile'?{reviewed:true,revision:d.revision}:{}),mode:reseed,from:d.mode,digest:d.kv_digest,prior:d.digest,generation:d.marker_generation,count:d.outstanding_markers});
         if (reply.s!==200) {out.textContent=reply.d.error||'Compare copies again.';return;}
         if(action==='reconcile'){
           if(reply.d?.ok!==true||reply.d.revision!==d.revision||reply.d.publish_pending!==false)throw new Error();
@@ -290,6 +301,8 @@ if ($('policyCheck')) {
       const d=await fetchProof();render(d,prefix);check.proof=d;
       if (flip && d.follow) {
         const ready=d.identical && !d.publish_pending && !d.behind;
+        if(clearStop)clearStop.hidden=clearStop.disabled=!d.stop_intent;
+        if(d.stop_intent)out.textContent+=' Unconfirmed Stop intent: '+d.stop_intent+'.';
         clear.disabled=!ready || d.mode==='book' || d.fenced || !d.outstanding_markers;
         flip.disabled=!ready || !!d.outstanding_markers || d.mode==='book';back.disabled=!ready || d.mode!=='book';
         retry.disabled=!!d.blocked||d.mode!=='book'||!(d.publish_pending||d.behind);
@@ -310,6 +323,7 @@ if ($('policyCheck')) {
     $('policyBack').addEventListener('click',()=>compare('kv'));
     $('policyRetry').addEventListener('click',()=>compare('retry'));
     $('policyReconcile')?.addEventListener('click',()=>compare('reconcile'));
+    $('policyClearStop')?.addEventListener('click',()=>compare('clear-stop'));
     $('policyClear').addEventListener('click',()=>compare('clear'));
   }
   check.addEventListener('click', () => compare(false));

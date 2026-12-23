@@ -18,7 +18,7 @@ export class PolicyBook extends DurableObject {
   mode() { return this.#book.mode(); }
   setMode(mode, expected, from) { return this.#book.setMode(mode, expected, from); }
   clearMarkers(expected,generation) { return this.#book.clearMarkers(expected,generation); }
-  beginClassic(epoch) { return this.#book.beginClassic(epoch); }
+  beginClassic(epoch,deadline) { return this.#book.beginClassic(epoch,deadline); }
   endClassic(token,digest) { return this.#book.endClassic(token,digest); }
   reviews(offset) { return this.#book.reviews(offset); }
   reviewBytes(key,side) { return this.#book.reviewBytes(key,side); }
@@ -26,6 +26,8 @@ export class PolicyBook extends DurableObject {
   reseed(expected,prior) { return this.#book.reseed(expected,prior); }
   writerRead(stop=false) { return this.#book.writerRead(stop); }
   markStop(stamp) { return this.#book.markStop(stamp); }
+  confirmStop(text) { return this.#book.confirmStop(text); }
+  clearStopIntent(expected,prior,stamp) { return this.#book.clearStopIntent(expected,prior,stamp); }
   retry() { return this.#book.retry(); }
   commit(baseDigest, text, kind) { return this.#book.commit(baseDigest, text, kind); }
   async fetch() { return new Response('not found', { status: 404 }); }

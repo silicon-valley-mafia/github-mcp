@@ -629,6 +629,29 @@ test('4.5a three retries exhausted: 409, no history, admin log or snapshot persi
 });
 import { modes, arrange } from './book-fixture.mjs';
 import { writerScope } from '../src/policy-writer.js';
+
+test('6h: slow Stop conflicts share one five-second deadline across admin attempts', async t=>{
+  const {env:base,cookie}=await setup({MCP_KEY:KEY});
+  const doc=proofDocument();
+  base.STATE.m.set('profiles',JSON.stringify(doc));
+  const start=Date.now();
+  let now=start,commits=0,reads=0;
+  t.mock.method(Date,'now',()=>now);
+  const env=writerScope(base,()=>({
+    writerRead:async()=>{
+      reads++;
+      now+=1000;
+      return {mode:'book',digest:'a'.repeat(64),text:JSON.stringify(doc)};
+    },
+    commit:async()=>{commits++;now+=1000;return {committed:false,code:'base_changed'}}
+  }));
+  const r=await raw(env,'/admin/api/stop',{body:{action:'stop',confirm:'stop'},cookie});
+  assert.equal(r.s,200,JSON.stringify(r.d));
+  assert.equal(now-start,5000);
+  assert.equal(reads,3);
+  assert.equal(commits,2);
+  assert.ok(stored(env).policy_stop);
+});
 for (const mode of modes) test(`pin [${mode}]: seed adds only missing keys; repeat leaves whole document byte-identical`, async t => {
   const doc = proofDocument();
   delete doc.seeded;

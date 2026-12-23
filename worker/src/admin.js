@@ -479,13 +479,13 @@ async function secretPlaces(env, name) {
 export async function repoWritable(env, full, mustBePrivate = false) {
   if (!env.MCP_GH_PAT) return "MCP_GH_PAT not set";
   try {
-    const r = await fetch(`https://api.github.com/repos/${full}`, { headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" }, signal: AbortSignal.timeout(10000) });
+    const r = await fetch(`https://api.github.com/repos/${full}`, { redirect:"manual", headers: { authorization: ["Bearer", env.MCP_GH_PAT].join(" "), accept: "application/vnd.github+json", "x-github-api-version": "2022-11-28", "user-agent": "custom-github-mcp" }, signal: AbortSignal.timeout(10000) });
     if (r.status === 404 || r.status === 403) { try { await r.body?.cancel(); } catch {} return `${full}: not found or no access with the main token (create it first, or check the name)`; }
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return `${full}: GitHub answered ${r.status}`; }
     const d = await r.json().catch(() => ({}));
     if (d && d.archived) return `${full} is archived`;
     if (d && d.permissions && d.permissions.push === false) return `${full}: the main token can only read it`;
-    if (mustBePrivate && d && d.private !== true) return `${full} is public: this setting keeps logs of every call, so it must be a private repository`;
+    if (mustBePrivate && d?.private !== true) return `${full} is public: this setting keeps logs of every call, so it must be a private repository`;
     return "";
   } catch { return `${full}: no answer from GitHub`; }
 }
@@ -831,6 +831,8 @@ export async function handleAdmin(request, env, path, deps) {
 }
 async function dispatchAdmin(request, env, path, deps) {
   if (!hasWriter(env)) return adminAttempt(request,env,path,deps);
+  // One deadline for this request, inherited by all retry and lock scopes.
+  if(path==='/admin/api/stop')env=Object.assign(Object.create(env),{__stopDeadline:Date.now()+5000});
   // Each attempt gets its own request body, admin document and after-lock list.
   // Only an explicit pre-commit CAS refusal can trigger a replay.
   try {
@@ -963,7 +965,7 @@ async function handleAdminLocked(request, env, path, deps) {
   if (!(await sessionOk(request, s))) return j({ error: "login required" }, 401);
   if (foreignAdminWrite(request)) return originRefusal();
   if (path === '/admin/next-data/quota' && request.method === 'GET') return j({ cloudflare: cachedQuota(env) });
-  if (request.method === 'GET' && path === '/admin/api/home') return j(await home(env, s, clientKeys, scrubEvent));
+  if (request.method === 'GET' && path === '/admin/api/home') return j({...await home(env, s, clientKeys, scrubEvent),...(followOn(env)?{policyFollow:true}:{})});
   if (request.method === 'GET' && path === '/admin/api/quota') return j({cloudflare:await homeQuota(env)});
   // Validate once before handlers with their own catch blocks (including logout).
   let postBody = null;
@@ -1089,7 +1091,7 @@ async function handleAdminLocked(request, env, path, deps) {
       try { return await policyArchive(env,action,postBody); }
       catch { return j({error:'Archived policy unavailable or could not be verified.'},503); }
     }
-    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear','reconcile'].includes(action)) {
+    if (request.method==='POST' && followOn(env) && ['mode','retry','reseed','clear','clear-stop','reconcile'].includes(action)) {
       try {
         const result=await policyControl(env,action,postBody,clientKeys);
         if (result.ok) await logLocked(env, `policy ${action} revision ${result.revision ?? await policyRevision(env)}`).catch(() => {});
@@ -1739,7 +1741,7 @@ async function handleAdminLocked(request, env, path, deps) {
   // (GitHub I/O); its own KV writes are single keys of their own, the event line goes through logLocked.
   if (path === "/admin/api/events" && request.method === "GET") { const r = await eventsGet(env, request.url, { s }); return j(r.body, r.status); }
   if (path === "/admin/api/events" && request.method === "POST") {
-    const r = await eventsPost(env, postBody, { s });
+    const r = await eventsPost(env, postBody, { s, repoWritable });
     if (r.log) await logLocked(env, r.log);
     return j(r.body, r.status);
   }

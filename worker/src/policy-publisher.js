@@ -2,6 +2,7 @@ import { PolicyBookCore, PART_BYTES } from './policy-book.js';
 import { putProfiles } from './auth-guard.js';
 
 const PREPARING_MS = 60_000;
+const INTENT_MS = 600_000;
 
 // A single private RPC queue covers the asynchronous KV boundary as well as
 // SQLite. A failed operation does not poison the next request. The outbox is
@@ -15,7 +16,7 @@ function documentOf(text) {
   let d;
   try { d = JSON.parse(text); } catch { return null; }
   if (!d?.connections || typeof d.connections !== 'object' || Array.isArray(d.connections)) return null;
-  if (Object.keys(d.connections).some(id=>!/^[a-f0-9]{16}$/.test(id))) return null;
+  if (Object.entries(d.connections).some(([id,row])=>!/^[a-f0-9]{16}$/.test(id) || !row || typeof row!=='object' || Array.isArray(row))) return null;
   return d;
 }
 function stopped(d) {
@@ -45,6 +46,7 @@ function overlayStop(text,live,pending) {
   }
   d.paused={at:live.paused.at,ids:[...ids].filter(id=>Object.hasOwn(d.connections,id))};
   d.policy_stop=live.policy_stop;
+  if(live.code_guard?.lock && !d.code_guard?.lock)d.code_guard={...d.code_guard,lock:true,since:live.code_guard.since};
   return JSON.stringify(d);
 }
 export class PolicyPublisher {
@@ -55,12 +57,16 @@ export class PolicyPublisher {
   #guard;
   #guardWarning;
   #writing = false;
-  // KV has no cancellation primitive. A late read has no effects; a late put
-  // must settle before another operation may write, even after its RPC failed.
-  async #bounded(operation, write=false) {
+  #wait;
+  #repairLater(){
+    if(!this.#writing && this.#confirmed())this.#wait(this.retry().catch(()=>{}));
+  }
+  // KV cannot cancel a put. Ordinary publication waits for settlement;
+  // emergency KV can pass it and uses the independent repair copy.
+  async #bounded(operation, write=false, repair=false) {
     let timer;
     if (write) this.#writing=true;
-    const pending=Promise.resolve(operation).finally(()=>{if(write)this.#writing=false;});
+    const pending=Promise.resolve(operation).finally(()=>{if(write){this.#writing=false;if(!repair)this.#repairLater();}});
     try {
       return await Promise.race([pending,new Promise((_,reject)=>{
         timer=setTimeout(()=>reject(new Error('Policy KV timeout')),10000);
@@ -72,6 +78,7 @@ export class PolicyPublisher {
   constructor(ctx, kv, guard) {
     this.#guard=guard;
     this.#core = new PolicyBookCore(ctx);
+    this.#wait=promise=>ctx.waitUntil?.(promise);
     this.#storage=ctx.storage;
     this.#kv = kv;
     this.#sql = ctx.storage.sql;
@@ -79,6 +86,7 @@ export class PolicyPublisher {
     // separate rows so a missing finish never disables ordinary KV saves.
     this.#sql.exec('CREATE TABLE IF NOT EXISTS classic_overflow (token TEXT PRIMARY KEY)');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_reviews (revision INTEGER, live_digest TEXT, pending_digest TEXT, side TEXT, seq INTEGER, body BLOB NOT NULL, PRIMARY KEY(revision,live_digest,pending_digest,side,seq))');
+    this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_stop_copy (seq INTEGER PRIMARY KEY, body BLOB NOT NULL)');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_stop_guard (id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL)');
     this.#sql.exec('CREATE TABLE IF NOT EXISTS policy_writer (id INTEGER PRIMARY KEY CHECK(id=1), body TEXT NOT NULL)');
   }
@@ -98,20 +106,62 @@ export class PolicyPublisher {
     if (stamp==='preparing') { if (!readOnly) this.#prepareStop(); return stamp; }
     const lease=/^preparing:(\d+)$/.exec(stamp);
     if (!lease) return stamp;
-    // Ignore expired intent without deleting anything. A completed Stop has
-    // an ISO stamp, never a lease, and survives any previous deadline.
+    // Dated intents are retired only after checking live KV in recovery.
     return Date.now()<Number(lease[1]) ? 'preparing' : undefined;
   }
   #prepareStop() {
     this.#sql.exec('INSERT OR REPLACE INTO policy_stop_guard VALUES (1,?)','preparing:'+(Date.now()+PREPARING_MS));
   }
-  #clearStop() { this.#sql.exec('DELETE FROM policy_stop_guard'); }
-  markStop(stamp) {
+  #clearStop() {
+    this.#sql.exec('DELETE FROM policy_stop_copy');
+    this.#sql.exec('DELETE FROM policy_stop_guard');
+  }
+  #confirmed(){
+    return !!this.#sql.exec('SELECT 1 FROM policy_stop_copy WHERE seq=0').toArray().length;
+  }
+  #stoppedCopy(){
+    const decoder=new TextDecoder();
+    return this.#sql.exec('SELECT body FROM policy_stop_copy ORDER BY seq').toArray()
+      .map(({body})=>decoder.decode(body,{stream:true})).join('')+decoder.decode();
+  }
+  async markStop(stamp) {
     if (typeof stamp!=='string' || !Number.isFinite(Date.parse(stamp))) throw new Error('Bad Stop stamp');
-    // Independent row: a suspended publisher cannot lose this flag by saving
-    // its older writer snapshot. Drain any already-issued put before fallback.
-    if (this.#state().mode==='book') this.#sql.exec('INSERT OR REPLACE INTO policy_stop_guard VALUES (1,?)',stamp);
-    return this.#tail.then(()=>!this.#writing);
+    if(this.#state().mode!=='book')return true;
+    if(this.#confirmed())return false;
+    if(!this.#stop() || this.#stop()==='preparing')this.#prepareStop();
+    if(this.#writing)return false;
+    const observed=this.#sql.exec('SELECT stamp FROM policy_stop_guard WHERE id=1').toArray()[0]?.stamp;
+    await this.#tail;
+    if(observed!==this.#sql.exec('SELECT stamp FROM policy_stop_guard WHERE id=1').toArray()[0]?.stamp)return false;
+    if(this.#writing || this.#confirmed() || this.#state().mode!=='book')return false;
+    this.#sql.exec('INSERT OR REPLACE INTO policy_stop_guard VALUES (1,?)',stamp);
+    return true;
+  }
+  // Called only after emergency KV success. Independent of a blocked publisher
+  // queue: a late pre-Stop put must not erase the only copy of a confirmed Stop.
+  confirmStop(text){
+    const d=documentOf(text);
+    if(this.#state().mode!=='book'||!stopped(d)||!Number.isFinite(Date.parse(d.updated_at)))return false;
+    const bytes=new TextEncoder().encode(text);
+    this.#storage.transactionSync(()=>{
+      this.#clearStop();
+      this.#sql.exec('INSERT INTO policy_stop_guard VALUES (1,?)',d.updated_at);
+      for(let i=0;i<bytes.length;i+=PART_BYTES)
+        this.#sql.exec('INSERT INTO policy_stop_copy VALUES (?,?)',i/PART_BYTES,bytes.slice(i,i+PART_BYTES).buffer);
+    });
+    this.#repairLater();
+    return true;
+  }
+  clearStopIntent(expected,prior,stamp){
+    return this.#run(async()=>{
+      const state=this.#state(),head=await this.#core.read(),live=await this.#live();
+      const d=documentOf(live);
+      if(state.mode!=='book'||!stamp||stamp==='preparing'||!d||d.paused||d.policy_stop||
+         documentOf(head.text)?.paused||prior!==head.digest||expected!==await hash(live)||
+         this.#stop()!==stamp||this.#confirmed())return {ok:false};
+      this.#clearStop();
+      return {ok:true};
+    });
   }
   #state() {
     const row = this.#sql.exec('SELECT body FROM policy_writer WHERE id=1').toArray()[0];
@@ -167,6 +217,8 @@ export class PolicyPublisher {
     // A comparison reports current drift. Only a writer may persist a fence.
     const digest=state.mode==='book' ? await hash(await this.#live()) : null;
     const view=this.#info(state);
+    const intent=this.#stop(true);
+    if(intent && intent!=='preparing' && !this.#confirmed())view.stop_intent=intent;
     if (state.mode==='book') {
       const different=digest!==info.digest;
       view.behind=different && state.pending===null && state.published.includes(digest);
@@ -186,6 +238,8 @@ export class PolicyPublisher {
       const rows=this.#sql.exec(`SELECT seq,body FROM policy_reviews WHERE revision=? AND live_digest=?
         AND pending_digest=? AND side=? ORDER BY seq`,revision,live_digest,pending_digest,side).toArray();
       if (!rows.length) return null;
+      if(rows.length>100 || !rows.at(-1).body?.byteLength || rows.at(-1).body.byteLength>PART_BYTES)
+        throw new Error('Invalid archive');
       const bytes=new Uint8Array((rows.length-1)*PART_BYTES+rows.at(-1).body.byteLength);
       for (const [i,{seq,body}] of rows.entries()) {
         if (seq!==i || !body.byteLength || body.byteLength>PART_BYTES ||
@@ -319,14 +373,29 @@ export class PolicyPublisher {
   }
   async #recover(state,repair=false) {
     const head = await this.#core.read();
-    const live = await this.#live();
-    const digest = await hash(live);
-    const marker=this.#stop();
+    let live = await this.#live();
+    let digest = await hash(live);
+    let marker=this.#stop();
     if (marker && marker!=='preparing') {
-      const d=documentOf(live);
-      if (!stopped(d) || (d.updated_at ?? d.policy_stop)!==marker) return head;
-      // Matching fallback observed. Retire only together with adoption below.
-      if (digest===head.digest) this.#clearStop();
+      let d=documentOf(live);
+      if(!stopped(d) && this.#confirmed()){
+        const copy=this.#stoppedCopy();
+        const saved=documentOf(copy);
+        if(!stopped(saved) || saved.updated_at!==marker)throw Error('Invalid Stop copy');
+        // Never restore broader, stale permissions over an acknowledged narrowing.
+        const repaired=overlayStop(head.text,saved,state.pending!==null);
+        const receipt=await this.#bounded(putProfiles({STATE:this.#kv,AUTH_GUARD:this.#guard},repaired,undefined,()=>this.#stop()===marker),true,true);
+        if(receipt?.warning)this.#guardWarning=receipt.warning;
+        live=repaired;digest=await hash(live);d=documentOf(live);
+        if(this.#stop()!==marker)return head;
+      }
+      if(!stopped(d)){
+        if(!d || d.paused || Date.now()<Date.parse(marker)+INTENT_MS || this.#stop()!==marker)return head;
+        this.#clearStop();marker=undefined;
+      }
+      // Even an older stopped KV copy wins over an enabled head. A different
+      // stamp is not permission to resume; adopt the restrictive copy below.
+      if (marker && digest===head.digest && this.#stop()===marker) this.#clearStop();
     }
     if (digest === head.digest) {
       if (state.pending !== null) {state.fenced=false;this.#record(state,digest);}
@@ -370,8 +439,9 @@ export class PolicyPublisher {
   // Serialize the last classic put with setMode without making the Book a KV writer.
   // An interrupted classic put leaves a fail-closed interlock until a
   // confirmed release. Never expire a potentially live write by wall clock.
-  beginClassic(epoch) {
+  beginClassic(epoch,deadline) {
     return this.#run(()=>{
+      if(deadline!==undefined && Date.now()>=deadline)return null;
       const state=this.#state();
       if (state.mode==='book' || (state.epoch||0)!==epoch) return null;
       // Opaque marker: fixed width for SQLite ordering. Legacy UUIDs sort before t.

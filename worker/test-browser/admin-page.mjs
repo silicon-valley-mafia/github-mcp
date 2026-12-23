@@ -60,6 +60,8 @@ globalThis.fetch = async (url, init) => {
     if (method === "DELETE") return new Response(null, { status: vars.delete(vm[1]) ? 204 : 404 });
   }
   // Weekly event files (the card under Recent admin events): the contents API of me/site, in memory.
+  if (u === "https://api.github.com/repos/me/public-events") return Response.json({private:false});
+  if (u === "https://api.github.com/repos/me/site") return Response.json({private:true,default_branch:"main"});
   const em = u.match(/^https:\/\/api\.github\.com\/repos\/me\/site(?:\/(contents|branches)\/([^?]*))?/);
   if (em) {
     const method = (init && init.method) || "GET";
@@ -122,7 +124,18 @@ page.on("pageerror", (e) => errors.push("pageerror: " + e.message));
 let loggedIn = false; // before login the page's first state call answers 401 by design (that is how it shows the login box)
 let expect409 = false; // the edit-conflict step provokes one 409 on purpose
 let expect400 = false; // the bad-rule step provokes one 400 on purpose
-page.on("console", (msg) => { const t = msg.text(); if (msg.type() === "error" && !(!loggedIn && /status of 401/.test(t)) && !(expect409 && /status of 409/.test(t)) && !(expect400 && /status of 400/.test(t))) errors.push("console: " + t); });
+let publicRefusal = false;
+const eventsUrl = base + "/admin/api/events";
+page.on("console", (msg) => {
+  const t = msg.text();
+  if (msg.type() !== "error") return;
+  if (publicRefusal && msg.location().url === eventsUrl &&
+      t === "Failed to load resource: the server responded with a status of 400 (Bad Request)") {
+    publicRefusal = false; // consume at most one Chromium diagnostic
+    return;
+  }
+  if (!(!loggedIn && /status of 401/.test(t)) && !(expect409 && /status of 409/.test(t)) && !(expect400 && /status of 400/.test(t))) errors.push("console: " + t);
+});
 const dialogs = [];
 let dismiss = 0; // admin Phase 1 review F5: >0 = press Cancel on the next dialog(s)
 page.on("dialog", (d) => { dialogs.push(d.message()); if (dismiss > 0) { dismiss--; d.dismiss(); } else d.accept(); });
@@ -353,6 +366,18 @@ try {
     && (await page.locator("#evwith").innerText()) === "the main token" && (await page.locator("#evid").count()) === 0 && await page.locator("#evflush").isDisabled(), await page.locator("#evstat").innerText());
   step("events card: repository choices from the page's list", await until(async () => (await page.locator('#evrepos option[value="me/site"]').count()) === 1) && (await page.locator('#evrepos option[value="me/*"]').count()) === 0);
   await page.locator("#evon").check();
+  await page.fill("#evrepo", "me/public-events");
+  publicRefusal = true;
+  try {
+    const [response] = await Promise.all([
+      page.waitForResponse(r => r.url() === eventsUrl && r.request().method() === "POST" &&
+        r.request().postDataJSON()?.repo === "me/public-events"),
+      page.click("#evsave")
+    ]);
+    step("events card: public repository refused without saving", response.status() === 400 &&
+      await until(async () => /must be a private repository/.test(await page.locator("#evmsg").innerText())) &&
+      !m.has("events_cfg"));
+  } finally { publicRefusal = false; }
   await page.fill("#evrepo", "me/site");
   const evC = await cancelled(() => page.click("#evsave"), "/admin/api/events", '"action":"config"');
   step("events card: switching on asks; Cancel sends nothing", /Write every admin event to me\/site/.test(evC.asked) && evC.sent.length === 0 && !m.has("events_cfg"), evC.asked + " | sent " + evC.sent.length);
