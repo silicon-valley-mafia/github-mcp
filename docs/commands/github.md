@@ -2,17 +2,17 @@
 
 # `github`
 
-[All commands](README.md) · Server and connection
+[All commands](README.md) · Server and connection · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
-| Source | this server - answered by the Worker itself (no runner needed) |
+| Source | Worker dispatcher; execution uses the target tool’s route and permissions |
 | How to call | listed directly (the prefix tool every other command goes through) |
 | Permission class | that of the tool it runs (`find` / `schema`: read, metadata only) |
 
 ## What it does
 
-The one entry point for everything not listed here: every official GitHub MCP tool (issues, pull requests, actions, releases, search, security, projects, ...), the GitHub REST/GraphQL API, the gh CLI and git sessions. Give exactly ONE of: {tool, arguments} run a tool by name | {api: {...}} REST/GraphQL call (github_api arguments, e.g. {method:"GET", path:"/repos/o/r/releases"}) | {gh: {owner, repo, args:[...]}} gh CLI (gh_run arguments) | {find: "words"} search the tools | {schema: ["name"]} their full argument schemas. Same permissions, limits, audit and results as calling the tool itself.
+Find or run a tool not listed directly. Choose one: find (keywords), schema (names), tool + arguments, api (github_api), or gh (gh_run). Execution keeps target permissions. Put token and write keys inside target arguments; verify uncertain writes.
 
 ## Arguments
 
@@ -28,7 +28,7 @@ The one entry point for everything not listed here: every official GitHub MCP to
 
 ## When to use
 
-Always, for any command that isn't listed directly in your client. It is the single door to the official GitHub tools, this server's extra tools, raw REST/GraphQL (`api`), the gh CLI (`gh`), and tool discovery (`find`, `schema`).
+In prefix mode, discover a permitted tool with `find` or `schema` (Worker metadata). Execution uses the target route. Pass `token` and `idempotency_key` inside the target arguments when supported. In compact mode use `github_tools` and `github_call` instead.
 
 ## Example call
 

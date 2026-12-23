@@ -833,16 +833,7 @@ const REPO = str("Repository name");
 export const CUSTOM_TOOLS = [
   {
     name: "read_file_any_size",
-    description:
-      "Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always returns size, SHA-256, git blob " +
-      "sha, type and whether the bytes match GitHub's blob sha. Content is inline only for small slices " +
-      "(max_inline_bytes, default 30000): text as text, binary as base64. Big files: offset/length slices, or lines " +
-      "(\"120-160\", \"120-\" = to the end; reply gives lines.total; numbered: true gives \"N<tab>line\" for patch_text " +
-      "lines edits). as=\"none\": facts only (checksums). as=\"link\" (or a slice too big to inline): a resource_link " +
-      "github://owner/repo/path?ref=&offset=&length= for resources/read (up to 200000 bytes per link), plus read_calls " +
-      "(max 8 pinned file or blob calls that return it inline) and read_calls_next_offset for clients without " +
-      "resources/read. as=\"image\": PNG/JPEG/GIF/WebP up to 1 MiB (whole file) as an MCP image item for " +
-      "vision-capable clients (e.g. interactive-runner screenshots), plus the facts as text.",
+    description: "Read exact bytes, checksums, numbered lines or an image by path (100 MiB file; 1 MiB image). UTF-8 text or base64. Inline: 30000 bytes by default, max 200000. Follow pinned read_calls and read_calls_next_offset for larger slices. Use read_file_padded only for bulk transfer.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path in the repo"), ref: str("Branch, tag or commit (default: default branch)"),
       offset: num("Start byte (default 0); negative counts back from the end, e.g. -2000 = the last 2000 bytes"), length: num("Number of bytes to return (default: rest of file)"),
@@ -854,10 +845,7 @@ export const CUSTOM_TOOLS = [
   },
   {
     name: "write_binary",
-    description:
-      "Commit one file with EXACT bytes (images, PDFs, zips, anything) to a branch, never forced. Source: content_base64 " +
-      "(small files), url (the runner downloads an https link), or upload_id (from upload_chunk, for big files sent in " +
-      "pieces). If expected_sha256 is given and the bytes differ, nothing is written. Returns commit, blob sha, size, SHA-256.",
+    description: "Write one exact file (up to 100 MiB) from content_base64, HTTPS url or upload_id. Check expected_sha256 before committing. For several files use commit_files. After a lost reply verify the destination hash first.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("Destination path"), branch: str("Branch to commit to"), message: str("Commit message"),
       content_base64: str("File bytes as base64"), url: str("https link to download"), upload_id: str("id returned by upload_chunk"),
@@ -866,10 +854,7 @@ export const CUSTOM_TOOLS = [
   },
   {
     name: "upload_chunk",
-    description:
-      "Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call " +
-      "with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary, " +
-      "commit_files or upload_release_asset with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers). An upload you abandon can be removed at once with delete_upload.",
+    description: "Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local, not a commit: lost on shutdown (15 min idle by default); unused uploads expire after 60 min by default (UPLOAD_IDLE_MS).",
     inputSchema: S({
       upload_id: str("Leave empty for the first piece"), seq: num("Piece number, starting at 0"),
       data_base64: str("This piece as base64"), chunk_sha256: str("Optional SHA-256 (hex) of this piece's bytes"),
@@ -891,9 +876,7 @@ export const CUSTOM_TOOLS = [
   },
   {
     name: "commit_files",
-    description:
-      "One atomic commit with many files (text, base64 binary, uploads, deletions). Retries by itself if someone else " +
-      "pushed in between, unless expected_head_sha is given (then it refuses instead). Never forced. " + DRY_RUN_DOC,
+    description: "Commit up to 200 paths atomically: text, content_base64, upload_id or deletion. Pin expected_head_sha to refuse a race. Preview with dry_run:true; apply with plan and a unique idempotency_key. Verify the branch after a lost reply.",
     inputSchema: S({
       owner: OWNER, repo: REPO, branch: str("Branch to commit to"), message: str("Commit message"),
       expected_head_sha: str("Optional: only commit if the branch is exactly at this commit"),
@@ -909,9 +892,7 @@ export const CUSTOM_TOOLS = [
   },
   {
     name: "append_text",
-    description:
-      "Append text to the end of a file on the server side (the old content never passes through you). Creates the file " +
-      "if missing. Adds a newline first if the file does not end with one. In a file whose line breaks are all CRLF the text's line breaks are written as CRLF too. Refuses a binary (non-UTF-8) file. Safe with parallel writers (re-applied on retry). " + DRY_RUN_DOC,
+    description: "Append UTF-8 text or create a missing file. Prefer patch_text for edits within a file. Preview with dry_run:true, apply with plan and an idempotency_key. Check the tail before retrying an uncertain append.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path"), branch: str("Branch"), message: str("Commit message"),
       text: str("Text to append"), expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),
@@ -920,9 +901,7 @@ export const CUSTOM_TOOLS = [
   },
   {
     name: "list_files",
-    description:
-      "List files under a folder with size, git blob sha, type and an over-1-MiB flag (from the git tree; no content). " +
-      "Use read_file_any_size with as=\"none\" for a file's SHA-256.",
+    description: "List paths, sizes and git blob SHAs, not content. Page with next_offset as offset (500 default, 2000 max); narrow the path if github_tree_truncated. Use read_file_any_size with as:\"none\" for SHA-256.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("Folder (default: repo root)"), ref: str("Branch, tag or commit (default: default branch)"),
       recursive: { type: "boolean", description: "Include sub-folders (default true)" },

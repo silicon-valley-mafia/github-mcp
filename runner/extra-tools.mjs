@@ -176,10 +176,7 @@ const EDITS_SCHEMA = {
 export const EXTRA_TOOLS = [
   {
     name: "read_blob",
-    description:
-      "Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a file, or a blob sha from " +
-      "list_files / a tree. Returns size, SHA-256 and whether the bytes hash back to the sha; content inline for small " +
-      "slices (offset/length like read_file_any_size); a bigger slice lists read_calls, the exact calls that return it in parts.",
+    description: "Read exact bytes by 40-character git blob SHA, not commit SHA (100 MiB max). Follow read_calls for large slices. Use read_file_any_size for paths, lines or images.",
     inputSchema: S({
       owner: OWNER, repo: REPO, blob_sha: str("Full 40-character blob sha"),
       offset: num("Start byte (default 0); negative counts back from the end"), length: num("Number of bytes (default: rest)"),
@@ -254,11 +251,7 @@ export const EXTRA_TOOLS = [
   },
   {
     name: "grep_repo",
-    description:
-      "Search the text of every file in a repository at a ref, private repositories included (GitHub code search " +
-      "often returns nothing there). Downloads the repository once as an archive (1 API call), so it is cheap on rate " +
-      "limits. In a repository over 150 MB give path_prefix: then only that folder's files are read (at most 2,000). " +
-      "Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.",
+    description: "Search text at a ref, including private repositories. Literal by default; regex:true for patterns. Check skipped files and truncation (200 matches default, 2000 max). Use path_prefix to narrow large repositories; use search_code for indexed cross-repo search.",
     inputSchema: S({
       owner: OWNER, repo: REPO, pattern: str("Text (or regex) to find"), ref: str("Branch, tag or commit (default: default branch)"),
       regex: bool("Treat pattern as a regular expression"), ignore_case: bool("Case-insensitive"),
@@ -285,15 +278,7 @@ export const EXTRA_TOOLS = [
   },
   {
     name: "patch_text",
-    description:
-      "Edit text files in place on the server; only the edits travel through you, not the file. Each edit has " +
-      "exactly ONE target (old, regex, after, before, between, lines or at_line) plus new. " +
-      "old / regex / after / before / between must match exactly once unless count or nth says otherwise. Line edits " +
-      "refer to the file BEFORE the call, may not overlap and run first (add expect so a stale line number fails); the " +
-      "others then run in order. Several files: files: [{path, edits}]. All edits of all files land in one commit or " +
-      "none. The reply shows where each edit landed (line numbers + context); a target not found names the " +
-      "closest line; an unknown edit field is refused. In an all-CRLF file, line breaks in edit texts are matched and " +
-      "written as CRLF unless the target holds a carriage return (then used exactly as given). " + DRY_RUN_DOC,
+    description: "Edit existing UTF-8 files in place by anchor or line. Send path + edits or files (50 edits/file, 20 files, 200 edits total). Guard lines with expect. Preview with dry_run:true; apply with plan and an idempotency_key. Verify uncertain writes first.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path (or use files for several files)"), branch: str("Branch"), message: str("Commit message"),
       expected_blob_sha: str("Optional: refuse if the file's current blob sha differs"),

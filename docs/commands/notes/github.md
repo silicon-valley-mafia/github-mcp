@@ -1,6 +1,6 @@
 ## When to use
 
-Always, for any command that isn't listed directly in your client. It is the single door to the official GitHub tools, this server's extra tools, raw REST/GraphQL (`api`), the gh CLI (`gh`), and tool discovery (`find`, `schema`).
+In prefix mode, discover a permitted tool with `find` or `schema` (Worker metadata). Execution uses the target route. Pass `token` and `idempotency_key` inside the target arguments when supported. In compact mode use `github_tools` and `github_call` instead.
 
 ## Example call
 

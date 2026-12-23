@@ -12,12 +12,14 @@ Permission class = the class of a plain call. Some arguments raise it: `update_r
 `git_branch_transfer delete_source`, `copy_path delete_source`, `concat_parts delete_parts`, `commit_files` with a
 deletion -> destructive; `download_folder save_to` -> write; `actions_cleanup` is a read unless `dry_run: false`; `commit_files` / `patch_text` / `append_text` / `undo_commit` with `dry_run: true` are reads.
 
+[Choose a tool](TOOL-CHOOSER.md) · [Retry safety](TOOL-CHOOSER.md#retry-safety) · [Paging](TOOL-CHOOSER.md#paging-and-byte-integrity)
+
 ## Contents
 
 - Worker tools: [`wake_runner`](#wake_runner), [`github`](#github), [`github_tools`](#github_tools), [`github_call`](#github_call)
 - Server tools: [`actions_cleanup`](#actions_cleanup), [`append_text`](#append_text), [`commit_files`](#commit_files), [`concat_parts`](#concat_parts), [`copy_path`](#copy_path), [`create_repository_from_template`](#create_repository_from_template), [`delete_branch`](#delete_branch), [`delete_repository`](#delete_repository), [`delete_upload`](#delete_upload), [`download_folder`](#download_folder), [`fetch`](#fetch), [`fetch_url`](#fetch_url), [`full_app`](#full_app), [`gh_run`](#gh_run), [`git_branch_transfer`](#git_branch_transfer), [`git_push`](#git_push), [`git_run`](#git_run), [`git_session_close`](#git_session_close), [`git_session_open`](#git_session_open), [`git_session_write`](#git_session_write), [`github_api`](#github_api), [`grep_repo`](#grep_repo), [`issue_dependencies`](#issue_dependencies), [`list_files`](#list_files), [`milestones`](#milestones), [`patch_text`](#patch_text), [`read_blob`](#read_blob), [`read_file_any_size`](#read_file_any_size), [`read_file_padded`](#read_file_padded), [`read_issue_comments`](#read_issue_comments), [`read_pull_requests`](#read_pull_requests), [`repo_overview`](#repo_overview), [`search`](#search), [`search_job_log`](#search_job_log), [`server_info`](#server_info), [`sub_issues`](#sub_issues), [`undo_commit`](#undo_commit), [`update_ref`](#update_ref), [`update_repository`](#update_repository), [`upload_chunk`](#upload_chunk), [`upload_release_asset`](#upload_release_asset), [`wait_for_checks`](#wait_for_checks), [`wiki`](#wiki), [`write_binary`](#write_binary)
 
-## Worker tools (answered without the runner)
+## Worker tools (dispatched calls use the target runner when required)
 
 ### `wake_runner`
 
@@ -33,7 +35,7 @@ _No arguments._
 - **How to call:** listed directly (the prefix tool)
 - **Permission class:** that of the tool it runs (`find` / `schema`: read, metadata only)
 
-The one entry point for everything not listed here: every official GitHub MCP tool (issues, pull requests, actions, releases, search, security, projects, ...), the GitHub REST/GraphQL API, the gh CLI and git sessions. Give exactly ONE of: {tool, arguments} run a tool by name \| {api: {...}} REST/GraphQL call (github_api arguments, e.g. {method:"GET", path:"/repos/o/r/releases"}) \| {gh: {owner, repo, args:[...]}} gh CLI (gh_run arguments) \| {find: "words"} search the tools \| {schema: ["name"]} their full argument schemas. Same permissions, limits, audit and results as calling the tool itself.
+Find or run a tool not listed directly. Choose one: find (keywords), schema (names), tool + arguments, api (github_api), or gh (gh_run). Execution keeps target permissions. Put token and write keys inside target arguments; verify uncertain writes.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -50,7 +52,7 @@ The one entry point for everything not listed here: every official GitHub MCP to
 - **How to call:** listed in `compact` listing mode; in the default `prefix` mode use `github` {find} / {schema} / {tool}
 - **Permission class:** read (metadata from the cached tool list; nothing is read from GitHub)
 
-Find tools of this server that are not listed directly (compact listing). Give "query" (words, e.g. "release", "actions logs", "dependabot") to search names and descriptions, or "names" to get the full input schemas. Then run one with github_call {name, arguments}.
+Discover permitted tools in compact mode. Search by query or request full schemas by names, then use github_call with name and arguments.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -63,7 +65,7 @@ Find tools of this server that are not listed directly (compact listing). Give "
 - **How to call:** listed in `compact` listing mode; in the default `prefix` mode use `github` {find} / {schema} / {tool}
 - **Permission class:** that of the tool it runs (`find` / `schema`: read, metadata only)
 
-Run any tool of this server by name, including the ones not listed directly (find them and their arguments with github_tools). Same permissions, limits and results as calling the tool itself.
+Run a permitted tool by name in compact mode. Discover it with github_tools. Put token and write keys inside arguments when supported. Verify uncertain writes before repeating.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -102,7 +104,7 @@ Housekeeping for GitHub Actions: delete old workflow runs (mode runs: the run wi
 - **How to call:** listed directly (core)
 - **Permission class:** write (with `dry_run: true`: read)
 
-Append text to the end of a file on the server side (the old content never passes through you). Creates the file if missing. Adds a newline first if the file does not end with one. In a file whose line breaks are all CRLF the text's line breaks are written as CRLF too. Refuses a binary (non-UTF-8) file. Safe with parallel writers (re-applied on retry). dry_run:true writes nothing and shows what would change (diff per file) plus a plan token; the same call with plan:<token> then writes exactly that, or refuses if the branch moved (run dry_run again).
+Append UTF-8 text or create a missing file. Prefer patch_text for edits within a file. Preview with dry_run:true, apply with plan and an idempotency_key. Check the tail before retrying an uncertain append.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -121,7 +123,7 @@ Append text to the end of a file on the server side (the old content never passe
 - **How to call:** listed directly (core)
 - **Permission class:** write (with `dry_run: true`: read)
 
-One atomic commit with many files (text, base64 binary, uploads, deletions). Retries by itself if someone else pushed in between, unless expected_head_sha is given (then it refuses instead). Never forced. dry_run:true writes nothing and shows what would change (diff per file) plus a plan token; the same call with plan:<token> then writes exactly that, or refuses if the branch moved (run dry_run again).
+Commit up to 200 paths atomically: text, content_base64, upload_id or deletion. Pin expected_head_sha to refuse a race. Preview with dry_run:true; apply with plan and a unique idempotency_key. Verify the branch after a lost reply.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -236,7 +238,7 @@ Delete uploads made with upload_chunk from the runner (nothing on GitHub changes
 - **How to call:** listed directly (core)
 - **Permission class:** read
 
-Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a repository over 150 MB it reads just that folder's files instead, at most 2,000). format "zip" (default): returns the zip's size, SHA-256, a file manifest (path, bytes, mode, git_blob_sha) and a base64 slice of the zip - call again with offset = next_offset and ref = the returned commit until next_offset is null, then decode each slice, join the bytes and check sha256. With save_to the zip is committed to a repository instead (for chats that can't take big replies). format "files": the manifest plus the content of small files (bigger ones list read_calls pinned to the commit), paged with file_offset. path "" = whole repository. Limits: folder <= 200 MB, <= 20,000 files; Git LFS files come back as pointer files.
+Get a folder as ZIP slices or paged files (200 MiB, 20000 files). Pin the returned commit. Use next_offset for ZIP or next_file_offset for files. save_to writes a ZIP; verify its destination before retrying.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -300,7 +302,7 @@ Download a file from an https link on the server (like curl) and save it to a re
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** depends on the arguments (judged per call)
 
-Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on (and the permissions each lacks), {action: "graphql", graphql, variables?, account?} for GraphQL (Discussions, Projects ...). Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
+Run an allowed GitHub App command. Discover with find, inspect action:schema and action:accounts, then choose command and params or action:graphql. Account access and risk policy apply. Verify uncertain writes first.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -328,13 +330,13 @@ Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** depends on the arguments (judged per call)
 
-Run one GitHub CLI (gh) command against owner/repo, e.g. args ["release","create","v1.0","app.zip","--notes","First"] with files [{name:"app.zip", content_base64:...}], or ["secret","set","API_KEY"] with stdin_text = the value. Allowed: release (list/view/create/upload/edit/delete/delete-asset); secret (list/set/delete); variable (list/get/set/delete); workflow (list/view/enable/disable/run); run (list/view/rerun/cancel/delete); cache (list/delete); label (list/create/edit/delete); ruleset (list/view/check); repo (view/sync); pr (list/view/checks/diff/status/comment/edit/ready/close/reopen/review/merge); issue (list/view/status/create/comment/edit/close/reopen/pin/unpin/lock/unlock/delete). No shell, no -R/--repo (the repository is always owner/repo), no org/user secrets, no URLs. Returns exit_code, stdout, stderr.
+Run one supported GitHub CLI command for owner/repo using args, not a shell or --repo. Use github_api for REST/GraphQL. Inspect exit_code and verify the destination before retrying an uncertain write.
 
 | argument | type | required | meaning |
 |---|---|---|---|
 | `owner` | string | **yes** |  |
 | `repo` | string | **yes** |  |
-| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"] |
+| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"]. No org/user secrets or URLs. Allowed: release (list/view/create/upload/edit/delete/delete-asset); secret (list/set/delete); variable (list/get/set/delete); workflow (list/view/enable/disable/run); run (list/view/rerun/cancel/delete); cache (list/delete); label (list/create/edit/delete); ruleset (list/view/check); repo (view/sync); pr (list/view/checks/diff/status/comment/edit/ready/close/reopen/review/merge); issue (list/view/status/create/comment/edit/close/reopen/pin/unpin/lock/unlock/delete) |
 | `stdin_text` | string |  | Text given to the command on standard input (secret values for "secret set"; never echoed back) |
 | `files` | array of object |  | Release assets staged in the empty work folder; use exact relative names |
 
@@ -431,11 +433,11 @@ Create, change or delete files in a git session's work tree (not committed yet; 
 - **How to call:** through `github` {tool, arguments}
 - **Permission class:** depends on the arguments (judged per call)
 
-Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) with this server's token, for things no other tool covers: releases, webhooks, deployments/environments, branch protection, Actions variables, collaborators, milestones, commit statuses, compare, merges... Paths only (e.g. /repos/OWNER/REPO/releases), never full URLs. GET/HEAD and GraphQL queries are reads; POST/PUT/PATCH are writes; DELETE is destructive - this connection's permission level decides. /repos and /orgs paths must belong to an allowed owner. Use all_pages for long GET lists.
+Call GitHub REST by method and path (not URL), or GraphQL by document and variables. Prefer a named tool when available. GET auto-paging stops at 20 pages. Check the effect and verify any uncertain mutation before retrying.
 
 | argument | type | required | meaning |
 |---|---|---|---|
-| `method` | "GET" \| "HEAD" \| "POST" \| "PUT" \| "PATCH" \| "DELETE" |  | HTTP method (default GET) |
+| `method` | "GET" \| "HEAD" \| "POST" \| "PUT" \| "PATCH" \| "DELETE" |  | GET (default)/HEAD: read; POST/PUT/PATCH: write; DELETE, repository transfers and PR merges: destructive. Repo/org paths require an allowed owner, even for reads. |
 | `path` | string |  | REST path starting with /, e.g. /repos/OWNER/REPO/releases |
 | `query` | object |  | Query parameters (string / number / boolean values), e.g. {"per_page": 100, "state": "open"} |
 | `body` | object |  | JSON request body for POST / PUT / PATCH / DELETE |
@@ -455,7 +457,7 @@ Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) w
 - **How to call:** listed directly (core)
 - **Permission class:** read
 
-Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). Downloads the repository once as an archive (1 API call), so it is cheap on rate limits. In a repository over 150 MB give path_prefix: then only that folder's files are read (at most 2,000). Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.
+Search text at a ref, including private repositories. Literal by default; regex:true for patterns. Check skipped files and truncation (200 matches default, 2000 max). Use path_prefix to narrow large repositories; use search_code for indexed cross-repo search.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -533,7 +535,7 @@ Same as github_api /repos/{owner}/{repo}/milestones; prefer that. Milestones of 
 - **How to call:** listed directly (core)
 - **Permission class:** write (with `dry_run: true`: read)
 
-Edit text files in place on the server; only the edits travel through you, not the file. Each edit has exactly ONE target (old, regex, after, before, between, lines or at_line) plus new. old / regex / after / before / between must match exactly once unless count or nth says otherwise. Line edits refer to the file BEFORE the call, may not overlap and run first (add expect so a stale line number fails); the others then run in order. Several files: files: [{path, edits}]. All edits of all files land in one commit or none. The reply shows where each edit landed (line numbers + context); a target not found names the closest line; an unknown edit field is refused. In an all-CRLF file, line breaks in edit texts are matched and written as CRLF unless the target holds a carriage return (then used exactly as given). dry_run:true writes nothing and shows what would change (diff per file) plus a plan token; the same call with plan:<token> then writes exactly that, or refuses if the branch moved (run dry_run again).
+Edit existing UTF-8 files in place by anchor or line. Send path + edits or files (50 edits/file, 20 files, 200 edits total). Guard lines with expect. Preview with dry_run:true; apply with plan and an idempotency_key. Verify uncertain writes first.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -553,7 +555,7 @@ Edit text files in place on the server; only the edits travel through you, not t
 - **How to call:** listed directly (core)
 - **Permission class:** read
 
-Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a file, or a blob sha from list_files / a tree. Returns size, SHA-256 and whether the bytes hash back to the sha; content inline for small slices (offset/length like read_file_any_size); a bigger slice lists read_calls, the exact calls that return it in parts.
+Read exact bytes by 40-character git blob SHA, not commit SHA (100 MiB max). Follow read_calls for large slices. Use read_file_any_size for paths, lines or images.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -571,7 +573,7 @@ Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a
 - **How to call:** listed directly (core)
 - **Permission class:** read
 
-Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always returns size, SHA-256, git blob sha, type and whether the bytes match GitHub's blob sha. Content is inline only for small slices (max_inline_bytes, default 30000): text as text, binary as base64. Big files: offset/length slices, or lines ("120-160", "120-" = to the end; reply gives lines.total; numbered: true gives "N<tab>line" for patch_text lines edits). as="none": facts only (checksums). as="link" (or a slice too big to inline): a resource_link github://owner/repo/path?ref=&offset=&length= for resources/read (up to 200000 bytes per link), plus read_calls (max 8 pinned file or blob calls that return it inline) and read_calls_next_offset for clients without resources/read. as="image": PNG/JPEG/GIF/WebP up to 1 MiB (whole file) as an MCP image item for vision-capable clients (e.g. interactive-runner screenshots), plus the facts as text.
+Read exact bytes, checksums, numbered lines or an image by path (100 MiB file; 1 MiB image). UTF-8 text or base64. Inline: 30000 bytes by default, max 200000. Follow pinned read_calls and read_calls_next_offset for larger slices. Use read_file_padded only for bulk transfer.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -591,7 +593,7 @@ Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always re
 - **How to call:** listed directly by default (setting `LISTED_TOOLS`)
 - **Permission class:** read
 
-Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least min_output_bytes (default 65536), for clients that save big tool results to disk. Decode content_base64 only (ignore padding; gunzip it first when compression is gzip); check size and sha256 of the slice, then file_sha256 of the joined file. A bigger file comes back in parts: use next_call with blob_sha and next_offset until next_offset is null. Give path (+ ref) or blob_sha.
+Bulk base64 transfer for clients that save large replies, not ordinary reads. Up to 16 MiB per slice, 100 MiB per file. Follow next_call by blob_sha until next_offset is null. Decode content_base64 only, then gunzip if requested. Verify slice and joined file SHA-256.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -698,7 +700,7 @@ Search the WHOLE log of one GitHub Actions job on the server and return only the
 - **How to call:** listed directly (core)
 - **Permission class:** read
 
-Identify this MCP server: returns server = "custom-github-mcp", runner version, the commit it runs, when it started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.
+Identify the runner and inspect permitted diagnostics without calling GitHub. Omit view for the full permitted reply or use view:["summary"], ["rate"] or ["apps"]. Use tools/list for callable tools; own_tools is inventory only.
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -795,7 +797,7 @@ Same as github_api PATCH /repos/{owner}/{repo} (+ PUT .../topics); prefer that. 
 - **How to call:** listed directly (core)
 - **Permission class:** write
 
-Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary, commit_files or upload_release_asset with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers). An upload you abandon can be removed at once with delete_upload.
+Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local, not a commit: lost on shutdown (15 min idle by default); unused uploads expire after 60 min by default (UPLOAD_IDLE_MS).
 
 | argument | type | required | meaning |
 |---|---|---|---|
@@ -874,7 +876,7 @@ The wiki of a repository (GitHub has no API for wikis; this works through git). 
 - **How to call:** listed directly (core)
 - **Permission class:** write
 
-Commit one file with EXACT bytes (images, PDFs, zips, anything) to a branch, never forced. Source: content_base64 (small files), url (the runner downloads an https link), or upload_id (from upload_chunk, for big files sent in pieces). If expected_sha256 is given and the bytes differ, nothing is written. Returns commit, blob sha, size, SHA-256.
+Write one exact file (up to 100 MiB) from content_base64, HTTPS url or upload_id. Check expected_sha256 before committing. For several files use commit_files. After a lost reply verify the destination hash first.
 
 | argument | type | required | meaning |
 |---|---|---|---|

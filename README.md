@@ -20,6 +20,7 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | You want to | Read |
 |---|---|
 | **respond to an incident or stop an agent** | **[First 5 minutes](docs/INCIDENT.md)** · [Operator runbooks](docs/runbooks/README.md) |
+| choose a tool, retry safely or finish a large transfer | [Tool chooser](docs/TOOL-CHOOSER.md) · [Retry safety](docs/TOOL-CHOOSER.md#retry-safety) |
 | choose local, self-hosted or hosted mode | **[docs/QUICKSTART.md](docs/QUICKSTART.md)** |
 | run your own copy (about 20 minutes, no command line) | [docs/SETUP.md](docs/SETUP.md), then [docs/OWNER-SETUP.md](docs/OWNER-SETUP.md) for the optional extras |
 | connect a client and use the tools | [Connect a client](docs/CONNECT.md) · [Usage](docs/USAGE.md) |

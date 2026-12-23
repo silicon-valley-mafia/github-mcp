@@ -2,7 +2,7 @@
 
 # `gh_run`
 
-[All commands](README.md) · REST, GraphQL and gh CLI
+[All commands](README.md) · REST, GraphQL and gh CLI · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Run one GitHub CLI (gh) command against owner/repo, e.g. args ["release","create","v1.0","app.zip","--notes","First"] with files [{name:"app.zip", content_base64:...}], or ["secret","set","API_KEY"] with stdin_text = the value. Allowed: release (list/view/create/upload/edit/delete/delete-asset); secret (list/set/delete); variable (list/get/set/delete); workflow (list/view/enable/disable/run); run (list/view/rerun/cancel/delete); cache (list/delete); label (list/create/edit/delete); ruleset (list/view/check); repo (view/sync); pr (list/view/checks/diff/status/comment/edit/ready/close/reopen/review/merge); issue (list/view/status/create/comment/edit/close/reopen/pin/unpin/lock/unlock/delete). No shell, no -R/--repo (the repository is always owner/repo), no org/user secrets, no URLs. Returns exit_code, stdout, stderr.
+Run one supported GitHub CLI command for owner/repo using args, not a shell or --repo. Use github_api for REST/GraphQL. Inspect exit_code and verify the destination before retrying an uncertain write.
 
 ## Arguments
 
@@ -20,14 +20,14 @@ Run one GitHub CLI (gh) command against owner/repo, e.g. args ["release","create
 |---|---|---|---|
 | `owner` | string | **yes** |  |
 | `repo` | string | **yes** |  |
-| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"] |
+| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"]. No org/user secrets or URLs. Allowed: release (list/view/create/upload/edit/delete/delete-asset); secret (list/set/delete); variable (list/get/set/delete); workflow (list/view/enable/disable/run); run (list/view/rerun/cancel/delete); cache (list/delete); label (list/create/edit/delete); ruleset (list/view/check); repo (view/sync); pr (list/view/checks/diff/status/comment/edit/ready/close/reopen/review/merge); issue (list/view/status/create/comment/edit/close/reopen/pin/unpin/lock/unlock/delete) |
 | `stdin_text` | string |  | Text given to the command on standard input (secret values for "secret set"; never echoed back) |
 | `files` | array of object |  | Release assets staged in the empty work folder; use exact relative names |
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 

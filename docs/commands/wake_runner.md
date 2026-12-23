@@ -2,7 +2,7 @@
 
 # `wake_runner`
 
-[All commands](README.md) · Server and connection
+[All commands](README.md) · Server and connection · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|

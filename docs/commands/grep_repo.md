@@ -2,7 +2,7 @@
 
 # `grep_repo`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). Downloads the repository once as an archive (1 API call), so it is cheap on rate limits. In a repository over 150 MB give path_prefix: then only that folder's files are read (at most 2,000). Plain text by default, or a JavaScript regex with regex=true. Binary and very large files are skipped.
+Search text at a ref, including private repositories. Literal by default; regex:true for patterns. Check skipped files and truncation (200 matches default, 2000 max). Use path_prefix to narrow large repositories; use search_code for indexed cross-repo search.
 
 ## Arguments
 
@@ -34,7 +34,7 @@ Search the text of every file in a repository at a ref, private repositories inc
 
 ## Extra arguments added by this server
 
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
