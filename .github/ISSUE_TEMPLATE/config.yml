@@ -1,5 +1,5 @@
 blank_issues_enabled: true
 contact_links:
   - name: Security problem
-    url: https://github.com/silicon-valley-mafia/github-mcp/security/advisories/new
-    about: Please report security problems privately, not in a public issue.
+    url: https://docs.github.com/en/code-security/security-advisories/guidance-on-reporting-and-writing-information-about-vulnerabilities/privately-reporting-a-security-vulnerability
+    about: Use the affected repository's Security tab to report privately. Never post vulnerability details in a public issue.

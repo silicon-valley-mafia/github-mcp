@@ -1,7 +1,5 @@
 # Platform guides
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this folder is for: one setup guide per operating system, plus what CI tests on each.
 
 Step-by-step setup for each operating system. Every guide covers: installing Node, getting this repository, connecting

@@ -1,7 +1,5 @@
 # Linux: RHEL, Rocky, AlmaLinux, CentOS Stream, Fedora
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: install, connect and keep running the server on RHEL-family Linux. All systems: [README.md](README.md).
 
 ## 1. Install

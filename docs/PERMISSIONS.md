@@ -1,7 +1,5 @@
 # GitHub token (`MCP_GH_PAT`) permissions
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 **What this file is for:** which GitHub permissions the server token needs (sections A, B and the recommended set),
 and the per-connection rules the Worker adds on top (levels, workflow writes, audit log).
 
@@ -55,7 +53,8 @@ Account: Gists RW, Starring RW, Projects RW.
 Optional (higher risk, your choice): Administration RW (create / delete repositories, rulesets), Workflows RW (agents
 editing workflow files).
 
-## Extra tools (runner 0.4.0)
+<a id="extra-tools-runner-040"></a>
+## Extra tools
 
 - **Administration: Read and write** is now REQUIRED for `update_repository` and `delete_repository` (otherwise they return 403; all other tools still work).
 - **Issues: Read and write** for `issue_dependencies` and `sub_issues`.
@@ -64,10 +63,10 @@ editing workflow files).
 - `ALLOWED_OWNERS` still limits every extra tool. Per-connection, per-tool permissions are built: see the next section.
 - A reserve GitHub App or extra tokens (OWNER-SETUP.md) need the same permissions on the repositories they serve.
 
-## Per-connection permissions (Worker 0.4.0) — TODO #76 Part B, now built
+<a id="per-connection-permissions-worker-040--todo-76-part-b-now-built"></a>
+## Per-connection permissions
 
-(Work item #76 = per-connection permissions. Built in Worker 0.4.0 and live today; the heading keeps its old wording
-because other pages link to it.)
+
 
 **Profile freshness.** An agent Stop takes effect immediately in the saving Worker isolate and within 5 seconds in other isolates when AuthGuard confirms the save; if the save is unconfirmed an old proof can survive for up to 120 seconds, KV fallback depends on propagation, and calls already dispatched are not cancelled. The 5-second profile window does not slide on hits. Unknown connections force a fresh KV/guard check and are blocked during a Stop. If AuthGuard fails or does not answer within 1.5 seconds at refresh, the Worker uses a fresh KV read for that call only. An older revision than one already seen or required, or an invalid profile, returns HTTP 503 with “retry shortly”. This does not revoke a grant or require signing in again. The separate OAuth grant cache remains 5 seconds. The 30-second tool catalog contains metadata only: filtering, expiry and call authorization run for each caller.
 
@@ -108,7 +107,8 @@ enforced in the Worker **before** anything reaches the runner:
 - Set them on the admin page or with the secret `PROFILES_CONFIG` — see [OWNER-SETUP.md](OWNER-SETUP.md) sections 4–5.
 - Emergency off switch: repository variable `PROFILES=off`, then run **"ops: apply Worker settings"** (or redeploy).
 
-## Audit log (runner 0.6.0)
+<a id="audit-log-runner-060"></a>
+## Audit log
 
 With the secret `AUDIT_LOG_REPO` set, every tool call (allowed or refused) becomes one JSON line in that private
 repo: time, connection id, tool, effect, decision, code, repo, branch, first path, outcome, duration — **never argument
@@ -130,7 +130,8 @@ A call that carries W3C trace context - `params._meta.traceparent` (MCP 2026-07-
 refused calls, remote and local mode), so the log can be joined with the client's own traces. Only the trace id is
 kept; malformed or all-zero values are ignored.
 
-## Rules tightened by the 2026-12-01 review (Worker 0.5.1)
+<a id="rules-tightened-by-the-2026-12-01-review-worker-051"></a>
+## Rules tightened by the 2026-12-01 review
 
 - **Protected paths** are checked on every path-like argument: `path`, `target`, `files[].path`, `parts[]`, `items[].from` / `items[].to` (copy_path), and more. Paths are normalised first (`./x`, `/x`, `a//b` all count as the plain path), and `*` also covers line breaks.
 - **Repos list** covers every repository a call touches: `owner/repo`, a copy source (`source_owner/source_repo`), and the name of a repository being created. Names containing `..` are refused.

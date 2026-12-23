@@ -1,7 +1,5 @@
 # MCP protocol versions (dual-era)
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 **What this file is for:** which MCP protocol versions and extensions the Worker (now 0.42.0) speaks, and exactly
 how it answers each kind of request. Client setup is in [CLIENTS.md](CLIENTS.md).
 
@@ -48,7 +46,8 @@ Answered by the Worker; none of them grants anything a tool call would not.
 | 404 | -32601 | Method that does not exist in the modern era (`ping`, `logging/setLevel`, …) |
 | 400 | -32602 | `requestState` failed verification (changed, or issued to another connection) - see below |
 
-## A person confirms destructive calls (multi round-trip requests, Worker 0.36.0)
+<a id="a-person-confirms-destructive-calls-multi-round-trip-requests-worker-0360"></a>
+## A person confirms destructive calls
 
 For a modern client that declares form elicitation (`_meta` client capabilities `elicitation: {}` or
 `elicitation: { form: {} }`), a **destructive** `tools/call` (same table as the permission tiers: `delete_branch`,
@@ -71,7 +70,8 @@ arguments and 10 minutes: changed or foreign state is error -32602; expired stat
 Legacy clients and clients without elicitation see no change; the usual safeguards (typed `confirm`, `dry_run`,
 `expected_sha`) apply to everyone. Worker variable `CONFIRM_DESTRUCTIVE=off` switches the step off.
 
-## Long reads as tasks (Tasks extension `io.modelcontextprotocol/tasks`, Worker 0.37.0)
+<a id="long-reads-as-tasks-tasks-extension-iomodelcontextprotocoltasks-worker-0370"></a>
+## Long reads as tasks
 
 `server/discover` lists `capabilities.extensions["io.modelcontextprotocol/tasks"]`. A modern client that declares the
 same in `_meta` client capabilities (`extensions: { "io.modelcontextprotocol/tasks": {} }`) and calls one of
@@ -94,7 +94,8 @@ How: the Worker stores the task in a Durable Object (`TaskStore`), forwards the 
 guard - a hand-over waits for it) and POSTs the reply to `/runner/task`. Writes keep the synchronous path (branch lock,
 `OUTCOME_UNKNOWN`). Worker variable `TASKS=off` switches it off; legacy clients see no change.
 
-## Skills (Skills extension `io.modelcontextprotocol/skills`, SEP-2640, Worker 0.41.0)
+<a id="skills-skills-extension-iomodelcontextprotocolskills-sep-2640-worker-0410"></a>
+## Skills
 
 The server's proven recipes are served as Agent Skills, answered by the Worker alone (no runner, no GitHub call, the
 same for every connection):
@@ -117,7 +118,8 @@ same for every connection):
 - Worker variable `SKILLS=off` removes the extension, both methods (method not found) and the resources.
 - Live check: workflow **"dev: test - protocol"** (`e2e-protocol.yml`; declared, listed, every SKILL.md digest + size verified, unknown URI refused).
 
-## Files without the model (files extension `io.modelcontextprotocol/files`, DRAFT, Worker 0.39.0)
+<a id="files-without-the-model-files-extension-iomodelcontextprotocolfiles-draft-worker-0390"></a>
+## Files without the model
 
 The extension is still a draft (protocol 2026-07-28); breaking changes are expected. Off switch: Worker variable `FILES=off`.
 Only modern clients that declare the extension in `_meta` `io.modelcontextprotocol/clientCapabilities.extensions` see any change.

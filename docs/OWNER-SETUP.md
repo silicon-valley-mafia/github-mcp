@@ -1,13 +1,11 @@
 # Owner setup — steps only the owner can do
 
-The [new admin preview](ADMIN.md#new-admin-page-adminnext-in-progress) shares the classic login and needs no additional settings.
-
-> Last reviewed: 2026-12-12 (full re-check against the live system).
+**Every initial `MCP_KEY` entry is seeded as `full` on a fresh deployment's first profile load.** Before sharing, [lower its tier or add a second key after seeding](SETUP.md#6-check-access-before-sharing-a-key). Changing `DEFAULT_TIER` does not narrow seeded profiles.
 
 **What this file is for:** the optional extras after [SETUP.md](SETUP.md): admin page, private repos for the passcode
 and the audit log, every optional secret and variable, connection permissions, extra tokens and the runner tunnel.
 
-These steps set values that no agent should choose or ever see. Do them in your own copy (fork / template) of this
+These steps set values that no agent should choose or ever see. Do them in your own copy (fork or independent copy) of this
 repo. Nothing here contains real names, addresses or secrets.
 
 **Where:** your repo → Settings → **Environments → `custom-github-mcp`** for secrets (next to `MCP_KEY`,
@@ -22,8 +20,10 @@ so the Worker picks it up.
 - What a change affects: only **new** admin logins and **new** OAuth approvals ask for the new password. Nothing
   else uses it: client keys (`MCP_KEY`), signed-in chat apps (OAuth tokens use the configured signing key), the
   runner and every connection's settings keep working. An admin page already open stays logged in until its session
-  ends (at most 1 hour) or you log out. (What DOES sign every app out: changing the signing key; what cuts one agent
+  ends (default 60 minutes, configurable 5–480, capped by auto-off) or you log out. (What DOES sign every app out: changing the signing key; what cuts one agent
   off: removing its key from `MCP_KEY`.)
+
+To enable admin, configure the private repository in section 2, run **ops: test + deploy Worker**, then follow [section 4](#4-turning-the-admin-page-on-and-off) to run **admin: turn admin page ON** and sign in. The [new admin preview](ADMIN.md#new-admin-page-adminnext-in-progress) shares the classic login.
 
 ## 2. Private repos for the passcode and the audit log — secrets `AUDIT_LOG_REPO` and `CONFIG_REPO`
 - Value: `owner/repo` of a **private** repository. The name is never written in any file or log, so you can switch
@@ -181,12 +181,11 @@ Everything on the page (each section, status panel, hand-over, emergency stop, c
 ## 5. Connection permissions
 - Each client key in `MCP_KEY` is one **connection**, shown by a 16-character id (first 16 hex characters of the
   SHA-256 of the key; compute it yourself with `printf %s "<key>" | sha256sum | cut -c1-16`). The key itself is never shown.
-- Keys that existed when this feature shipped were set to **full** once, so nothing broke. **Keys added later start at
-  `DEFAULT_TIER` (read-only).**
+- On a fresh deployment, keys present at initial profile seeding are saved as **full**. Keys added later without a saved tier use `DEFAULT_TIER` (`read-only` by default). [Check access before sharing a key](SETUP.md#6-check-access-before-sharing-a-key).
 - Per connection: level (`read-only` / `read-write` / `full` — full adds delete, merge and other destructive actions),
   on/off, calls per minute, repositories (`owner/repo`, `*` wildcards), write branches, protected paths, allowed tools,
   denied tools, expiry date, label, workflow writes (`off` default / `on` / include `owner/repo` and exclude `!owner/repo` - see
-  [PERMISSIONS.md](PERMISSIONS.md#per-connection-permissions-worker-040--todo-76-part-b-now-built)).
+  [PERMISSIONS.md](PERMISSIONS.md#per-connection-permissions)).
 - Two ways to set them (same store):
   - **Admin page** (section 4) — confirmed profile changes apply immediately in the saving isolate and within 5 seconds in other guarded isolates.
   - **Config secret `PROFILES_CONFIG`** — JSON applied on every deploy; listed connections are replaced, others are
@@ -203,7 +202,8 @@ Everything on the page (each section, status panel, hand-over, emergency stop, c
   or no `STATE`, OAuth access is refused; owner API keys retain their rollback behavior. After revocation, other
   Workers can reuse an existing positive grant check for up to 5 seconds, plus KV propagation time. See [AUTH.md](AUTH.md).
 
-## Extra GitHub tokens (optional, #131)
+<a id="extra-github-tokens-optional-131"></a>
+## Extra GitHub tokens
 
 To work in repositories of another account (a friend's joint project), add their PAT on the admin page → *Extra
 GitHub tokens*, or put lines `name=token[,mine|this]` in the secret `EXTRA_GH_PATS` (`runner.yml` already passes
@@ -211,7 +211,8 @@ it to the runner; restart the runner after a change). Details: USAGE.md → *Ext
 Note: GitHub may limit a token of a new or flagged account to 60 calls/hour; `server_info` → `tokens` shows the real
 limit of each token.
 
-## Connect App: other accounts' repositories without their PAT (optional, #187)
+<a id="connect-app-other-accounts-repositories-without-their-pat-optional-187"></a>
+## Connect App: other accounts' repositories without their PAT
 
 A second way to work in other people's repositories: **your own** public GitHub App that they install on the repos
 they choose. Every deployment (every fork of this project) creates its **own** App; an App and its private key are
@@ -272,7 +273,8 @@ the runner - nothing is moved, the old repo stays readable):
 - A wrong value never crashes the server and never writes somewhere unexpected: the log is switched **off** and `server_info.audit_log.warning` says why (e.g. `AUDIT_SINK=repo` without `AUDIT_LOG_REPO`).
 - `server_info` shows `audit_log.sink` (`repo` / `file` / `off`) and `storage` (the folders in use).
 
-## Runner tunnel: Quick Tunnel or named tunnel (optional, #104)
+<a id="runner-tunnel-quick-tunnel-or-named-tunnel-optional-104"></a>
+## Runner tunnel: Quick Tunnel or named tunnel
 
 By default the runner is reached through a Cloudflare **Quick Tunnel** (random `trycloudflare.com` address, no setup).
 Quick Tunnels are sometimes refused at start (`429 Tunnelstore request failed`). A **named tunnel** reached by the

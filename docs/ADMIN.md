@@ -2,6 +2,32 @@
 
 **Active incident? Start with [the first 5 minutes](INCIDENT.md), then use the [operator runbooks](runbooks/README.md).**
 
+This file explains the admin web page (`/admin`) of the Worker: what each section shows, what each button
+does, and the JSON API behind it.
+
+The admin page is the owner's control panel for this server. It covers:
+- who may do what (connections);
+- other accounts' tokens;
+- which tools are listed;
+- runner settings;
+- named backups and restore from the private config repo;
+- a status panel with alerts and emergency controls;
+- a separate usage statistics page (`/admin/usage`).
+
+This guide covers every section and the common tasks. Setup details (secrets, variables) are in
+[OWNER-SETUP.md](OWNER-SETUP.md). The permission rules themselves are in [PERMISSIONS.md](PERMISSIONS.md).
+
+Contents: [Default admin page](#default-admin-page) · [New admin page](#new-admin-page-adminnext-in-progress) ·
+[Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Rule sources](#rule-sources-preview) · [Status](#status) ·
+[Emergency stop](#emergency-stop) · [Timed access](#timed-access) · [Usage](#usage) ·
+[Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Other accounts via the App](#other-accounts-via-the-app) · [Backups and restore](#backups-and-restore) · [Tools listed directly](#tools-listed-directly) ·
+[Runner settings](#runner-settings) · [Auto-off timer](#auto-off-timer) · [Login mode](#login-mode) ·
+[Recent admin events](#recent-admin-events) · [Common tasks](#common-tasks) · [For an AI agent](#for-an-ai-agent-api) ·
+[App commands](#app-commands-full_app) · [Pages](#pages) · [Repos](#repos) ·
+[PC fallback](#pc-actions-fallback) · [PC inbox](#pc-inbox-preview) ·
+[Limits and safety](#limits-and-safety) · [Browser checks](#checking-the-page-in-a-real-browser-maintainers) ·
+[Problems](#problems) · [Config import](#config-import-and-emergency-stop) · [Policy store](#policy-store)
+
 ## Default admin page
 
 `ADMIN_UI` starts at `classic`. To preview without changing anyone's bookmarks, choose **Try the new admin page**. To opt in, choose **Make new the default**, review the change, then **Save default**. You can also choose `new` or `classic` on classic Server or new **More → Server settings** and select **Review default**. Cancel leaves the setting unchanged.
@@ -78,32 +104,6 @@ Each connection shows its level (0 = off, 1–5 = maximum risk), exceptions and 
 
 The authenticated `/admin/next-data/agent-review` reads defaults (GET) or previews one change (POST). It does not save. All writes still use `POST /admin/api/connection` with the original profile and page build.
 The unlisted `/admin/next/more/components` gallery shows example inputs, chips, a review sheet, and Undo. Gallery interactions are local demos and never change server settings.
-
-This file explains the admin web page (`/admin`) of the Worker (0.42.0): what each section shows, what each button
-does, and the JSON API behind it.
-
-The admin page is the owner's control panel for this server. It covers:
-- who may do what (connections);
-- other accounts' tokens;
-- which tools are listed;
-- runner settings;
-- named backups and restore from the private config repo;
-- a status panel with alerts and emergency controls;
-- a separate usage statistics page (`/admin/usage`).
-
-This guide covers every section and the common tasks. Setup details (secrets, variables) are in
-[OWNER-SETUP.md](OWNER-SETUP.md). The permission rules themselves are in [PERMISSIONS.md](PERMISSIONS.md).
-
-Contents: [Default admin page](#default-admin-page) · [New admin page](#new-admin-page-adminnext-in-progress) ·
-[Turning it on](#turning-it-on-and-off) · [Logging in](#logging-in) · [Rule sources](#rule-sources-preview) · [Status](#status) ·
-[Emergency stop](#emergency-stop) · [Timed access](#timed-access) · [Usage](#usage) ·
-[Connections](#connections) · [Extra GitHub tokens](#extra-github-tokens) · [Other accounts via the App](#other-accounts-via-the-app) · [Backups and restore](#backups-and-restore) · [Tools listed directly](#tools-listed-directly) ·
-[Runner settings](#runner-settings) · [Auto-off timer](#auto-off-timer) · [Login mode](#login-mode) ·
-[Recent admin events](#recent-admin-events) · [Common tasks](#common-tasks) · [For an AI agent](#for-an-ai-agent-api) ·
-[App commands](#app-commands-full_app) · [Pages](#pages) · [Repos](#repos) ·
-[PC fallback](#pc-actions-fallback) · [PC inbox](#pc-inbox-preview) ·
-[Limits and safety](#limits-and-safety) · [Browser checks](#checking-the-page-in-a-real-browser-maintainers) ·
-[Problems](#problems) · [Config import](#config-import-and-emergency-stop) · [Policy store](#policy-store)
 
 ## Turning it on and off
 
@@ -518,7 +518,8 @@ Every extra token and extra App has a **class**. It decides what a connection wh
 - Every change is in Recent admin events and in the backup snapshot (names, classes, scopes, groups; never a token).
 - `server_info` -> `extra_tokens.tokens[]` shows `use` and `scope` per token.
 
-### Token rules per repository (Worker 0.26.0 / runner 0.51.0, TODO #156 "token per repository")
+<a id="token-rules-per-repository-worker-0260--runner-0510-todo-156-token-per-repository"></a>
+### Token rules per repository
 
 Optional, server-wide: for chosen repositories, which token their calls should use. One rule per line; the first
 matching line wins; repositories without a rule keep the normal choice.
@@ -542,7 +543,8 @@ matching line wins; repositories without a rule keep the normal choice.
   `repo`. The runner picks up a change within about a minute (no restart). `server_info.tokens.repo_rules` shows the
   rules in force; `server_info.tokens.rules` counts uses and fallbacks.
 
-### Internal actions (TODO #157 "token for the server's own calls")
+<a id="internal-actions-todo-157-token-for-the-servers-own-calls"></a>
+### Internal actions
 
 GitHub calls the server makes for itself, not for a tool result:
 

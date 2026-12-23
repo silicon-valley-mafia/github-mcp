@@ -1,18 +1,10 @@
 # custom GitHub MCP
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
+Connect an MCP client to GitHub for repository reads, issues, pull requests, exact file transfers and git operations. The [generated tool reference](docs/TOOLS.md) lists the server's own tools alongside its Worker tools. Availability depends on your connection and GitHub permissions.
 
-What this file is for: a short overview of the server, where to start reading, and a map of this repository.
+Choose [local stdio](docs/LOCAL.md), [self-hosted HTTP](docs/HOSTING.md) or [hosted setup](docs/SETUP.md). The hosted option uses an on-demand GitHub Actions runner behind a Cloudflare Worker. It stops after 15 idle minutes by default. Check [costs and limits](docs/COSTS.md), especially for private repositories.
 
-One MCP server for GitHub that any agent or platform can use (Copilot Studio, Claude, ChatGPT connectors, VS Code,
-scripts). It serves **every tool of GitHub's official MCP server** (all toolsets, writes run directly; only
-destructive calls from clients that support MCP forms get a yes / no question, see [PROTOCOL.md](docs/PROTOCOL.md); plus the tools only GitHub's hosted server has) **and 43 tools of its own** (count on 2026-12-12, runner 0.59.0; [TOOLS.md](docs/TOOLS.md) has the current list) for what the
-official one can't do: exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder
-downloads, real git (merges, tags, executable bits, LFS, moving branches between repos), the raw REST / GraphQL API
-and the `gh` CLI.
-
-It costs nothing to run: the tools run on a **GitHub Actions job that starts only when called** (and stops after
-15 idle minutes), behind a **free Cloudflare Worker** that gives it one fixed address. No server to rent, no domain.
+The hosted request path ([glossary](docs/GLOSSARY.md)):
 
 ```
 any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key and the connection's permissions)
@@ -28,9 +20,9 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | You want to | Read |
 |---|---|
 | **respond to an incident or stop an agent** | **[First 5 minutes](docs/INCIDENT.md)** · [Operator runbooks](docs/runbooks/README.md) |
-| **clone, set up and run - pick a way (local / self-hosted / hosted) and a level (just run it / recommended / full customisation)** | **[docs/QUICKSTART.md](docs/QUICKSTART.md)** |
+| choose local, self-hosted or hosted mode | **[docs/QUICKSTART.md](docs/QUICKSTART.md)** |
 | run your own copy (about 20 minutes, no command line) | [docs/SETUP.md](docs/SETUP.md), then [docs/OWNER-SETUP.md](docs/OWNER-SETUP.md) for the optional extras |
-| connect a client and use the tools | [docs/USAGE.md](docs/USAGE.md) |
+| connect a client and use the tools | [Connect a client](docs/CONNECT.md) · [Usage](docs/USAGE.md) |
 | run it on your own computer (Claude Desktop, VS Code, Cursor ... over stdio; no Worker, no runner) | [docs/LOCAL.md](docs/LOCAL.md) |
 | host it yourself over HTTP (VPS, home server, container; no GitHub Actions, no Cloudflare) | [docs/HOSTING.md](docs/HOSTING.md) |
 | step-by-step setup for your operating system (Windows, macOS, Ubuntu / Debian, RHEL / Rocky / Alma / Fedora) | [docs/platforms/](docs/platforms/README.md) |
@@ -46,22 +38,15 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | understand how it is built | [docs/DESIGN.md](docs/DESIGN.md), [docs/PROTOCOL.md](docs/PROTOCOL.md) |
 | (an LLM) find everything quickly | [llms.txt](llms.txt) |
 
-## In five steps
+<a id="in-five-steps"></a>
+## Getting started
 
-1. Fork or copy this repository into your account.
-2. Create the environment `custom-github-mcp` with five secrets: `MCP_KEY`, `RUNNER_KEY`, `MCP_GH_PAT`,
-   `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` ([SETUP.md](docs/SETUP.md) step 2 says how to make each).
-3. Actions → **"ops: test + deploy Worker"** → Run workflow.
-4. Your server is `https://github-mcp.<your-cloudflare-subdomain>.workers.dev/mcp`. Clients send the header
-   `Authorization` with the value `Bearer`, one space, and one of your `MCP_KEY` keys.
-5. Call `wake_runner`, then any tool. The first call after a sleep takes 1–2 minutes; an answer starting with
-   `RUNNER_STARTING` means "repeat the same call in about a minute".
+Follow [Hosted setup](docs/SETUP.md) for the fork, credentials, deployment and first permission check. Then [connect a client](docs/CONNECT.md). For other deployment options, see [Quick start](docs/QUICKSTART.md).
 
 ## What keeps it safe
 
-- Clients use your own random keys, never the GitHub token. Each key is one **connection** with its own level
-  (`read-only` / `read-write` / `full`), repositories, branches, protected paths and calls-per-minute limit; new keys
-  start read-only. An optional admin page (off by default) edits them.
+- **On a fresh deployment, every key in `MCP_KEY` at the first profile load is saved as `full`.** Keep those keys private. [Lower the seeded profile or add a second key after initialization](docs/SETUP.md#6-check-access-before-sharing-a-key). Only keys without a saved tier inherit `DEFAULT_TIER` (`read-only` by default).
+- Clients use separate random keys, never the GitHub token. Each connection has its own tier, repositories, branches, protected paths and calls-per-minute limit. The optional admin page is off by default.
 - This repo's tools only touch owners listed in `ALLOWED_OWNERS` (default: you) and never write `.git/` or paths with
   `..`. Workflow files (`.github/workflows/`) are off for every connection unless you turn them on for it on the admin
   page (all repositories it may write, or a list) - for our tools and for the official ones called through this server.
@@ -71,8 +56,8 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 ## Limits worth knowing
 
 - GitHub: 100 MB per file; 5,000 API calls per hour **per GitHub account** (all tokens of one account share it).
-- Cloudflare free plan: 100,000 Worker requests per day.
-- A runner job lives at most 345 minutes; uploads in progress (`upload_chunk`) are lost when it stops.
+- [Costs and limits](docs/COSTS.md) covers Cloudflare quotas and Actions billing.
+- A runner serves for at most 345 minutes (355-minute job timeout); uploads in progress (`upload_chunk`) are lost when it stops.
 - More: [USAGE.md](docs/USAGE.md) "Limits", [TROUBLESHOOTING.md](docs/TROUBLESHOOTING.md).
 
 ## Repository map
@@ -84,6 +69,8 @@ any MCP client --HTTPS + key--> Cloudflare Worker (fixed address, checks the key
 | `scripts/` | small helpers used by the workflows; `gen-tools-doc.mjs` writes `docs/TOOLS.md`; `gen-commands-doc.mjs` writes `docs/commands/` (per-command reference) and `snapshot-official-tools.mjs` refreshes its official-tool snapshot |
 | `.github/workflows/` | deploy, the on-demand runner, live tests, admin page on/off, settings, backups, housekeeping (full list: [WORKFLOWS.md](docs/WORKFLOWS.md)) |
 | `docs/` | everything above |
+
+See the [changelog](CHANGELOG.md) for historical version notes and former section titles.
 
 ## License
 

@@ -1,48 +1,15 @@
 # Using the custom GitHub MCP
 
-## File write integrity and retries
-
-- `upload_chunk`: only a new sequence 0 without an ID creates a directory. Expired, empty or missing uploads cannot be continued. A replacement is verified in a temporary sibling before rename. A delayed commit marks only the generation it consumed as spent.
-- `append_text`: use an idempotency key. A lost ref response is checked against the tip and its history. If the result is unknown, inspect the candidate commit before any new write. The runner does not replay an ambiguous append while its key is retained. Records are process-local (defaults: 86,400,000 ms and 2,000 entries); they cannot guarantee deduplication after eviction, expiry or handover.
-- `patch_text`: a branch retry may proceed if the target blob is unchanged. For changed blobs every positional replacement must have a matching `expect`; `at_line` has no such guard and requires a fresh read. Multi-file edits fail together.
-- `fetch_url`: one target ref update publishes a split save. A running job is not confirmation: poll the same `download_id`. A terminal failure is an MCP error, not a successful save. Check the target history on uncertain outcomes. All integrity checks are runner-side, with no new Worker calls or KV receipts.
-
-Use generated `read_calls` as returned: each includes its own inline budget and immutable commit or blob. For padded reads use `next_call` with `blob_sha` instead of repeating a branch. URL and ZIP slices advance by bytes delivered. The folder cache counts both extracted files and the ZIP against 256 MiB. It evicts other entries before the active folder and keeps the last entry even over budget, so slices reuse the same download until expiry or eviction. A full commit SHA avoids the extra GitHub lookup used to resolve a branch. A plain `download_folder` read ignores the key. Some clients may still ask for confirmation because `save_to` can write.
-
-When replacing an older split download with fewer parts, verify and remove leftover higher parts manually if the checksum file lacks part IDs. At 1,000 directory entries the runner checks Git trees instead of relying on a capped listing. Use only the first checksum line for verification (`head -n 1 ./file.parts.sha256 | sha256sum -c -`, or `shasum -a 256 -c -` on macOS).
-
-Each runner reserves up to 6,000,000,000 bytes for downloads (running jobs reserve `max_bytes`, retained files count actual bytes). A sweep every 60 seconds expires idle send files after 60 minutes and failed jobs after 10 minutes. Startup and periodic recovery inspect up to 64 local directory entries per pass, removing only recognized jobs with a dead owner PID. Legacy unmarked folders and uncertain owners require manual inspection. Stats include `cleanup_failures`, `recovered` and `reserved_bytes`.
-
-### Discovery, delivery and usage counts
-
-Official and hosted discovery follow up to 20 pages per backend, with at most 512 definitions per backend. Cold calls share discovery even with strict argument checks off. Each backend keeps its last valid list and refreshes on demand after 5 minutes. With the hosted bridge on, failed discovery retries after 1, 2, 4, 8, 16, 32 then 60 seconds. A missing route during degraded discovery is not sent to another backend. An incomplete list is not published to the Worker. Catalog updates use existing registrations only.
-
-Hosted requests select the identity by tool before initialization. Each identity shares one pending handshake. Hosted HTTP 400/404 clears the affected session. Discovery and confirmed reads retry once on a fresh session with the same identity, without another Worker request. Writes are never replayed; retry explicitly. Cold discovery waits up to 3 seconds; warm calls use the last valid catalog during background refresh. The runner matches JSON and SSE request IDs. The Worker streams classic reads unchanged and checks write replies for a matching ID. Runner HTTP 4xx indicates refusal, not an uncertain write. For keyed operations, the initial call keeps its GitHub request counts; a cached replay contributes none.
-
-`github.find` checks every distinct word, with a 2,048-character query limit. `gh_run` marks oversized stdout and stderr separately. For `--json` over 60,000 characters, stdout is a JSON summary instead of a broken prefix; narrow the fields or use `--jq`. All text blocks share the output budget, including the trimming notice.
-
-### Aggregator results and retries
-
-- `pull_request_read` uses `page` and `perPage` for `get_files`, commits, reviews, comments and check runs. Only `get_review_comments` uses `after`. With `all_pages`, check `_auto_paging.complete` and `_auto_paging.error`; absent or stalled cursor evidence is not proof of completion. For a budget stop, continue from `_auto_paging.next` with the original filters. Partial replies reserve up to 256 characters when possible. A missing or stalled cursor returns `complete:false` and no safe next cursor. For a partial first page use `page_offset` exactly as returned, with the original page size and filters. Only a single oversized item requires narrowing the query before retrying.
-- `repo_overview` still defaults to 100 entries (1–300), depth 1 (1–3). When capped, folders and submodules are selected shallowest first, then files by turns across parents. Rows still display in lexical order. `directories_omitted` includes submodules; `files_omitted` counts eligible files omitted locally. `github_truncated` separately signals incomplete upstream totals. To explore an omitted subtree use `list_files` with `path` and a pinned commit.
-- A hosted session-expired refusal clears that session. The write is not replayed; retry explicitly to initialize a new session. HTTP 401/403 is a definite authorization refusal. A PR number, path or line number such as 547 is not a server status.
-- If three rounds of trimming do not fit a JSON reply, a read may show only control fields and a trimming notice rather than a partial JSON string.
-- A shortened reply describes display size, not whether a write happened. Check `isError`, `failed`, `refused`, commit/receipt fields and any `outcome_unknown`. After a lost or malformed write reply, inspect the destination before resubmitting. A retained key blocks automatic replay in this process only. Official branch writes retry only explicit non-fast-forward or expected/current ref conflicts, not generic update failures or 5xx responses.
-- A `fetch_url` job returning `running` is counted through final cleanup, even without polling. Shutdown drains accepted jobs and refuses new downloads. Poll by ID while the runner is available. If the shutdown deadline expires, the runner log identifies unresolved jobs; verify saves in the destination repository. Jobs are not migrated to another process.
-
-### Upload errors
-
-Upload successes retain the runner response body. Failures use safe JSON instead of runner diagnostics. Check `reason`: `invalid_or_expired` (request a fresh target), `bad_size` (known Content-Length mismatch), `bad_request` (unspecified runner HTTP 400), `too_large`, `bad_id`, `expired`, `conflict`, `unauthorized`, `forbidden`, `rate_limited`, `unavailable` or `refused`. A target belonging to another connection gets the same response as an unknown or expired target.
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: how to connect to the server and use its tools, what each setting and limit does, and which
-errors mean "try again". Versions in headings say when a feature arrived (live 2026-12-12: runner 0.59.0, Worker 0.42.0).
+errors mean "try again". See the [changelog](../CHANGELOG.md) for release history.
 
 For any MCP client (Copilot Studio agents, VS Code, Claude, scripts). Set up your own copy first: [SETUP.md](SETUP.md).
 Every tool's arguments: [TOOLS.md](TOOLS.md) (generated from the code); every command explained with examples: [commands/](commands/README.md). Rules to paste into an agent:
 [AGENT-INSTRUCTIONS.md](AGENT-INSTRUCTIONS.md). Something not working: [TROUBLESHOOTING.md](TROUBLESHOOTING.md).
 
 ## Connection
+
+For ready-to-use hosted examples, see [Connect a client](CONNECT.md).
 
 ### Repository and branch limits
 
@@ -89,19 +56,11 @@ same tool again with the same arguments."*
 ## Tools
 
 1. **Every official tool**: github-mcp-server (pinned version, see `runner/run.sh`) with all toolsets on, write tools
-   running directly (no interactive forms).
+   subject to [client confirmation rules](PROTOCOL.md).
 2. **Every tool that exists only on GitHub's hosted MCP server** (`api.githubcopilot.com/mcp/`), e.g. Copilot Spaces
    and `github_support_docs_search`: bridged with the same token. Tools the hosted server shows only to some accounts
    (e.g. `create_pull_request_with_copilot`, which needs the Copilot coding agent) appear when your account has them.
-3. **Our own tools** (43 on runner 0.59.0, 2026-12-12). Every argument: [TOOLS.md](TOOLS.md); examples per tool:
-   [commands/README.md](commands/README.md). The full list: `read_file_any_size`, `write_binary`, `upload_chunk`,
-   `delete_upload`, `commit_files`, `append_text`, `list_files`, `read_blob`, `delete_branch`, `delete_repository`,
-   `update_ref`, `update_repository`, `issue_dependencies`, `grep_repo`, `sub_issues`, `patch_text`, `actions_cleanup`,
-   `copy_path`, `concat_parts`, `read_file_padded`, `download_folder`, `fetch_url`, `wait_for_checks`,
-   `search_job_log`, `read_pull_requests`, `repo_overview`, `upload_release_asset`, `milestones`,
-   `read_issue_comments`, `create_repository_from_template`, `search`, `fetch`, `wiki`, `undo_commit`, `github_api`,
-   `git_session_open`, `git_session_write`, `git_run`, `git_push`, `git_session_close`, `git_branch_transfer`,
-   `gh_run`, `server_info`. The exact binary / large-file ones:
+3. **Our own tools:** [TOOLS.md](TOOLS.md) is the generated list, including App commands (`full_app`). See [command examples](commands/README.md) for individual tools. The exact binary and large-file tools include:
 
 | Tool | Use |
 |---|---|
@@ -123,15 +82,50 @@ Guards in our tools: owner must be in `ALLOWED_OWNERS` (default: the owner of yo
 `.git/`, absolute paths, `..`, empty segments and backslashes, and `.github/workflows/` unless the connection's
 *workflows* setting allows it (admin page; [PERMISSIONS.md](PERMISSIONS.md)).
 
+## File write integrity and retries
+
+- `upload_chunk`: only a new sequence 0 without an ID creates a directory. Expired, empty or missing uploads cannot be continued. A replacement is verified in a temporary sibling before rename. A delayed commit marks only the generation it consumed as spent.
+- `append_text`: use an idempotency key. A lost ref response is checked against the tip and its history. If the result is unknown, inspect the candidate commit before any new write. The runner does not replay an ambiguous append while its key is retained. Records are process-local (defaults: 86,400,000 ms and 2,000 entries); they cannot guarantee deduplication after eviction, expiry or handover.
+- `patch_text`: a branch retry may proceed if the target blob is unchanged. For changed blobs every positional replacement must have a matching `expect`; `at_line` has no such guard and requires a fresh read. Multi-file edits fail together.
+- `fetch_url`: one target ref update publishes a split save. A running job is not confirmation: poll the same `download_id`. A terminal failure is an MCP error, not a successful save. Check the target history on uncertain outcomes. All integrity checks are runner-side, with no new Worker calls or KV receipts.
+
+Use generated `read_calls` as returned: each includes its own inline budget and immutable commit or blob. For padded reads use `next_call` with `blob_sha` instead of repeating a branch. URL and ZIP slices advance by bytes delivered. The folder cache counts both extracted files and the ZIP against 256 MiB. It evicts other entries before the active folder and keeps the last entry even over budget, so slices reuse the same download until expiry or eviction. A full commit SHA avoids the extra GitHub lookup used to resolve a branch. A plain `download_folder` read ignores the key. Some clients may still ask for confirmation because `save_to` can write.
+
+When replacing an older split download with fewer parts, verify and remove leftover higher parts manually if the checksum file lacks part IDs. At 1,000 directory entries the runner checks Git trees instead of relying on a capped listing. Use only the first checksum line for verification (`head -n 1 ./file.parts.sha256 | sha256sum -c -`, or `shasum -a 256 -c -` on macOS).
+
+Each runner reserves up to 6,000,000,000 bytes for downloads (running jobs reserve `max_bytes`, retained files count actual bytes). A sweep every 60 seconds expires idle send files after 60 minutes and failed jobs after 10 minutes. Startup and periodic recovery inspect up to 64 local directory entries per pass, removing only recognized jobs with a dead owner PID. Legacy unmarked folders and uncertain owners require manual inspection. Stats include `cleanup_failures`, `recovered` and `reserved_bytes`.
+
+### Discovery, delivery and usage counts
+
+Official and hosted discovery follow up to 20 pages per backend, with at most 512 definitions per backend. Cold calls share discovery even with strict argument checks off. Each backend keeps its last valid list and refreshes on demand after 5 minutes. With the hosted bridge on, failed discovery retries after 1, 2, 4, 8, 16, 32 then 60 seconds. A missing route during degraded discovery is not sent to another backend. An incomplete list is not published to the Worker. Catalog updates use existing registrations only.
+
+Hosted requests select the identity by tool before initialization. Each identity shares one pending handshake. Hosted HTTP 400/404 clears the affected session. Discovery and confirmed reads retry once on a fresh session with the same identity, without another Worker request. Writes are never replayed; retry explicitly. Cold discovery waits up to 3 seconds; warm calls use the last valid catalog during background refresh. The runner matches JSON and SSE request IDs. The Worker streams classic reads unchanged and checks write replies for a matching ID. Runner HTTP 4xx indicates refusal, not an uncertain write. For keyed operations, the initial call keeps its GitHub request counts; a cached replay contributes none.
+
+`github.find` checks every distinct word, with a 2,048-character query limit. `gh_run` marks oversized stdout and stderr separately. For `--json` over 60,000 characters, stdout is a JSON summary instead of a broken prefix; narrow the fields or use `--jq`. All text blocks share the output budget, including the trimming notice.
+
+### Aggregator results and retries
+
+- `pull_request_read` uses `page` and `perPage` for `get_files`, commits, reviews, comments and check runs. Only `get_review_comments` uses `after`. With `all_pages`, check `_auto_paging.complete` and `_auto_paging.error`; absent or stalled cursor evidence is not proof of completion. For a budget stop, continue from `_auto_paging.next` with the original filters. Partial replies reserve up to 256 characters when possible. A missing or stalled cursor returns `complete:false` and no safe next cursor. For a partial first page use `page_offset` exactly as returned, with the original page size and filters. Only a single oversized item requires narrowing the query before retrying.
+- `repo_overview` still defaults to 100 entries (1–300), depth 1 (1–3). When capped, folders and submodules are selected shallowest first, then files by turns across parents. Rows still display in lexical order. `directories_omitted` includes submodules; `files_omitted` counts eligible files omitted locally. `github_truncated` separately signals incomplete upstream totals. To explore an omitted subtree use `list_files` with `path` and a pinned commit.
+- A hosted session-expired refusal clears that session. The write is not replayed; retry explicitly to initialize a new session. HTTP 401/403 is a definite authorization refusal. A PR number, path or line number such as 547 is not a server status.
+- If three rounds of trimming do not fit a JSON reply, a read may show only control fields and a trimming notice rather than a partial JSON string.
+- A shortened reply describes display size, not whether a write happened. Check `isError`, `failed`, `refused`, commit/receipt fields and any `outcome_unknown`. After a lost or malformed write reply, inspect the destination before resubmitting. A retained key blocks automatic replay in this process only. Official branch writes retry only explicit non-fast-forward or expected/current ref conflicts, not generic update failures or 5xx responses.
+- A `fetch_url` job returning `running` is counted through final cleanup, even without polling. Shutdown drains accepted jobs and refuses new downloads. Poll by ID while the runner is available. If the shutdown deadline expires, the runner log identifies unresolved jobs; verify saves in the destination repository. Jobs are not migrated to another process.
+
+### Upload errors
+
+Upload successes retain the runner response body. Failures use safe JSON instead of runner diagnostics. Check `reason`: `invalid_or_expired` (request a fresh target), `bad_size` (known Content-Length mismatch), `bad_request` (unspecified runner HTTP 400), `too_large`, `bad_id`, `expired`, `conflict`, `unauthorized`, `forbidden`, `rate_limited`, `unavailable` or `refused`. A target belonging to another connection gets the same response as an unknown or expired target.
+
 ## Limits
 
 - GitHub: 100 MB per file.
-- Cloudflare free plan: 100,000 Worker requests per day (each MCP message is one request), 1,000 KV writes per day
-  (only wake / register / unregister write).
+- Cloudflare: see [Costs and limits](COSTS.md) for the daily request and storage budgets.
+
 - Each client has its own limit on tool argument size; use `upload_chunk` when a file does not fit in one call.
 - Notifications tools need a classic token (GitHub does not accept fine-grained tokens there).
 
-## Uploading more — upload store limits (runner 0.16.1 / Worker 0.7.6)
+<a id="uploading-more--upload-store-limits-runner-0161--worker-076"></a>
+## Uploading more — upload store limits
 
 `upload_chunk` keeps pieces on the runner's disk in ONE pool for the whole runner. Defaults: an upload unused for **60 min** is deleted, at most **50** uploads and **2000 MB** together, and **256 MB** of disk must stay free (the runner has about 88 GB free). A piece over a limit is refused with `upload_chunk refused, piece not stored: ...` (nothing written; send it again later).
 
@@ -151,7 +145,8 @@ The runner reads them **when it starts**: a running runner keeps its old values 
 
 Other limits that usually bite first: GitHub refuses a single file over 100 MB without Git LFS (`concat_parts` / `write_binary` results are capped at 100 MB); one `upload_chunk` piece given as a `file://` path is at most 4 MiB; uploads never survive the runner (throwaway VM), so finish an upload within one runner run.
 
-### Big files (runner 0.21.0) and measured upload speed
+<a id="big-files-runner-0210-and-measured-upload-speed"></a>
+### Big files and measured upload speed
 
 GitHub's REST blob API refuses large files ("Sorry, your input was too large to process": 48 MB refused, 24 MB accepted, measured 2026-12-02) although git itself allows up to 100 MB per file. Since runner 0.21.0 every committing tool (`write_binary`, `commit_files`, `concat_parts`, `copy_path`, ...) sends files of 30 MB or more — and any file GitHub calls too large — with **git** instead: a temporary carrier commit is pushed to a hidden ref `refs/mcp-tmp/blobs-<random>` (a tag `mcp-tmp-blobs-<random>` only if GitHub refuses that namespace), the real commit is then made exactly as before (atomic, never forced, `expected_head_sha` and retries unchanged), and the carrier ref is deleted. The result shows `"via": "git"` for such files. No push workflow fires for the hidden ref.
 
@@ -161,7 +156,8 @@ Load test (workflow "dev: test - upload load", `e2e-load.yml`, sizes are inputs)
 
 **Clearing abandoned uploads: `delete_upload` (runner 0.22.0).** An upload that was never finished (a client crashed, a run failed) is never cleared automatically to make room — only after 60 idle minutes or a runner restart. `delete_upload` removes it at once: `{ "upload_id": "..." }`, `{ "upload_ids": [...] }` (up to 100), or `{ "idle_minutes": 20 }` (every upload untouched for 20+ minutes). Reply: `deleted` (id, bytes, pieces, spent, idle_minutes), `not_found`, `freed_bytes`, `uploads_now`. Unknown ids go to `not_found`, so repeating the call is safe. Nothing on GitHub changes; permission class = write (same as `upload_chunk`). Reach it through the `github` tool: `{ "tool": "delete_upload", "arguments": { ... } }`. `server_info.uploads.deleted` counts deletions.
 
-## Memory guard — no crash on big files (runner 0.17.0)
+<a id="memory-guard--no-crash-on-big-files-runner-0170"></a>
+## Memory guard — no crash on big files
 
 Some tools hold whole files in memory (`concat_parts`, `copy_path` across repos, `grep_repo`, `download_folder`: up to 100–300 MB each). Several at once used to risk the runner server dying mid-call. Now:
 
@@ -174,7 +170,8 @@ Memory % = the higher of JS heap used / heap limit and process memory / machine 
 
 Scratch folders (`git-sessions`, `gh-cli`, uploads) are deleted when the runner stops and, for git / gh, after every planned restart; each `gh_run` call already deletes its own folder.
 
-## Reserve token — more than 5,000 calls an hour (runner 0.18.0, TODO-6 #103)
+<a id="reserve-token--more-than-5000-calls-an-hour-runner-0180-todo-6-103"></a>
+## Reserve token — more than 5,000 calls an hour
 
 (#103 = the TODO item "reserve token".) GitHub gives a personal token 5,000 REST calls per hour **per account**: every token of the same account shares that one bucket, so a second PAT of the same account adds nothing. A reserve only helps with its own bucket:
 
@@ -187,7 +184,8 @@ How it works: the main token `MCP_GH_PAT` is used until it has `TOKEN_RESERVE_SW
 
 Differences while the **App** token is in use: commits and comments show the app (`<app-name>[bot]`) as author; the app only reaches repos it is installed on and only with the permissions you gave it; a few endpoints are not open to apps (e.g. `/user/...`, gists, starring, creating or forking a repo into your account) — those calls keep using the main token while it has calls left (`server_info` → `tokens.user_scoped_on_primary`). A 403 that only *says* "rate limit" while the token still has calls left (the runner checks `/rate_limit`, which is free) is reported as a refusal and does not switch tokens. `server_info` → `tokens` shows which token is active, each token's account, calls left and reset time (never the tokens).
 
-## Extra GitHub tokens — other accounts' repositories (runner 0.48.0 / Worker 0.17.0, #131)
+<a id="extra-github-tokens--other-accounts-repositories-runner-0480--worker-0170-131"></a>
+## Extra GitHub tokens — other accounts' repositories
 
 A PAT of **another** GitHub account (e.g. a friend's, for a joint project in their account) can be added; nothing
 changes in how you call tools. For each call that names `owner` + `repo`, the server picks the token:
@@ -213,7 +211,8 @@ read-only), `all`, `none`, or a list of names. `server_info.tokens.extra` shows 
 expiry and use counts (never the token). Commits made with an extra token appear as that account. Ask for a
 fine-grained, repository-limited, expiring token; remove it on the admin page when the project ends.
 
-## Choosing the GitHub identity per call — `token` (runner 0.49.0, #152)
+<a id="choosing-the-github-identity-per-call--token-runner-0490-152"></a>
+## Choosing the GitHub identity per call — `token`
 
 Every tool that talks to GitHub takes an optional `token` argument (not `server_info`, `upload_chunk`,
 `delete_upload`, `run_command` (local mode only, [LOCAL.md](LOCAL.md)), `wake_runner`):
@@ -256,12 +255,13 @@ Rules:
   page (*Token rules per repository*, e.g. `me/site = reserve`, `friend/game = friend only`) picks the token for that
   repository. It never widens the connection. An `only` rule that cannot run answers
   `REPO_TOKEN_RULE: the rule "…" allows only that token for owner/repo, and …. Nothing was sent to GitHub.`
-  Details: [ADMIN.md → Token rules per repository](ADMIN.md#token-rules-per-repository-worker-0260--runner-0510-156).
+  Details: [ADMIN.md → Token rules per repository](ADMIN.md#token-rules-per-repository).
 - **The server's own calls (#157):** audit-log writes, label look-ups and safety-check reads follow the admin page's
   *Internal actions* choice (auto / reserve / user per area), not the call's rules.
-  Details: [ADMIN.md → Internal actions](ADMIN.md#internal-actions-157).
+  Details: [ADMIN.md → Internal actions](ADMIN.md#internal-actions).
 
-## Long sessions — hand-over to a fresh runner (runner 0.19.0 / Worker 0.7.7)
+<a id="long-sessions--hand-over-to-a-fresh-runner-runner-0190--worker-077"></a>
+## Long sessions — hand-over to a fresh runner
 
 A runner is one GitHub Actions job and must stop before GitHub's 6-hour cap: at most `MAX_MINUTES` (345). A runner still busy at `MAX_MINUTES - HANDOVER_MINUTES` (330 min) starts its successor itself. The new runner registers with the Worker, which sends every new call to it. The old one notices (another run id in the Worker's `/health`), keeps answering for 30 s more, waits for calls still running (up to 120 s) and stops. Clients see no gap, at most one call that takes a little longer.
 
@@ -274,7 +274,8 @@ Not carried over: unfinished uploads (`upload_chunk`) and open git sessions live
 
 The two runners use different concurrency slots in runner.yml (input `slot`: empty / `h`), so the new one does not queue behind the old. Change like the other runner settings: admin page → Runner settings, repo variable, or `gh variable set`; next runner start.
 
-## Request size limit — one call at most 2 MB (Worker 0.8.0 / runner 0.20.0, #79 part 4)
+<a id="request-size-limit--one-call-at-most-2-mb-worker-080--runner-0200-79-part-4"></a>
+## Request size limit — one call at most 2 MB
 
 Every call passes through the Cloudflare Worker. On Cloudflare's free plan a Worker request gets **10 ms of CPU** and 128 MB of memory, and Cloudflare itself refuses request bodies over 100 MB. Reading and checking a call costs Worker CPU in proportion to its size (measured: ~1.5 ms at 1 MB, ~4 ms at 2 MB, ~8 ms at 4 MB), so the Worker refuses calls larger than `MCP_MAX_BODY_MB` **before reading them**:
 
@@ -297,7 +298,8 @@ KV writes (free plan: 1,000 a day): no tool call, `tools/list` or `initialize` w
 `GET https://github-mcp.<your-account-subdomain>.workers.dev/health` (no key): `runner` is `up`, `starting` or
 `sleeping`. Client keys get the same basic response. Detailed health requires the runner key; the authenticated admin page uses the same detailed view. See [server_info visibility](SERVER-INFO.md).
 
-## Extra tools (runner 0.4.0, TODO #78)
+<a id="extra-tools-runner-040-todo-78"></a>
+## Extra tools
 
 Gaps in the official GitHub MCP server, added on owner ruling 2026-12-01 (#78 = the TODO item "extra tools"). Per-connection permissions (#76, since added) apply to them like to every tool: [PERMISSIONS.md](PERMISSIONS.md). Prefer official tools when they can do the job.
 
@@ -357,7 +359,8 @@ Rules:
 - CRLF files: line breaks in the edit texts are matched and written as CRLF, unless the target text contains a
   carriage return (then used exactly as given). Regex patterns are never changed (use `\r?\n`).
 
-## File tools (runner 0.5.0)
+<a id="file-tools-runner-050"></a>
+## File tools
 
 | tool | use it for | arguments (required in bold) | guard |
 |---|---|---|---|
@@ -366,7 +369,8 @@ Rules:
 | `download_folder` | get a whole folder (all sub-folders + files) in one call, as a zip in base64 slices, as paged file contents, or committed to a repo (`save_to`) | **owner, repo, path** (`""` = whole repo), ref, include/exclude globs, format `zip`\|`files`, offset/length/max_inline_bytes, expected_sha256, file_offset/file_limit, manifest_offset/manifest_limit, save_to {owner, repo, branch, path, message, overwrite} | follow `next_offset` with `ref` = the returned `commit` and `expected_sha256`; base64-decode each slice, join the bytes, compare `zip.sha256`; manifest gives every file's `git_blob_sha`, `mode` (100755 = executable) |
 | `read_file_padded` | get a file (up to 100 MB, up to 16 MiB per call) as a result big enough that the client saves it to disk instead of showing it inline | **owner, repo** + path (and ref) or blob_sha, offset, length (max 16777216), compression (none/gzip), min_output_bytes (default 65536) | decode `content_base64` only (gunzip if compression is gzip), ignore `padding`; check size, sha256; repeat with offset = next_offset until null, then check file_sha256 |
 
-## Safe retries: `idempotency_key` (runner 0.8.0)
+<a id="safe-retries-idempotency_key-runner-080"></a>
+## Safe retries: `idempotency_key`
 
 Every write tool accepts an optional `idempotency_key` (any unique string, e.g. a UUID, no spaces, max 200 chars).
 Use it when a write might be repeated, above all after a timeout, where you cannot tell whether the first call landed:
@@ -392,7 +396,8 @@ All of these mean **nothing was read or changed**.
 
 **One writer per branch (on by default).** When several agents write to the same branch at the same time, the runner lets one write through and holds the others until it finishes (in arrival order, at most `QUEUE_MAX_WAIT_MS`, default 60 s). Reads, writes to other branches and writes that name no branch (issues, uploads, gists) never wait. Turn it off with the repository variable `BRANCH_LOCK=off` (then restart the runner). `QUEUE=on` always includes it. Across runners too (Worker 0.16.0): before forwarding such a write, the Worker waits for that branch's turn in a Durable Object (one per `owner/repo#branch`), so during the hand-over overlap or in the split layout a write that reaches the new runner still starts only after the old runner's write to that branch has finished. Same keys, same `QUEUE_TIMEOUT (retryable)` after `BRANCH_LOCK_WAIT_MS` (Worker variable, default 60 s). A turn ends by itself after the forward timeout + 10 s, so a crashed call never holds a branch. If the Durable Object can't be reached the write goes ahead (the runner's own lock still applies), but never silently (Worker 0.16.1 / runner 0.47.1): the call's audit line gets `lock: "open"`, the Worker logs a warning, and `/status` -> `branch_lock_open` shows `{first_at, at, reason, count}` (no repo names). Worker off switch: `WORKER_BRANCH_LOCK = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy); `/status` -> `configured.branch_lock` shows it. Calls that bypass the Worker (local mode, direct HTTP) only get the runner's lock.
 
-## When a call runs too long or ends unclearly (Worker 0.5.1 / runner 0.8.1)
+<a id="when-a-call-runs-too-long-or-ends-unclearly-worker-051--runner-081"></a>
+## When a call runs too long or ends unclearly
 
 | Error starts with | Meaning | What to do |
 |---|---|---|
@@ -403,7 +408,8 @@ All of these mean **nothing was read or changed**.
 
 `write_binary` with `url`: the address and every redirect must be `https://` and not a local / private address; downloads are capped at 100 MB while reading.
 
-## Actions housekeeping: `actions_cleanup` (runner 0.8.5)
+<a id="actions-housekeeping-actions_cleanup-runner-085"></a>
+## Actions housekeeping: `actions_cleanup`
 
 Deletes old workflow runs of one repository, or only their logs and artifacts.
 
@@ -503,7 +509,8 @@ hour, whether this week's housekeeping run exists. If not, and `HOUSEKEEPING_SCH
 the workflow once (empty repo = run the schedule) with `MCP_GH_PAT`. Turn it off with the Worker variable
 `HOUSEKEEPING_BACKSTOP=off`; another workflow file name goes in `HOUSEKEEPING_WORKFLOW`.
 
-## Changes in runner 0.8.3 – 0.8.5
+<a id="changes-in-runner-083--085"></a>
+## Earlier changes to writes and cleanup
 
 - `update_ref` and `delete_branch` are **atomic**: GitHub itself checks that the ref is still at the commit that was
   read (GraphQL `updateRefs` with `beforeOid`). A push by someone else in between makes the call fail with nothing
@@ -516,7 +523,8 @@ the workflow once (empty repo = run the schedule) with `MCP_GH_PAT`. Turn it off
 delete, so a big batch would otherwise outlast the Worker's ~110 s call limit), and the run list is paged by
 `total_count` (right after deletions GitHub returns short pages, which must not be read as the end of the list).
 
-## Reply budget (runner 0.9.0)
+<a id="reply-budget-runner-090"></a>
+## Reply budget
 
 Every tool reply is kept under a budget (repository variable `OUTPUT_MAX_CHARS`, default 100,000 characters) so one
 call cannot flood the chat (Claude Code warns at ~10k tokens and caps at 25k; claude.ai ~150k characters).
@@ -535,7 +543,8 @@ A bigger reply is **trimmed honestly, never silently**:
   file resources, and `tools/list`.
 - `server_info` shows the active budget and how many replies were trimmed (`output_budget`).
 
-### Auto-paging (runner 0.9.2)
+<a id="auto-paging-runner-092"></a>
+### Auto-paging
 
 Every official / hosted list tool that pages (by `page` + `perPage`, or by an `after` cursor) gets extra
 arguments: **`all_pages: true`** fetches the following pages in the same call, **`max_items`** caps it (default 200,
@@ -550,7 +559,8 @@ max 1000). One call instead of many, never unbounded, never silently incomplete:
 - `all_pages` / `max_items` / `page_offset` are removed before the call reaches GitHub's server. `server_info.auto_paging` shows
   usage. Our own `list_files` pages with `offset` / `next_offset` instead.
 
-### Fewer fields per item (runner 0.9.3)
+<a id="fewer-fields-per-item-runner-093"></a>
+### Fewer fields per item
 
 `list_files` and `grep_repo` take **`fields`**: only those keys are kept in every item (`path` is always kept), the
 rest of the reply (counts, paging) is unchanged. An array or a comma string (`"size,mime"`); unknown names are
@@ -564,7 +574,8 @@ refused before anything is read, with the allowed list.
 Example: `list_files` with `fields: ["path"]` fits several times more entries into one reply (more than 3x in the tests). Official GitHub tools that
 have their own `fields` (e.g. `list_commits`, `get_file_contents` for folders, `list_releases`) keep it.
 
-### Detail levels: `verbosity` (runner 0.9.4)
+<a id="detail-levels-verbosity-runner-094"></a>
+### Detail levels: `verbosity`
 
 GitHub API objects are mostly links and repeated sub-objects (one pull request carries two full repository objects
 with ~50 link keys each). Read-only official / hosted tools take **`verbosity`**:
@@ -581,7 +592,8 @@ tools (e.g. `get_commit`) already have their own `detail`. A bad value is refuse
 that does not pass `verbosity` - useful for clients whose tool list cannot be refreshed. `server_info.verbosity`
 shows the default and usage.
 
-## `github_api` - any GitHub REST or GraphQL call (runner 0.10.0)
+<a id="github_api---any-github-rest-or-graphql-call-runner-0100"></a>
+## `github_api` - any GitHub REST or GraphQL call
 
 For everything the other tools don't cover: releases, webhooks, deployments and environments, branch protection,
 branch merges / compare, Actions variables, collaborators, milestones, commit statuses, repository settings...
@@ -628,7 +640,8 @@ account-wide writes only to `/user/repos`, `/gists`, `/notifications`, `/markdow
 contents API, nor to `.github/workflows` unless the connection's *workflows* setting allows it; no `..`, empty or encoded separators in paths; GraphQL mutations only with the
 variable `API_GRAPHQL_WRITES=on`. Write calls accept `idempotency_key`. The reply budget applies.
 
-## Git sessions - real git on the server (runner 0.11.0)
+<a id="git-sessions---real-git-on-the-server-runner-0110"></a>
+## Git sessions - real git on the server
 
 For what the file tools can't do: executable files, annotated tags, real merges / rebases / cherry-picks / reverts,
 several commits in one push, Git LFS. A session is a private clone on the runner; only `git_push` changes GitHub.
@@ -687,7 +700,8 @@ write, `force_with_lease` is destructive; `git_branch_transfer` is a write (targ
 `git_push` (a push carries whole commits). Limits: `GIT_MAX_SESSIONS` (8; at the limit the refusal lists each open session's repository and when it expires - never its id), `GIT_SESSION_IDLE_MS` (900000),
 `GIT_SESSION_MAX_MB` (2000 per session), 100 s per command.
 
-## GitHub CLI — `gh_run` (runner 0.12.0, TODO-6 #94c)
+<a id="github-cli--gh_run-runner-0120-todo-6-94c"></a>
+## GitHub CLI — `gh_run`
 
 One allow-listed `gh` command per call, always against `owner`/`repo` (set as `GH_REPO`; `-R` / `--repo` / `--hostname` / `--web` are refused).
 
@@ -714,7 +728,7 @@ One allow-listed `gh` command per call, always against `owner`/`repo` (set as `G
 
 - Not available: `gh api` (use `github_api`), `auth`, `config`, `extension`, `alias`, downloads, clone / checkout (use git sessions).
 - Rules: argv only, no shell; short options stand alone (`-y -t "x"`, not `-yt`); no absolute / `~` / `../` paths, no URLs or `other/repo#N` targets (message text may contain URLs and literal mentions); org / user secrets and variables are refused.
-- Bodies, titles, release notes and positional text accept literal mentions like `@deepesh please look` and `a=@b`. The Worker and runner reject `@` references in fields and file inputs, including joined option values. For `workflow run`, use `-f name=value` or `--raw-field=name=value`; `-F` and `--field` are disabled even for literal values.
+- Bodies, titles, release notes and positional text accept literal mentions like `@octocat please look` and `a=@b`. The Worker and runner reject `@` references in fields and file inputs, including joined option values. For `workflow run`, use `-f name=value` or `--raw-field=name=value`; `-F` and `--field` are disabled even for literal values.
 - Never pass a runner path. File-input options (`--input`, `-i`, `--body-file`, `--notes-file`, `-F`, `*-file`) require `-` and nonempty `stdin_text` where supported, e.g. `args: ["issue","comment","3","--body-file","-"]` with `stdin_text: "Reviewed"`. Local templates, recovery files and interactive editors are refused. `secret set` takes the value directly from `stdin_text`.
 - Release assets must match explicit relative names in `files`; no wildcards. `repo view` and `repo sync` accept only the requested `owner/repo` as an explicit repository. This includes `--source OWNER/REPO`, `--source=OWNER/REPO` and `-s OWNER/REPO` on sync. `-R` and `--repo` remain disabled in all forms.
 - Output filters (`--jq`, `-q`, `--template`, `-t`) reject the whole words `env` and `$ENV`, not names like `environment`. A `-t` title is text, not a filter.
@@ -724,7 +738,8 @@ One allow-listed `gh` command per call, always against `owner`/`repo` (set as `G
 - Permissions: listed for every level; each call is judged by its sub-command (table above). Repo-limited connections: owner/repo must be listed. Branch-limited connections: gh writes are refused (they can't be tied to one branch).
 - Live test: workflow "dev: test - gh CLI" (`e2e-gh.yml`) on the sandbox repo.
 
-## Waiting for CI — `wait_for_checks` (runner 0.23.0)
+<a id="waiting-for-ci--wait_for_checks-runner-0230"></a>
+## Waiting for CI — `wait_for_checks`
 
 One call waits **on the server** until the checks of a commit, branch or pull request finish, so an agent doesn't
 have to call list tools again and again. It reads both kinds of checks: check runs (GitHub Actions and other apps) and
@@ -773,7 +788,8 @@ the older commit statuses.
 - Cost: about 2 GitHub API calls per look (more with over 100 check runs), plus 2 per failed job read.
 - Read-only. It isn't listed directly by default; call it through `github` (as above) or add it to `LISTED_TOOLS`.
 
-## Many pull requests in one call — `read_pull_requests` (runner 0.24.0)
+<a id="many-pull-requests-in-one-call--read_pull_requests-runner-0240"></a>
+## Many pull requests in one call — `read_pull_requests`
 
 Reads up to 30 pull requests of one repository in one call, instead of one `pull_request_read` per PR. Each item
 keeps only the facts an agent usually needs (GitHub's full PR object is about 25 KB, mostly repository copies).
@@ -800,7 +816,8 @@ keeps only the facts an agent usually needs (GitHub's full PR object is about 25
   `reviews_error`, `checks_error`); a 403 on one kind of check is a `checks.warnings` entry, as in `wait_for_checks`.
 - Reads at most 5 PRs at a time. Read-only; reach it through `github` or add it to `LISTED_TOOLS`.
 
-## What is this repository? — `repo_overview` (runner 0.25.0)
+<a id="what-is-this-repository--repo_overview-runner-0250"></a>
+## What is this repository? — `repo_overview`
 
 One call gives an agent the picture of a repository before it starts opening files.
 
@@ -824,7 +841,8 @@ One call gives an agent the picture of a repository before it starts opening fil
 - About 7 GitHub API calls, run in parallel. Only a missing repository fails the whole call. Read-only; reach it
   through `github` or add it to `LISTED_TOOLS`.
 
-## Release assets — `upload_release_asset` (runner 0.27.0)
+<a id="release-assets--upload_release_asset-runner-0270"></a>
+## Release assets — `upload_release_asset`
 
 Create, edit and publish the release itself with `github_api` (`POST /repos/OWNER/REPO/releases`, `PATCH .../releases/ID`).
 What `github_api` can't do is the **asset upload**: GitHub takes the raw file bytes at `uploads.github.com`. This tool
@@ -848,11 +866,13 @@ does that part.
   draft, prerelease, url), and `replaced` when an old asset was deleted.
 - Token: a fine-grained token needs **Contents: write** on the repository.
 
-## Profile snapshots — versioned permissions (Worker 0.7.1, TODO-6 #91)
+<a id="profile-snapshots--versioned-permissions-worker-071-todo-6-91"></a>
+## Profile snapshots — versioned permissions
 
 Every admin-page save / reset (connections, presets, token page, connect-App approve / revoke), `PROFILES_CONFIG` import and real settings change starts the workflow **"ops: profiles snapshot"** (`profiles-snapshot.yml`). It reads the state back from the Worker (`/admin/control {action:"export_profiles"}`, runner key) and commits `profiles/profiles.json` (connections + your presets), `profiles/settings.json`, `profiles/tokens.json` (token page: token names, accounts, preferences, expiry, the repository rules text as typed, internal-token choice - never a token, sealed copy or hint) and `profiles/connect.json` (approved connect-App installations: id, account, time) to the PRIVATE repo named by `CONFIG_REPO`, only when they changed: the git history of that repo is the version history. Nothing is printed in the public run and the dispatch carries no data. Many saves in a row collapse into one pending run; a refused dispatch is retried by the Worker's 5-minute cron (gives up after a day). Turn off with `PROFILE_SNAPSHOTS = "off"` under `[vars]` in `worker/wrangler.toml` (redeploy). Restore an old version (since 2026-12-11): admin page section **Backups (private config repo)** - restore the latest snapshot, a **named save** (Save as ... writes `profiles/saves/<name>/` in the config repo; up to 50) or any of the last 30 snapshot versions, choosing the parts (connections + presets, settings, token page, connect-App approvals). The workflow **"ops: profiles backups"** (`profiles-backups.yml`, `scripts/profiles-backups.sh`) reads the backup and sends it to the Worker (`/admin/control restore_state`, runner key): each restored connection keeps an undo entry, connections not in the backup stay, settings are also written to their repo variables, approvals are replaced; tokens themselves are never backed up (a missing token name is reported - paste it again, then restore once more). The old route (copy `connections` into `PROFILES_CONFIG` and redeploy) still works. Not in any snapshot, by design: tokens, the admin password, OAuth sign-ins.
 
-## Prefix listing — one `github` tool (Worker 0.7.0, TODO-6 #102) — THE DEFAULT
+<a id="prefix-listing--one-github-tool-worker-070-todo-6-102--the-default"></a>
+## Prefix listing — one `github` tool — THE DEFAULT
 
 Owner ruling 2026-12-02: tools that only duplicate a generic channel are not listed. `tools/list` shows:
 
@@ -870,13 +890,14 @@ Owner ruling 2026-12-02: tools that only duplicate a generic channel are not lis
 
 The Worker unwraps `github` into a normal call of the inner tool **before** permissions, rate limits, the audit log, routing (#95, the runner layout below) and forwarding: rules and results are exactly the inner tool's, and the audit log records the inner tool. Its description lists every reachable tool name. Nothing is removed: every tool is still callable by its own name, and `github_call` / `github_tools` keep working as aliases for older clients.
 
-**Extra tools listed directly (`LISTED_TOOLS`, Worker 0.7.2):** by default the prefix listing also shows `delete_repository`, `update_repository`, `issue_dependencies`, `sub_issues`, `actions_cleanup`, `read_file_padded` as their own tools, so a client can ask for confirmation per tool. Value: `""` / unset = those six, `none` = none (only the 17 core tools + `github`), or a comma list of any tool names (official ones too, e.g. `get_job_logs`; up to 40). Live value on 2026-12-12: `actions_cleanup,read_file_padded,search,fetch`. Unlisted tools stay reachable through `github`. Applies to every connection; ignored in compact / full mode.
+**Extra tools listed directly (`LISTED_TOOLS`, Worker 0.7.2):** by default the prefix listing also shows `delete_repository`, `update_repository`, `issue_dependencies`, `sub_issues`, `actions_cleanup`, `read_file_padded` as their own tools, so a client can ask for confirmation per tool. Value: `""` / unset = those six, `none` = none (only the 17 core tools + `github`), or a comma list of any tool names (official ones too, e.g. `get_job_logs`; up to 40). Unlisted tools stay reachable through `github`. Applies to every connection; ignored in compact / full mode.
 - **Admin page:** section "Tools listed directly" (ticks + other names, Save / Default / None). It applies at once AND writes the repo variable `LISTED_TOOLS` (deletes it for the default), so later settings runs keep it.
 - **An LLM (or you) via the MCP:** `github {gh: {owner: "<you>", repo: "github-mcp", args: ["variable", "set", "LISTED_TOOLS", "--body", "none"]}}` (or `["variable", "delete", "LISTED_TOOLS"]` for the default), then run the workflow `worker-settings.yml` (`github {tool: "actions_run_trigger", arguments: {method: "run_workflow", owner: "<you>", repo: "github-mcp", workflow_id: "worker-settings.yml", ref: "main"}}`). Clients re-read the list on their next refresh.
 
 Modes (`TOOL_LISTING` variable / setting, or the per-connection `listing` column on the admin page, which wins): `prefix` (default, also when empty) · `compact` (the #93 layout below) · `full` (every tool listed).
 
-## Compact tool listing — `github_tools` / `github_call` (Worker 0.5.8, TODO-6 #93)
+<a id="compact-tool-listing--github_tools--github_call-worker-058-todo-6-93"></a>
+## Compact tool listing — `github_tools` / `github_call`
 
 Some clients accept only so many tools (Copilot Studio: 128; this server has ~146, counted 2026-12) and every listed tool costs context. In **compact** mode `tools/list` shows a core set (at most 40) plus two dispatchers; nothing is removed:
 
@@ -887,7 +908,8 @@ Some clients accept only so many tools (Copilot Studio: 128; this server has ~14
 
 **Choosing the mode:** per connection on the admin page (column "listing": default / full / compact — wins), else the repository variable `TOOL_LISTING` = `prefix` (default since Worker 0.7.0), `compact` or `full`, applied by the workflow "ops: apply Worker settings" (no redeploy). A settings update that does not mention `TOOL_LISTING` (e.g. an older deploy) keeps the current value.
 
-## Runner layout — one or two GitHub Actions runners (Worker 0.6.0 / runner 0.13.0, TODO-6 #95)
+<a id="runner-layout--one-or-two-github-actions-runners-worker-060--runner-0130-todo-6-95"></a>
+## Runner layout — one or two GitHub Actions runners
 
 Repository variable **`RUNNER_LAYOUT`** (runtime setting, applied by the workflow "ops: apply Worker settings", no redeploy):
 

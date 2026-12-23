@@ -1,10 +1,5 @@
 # Local mode: run the server on your own computer
 
-### Runner request size
-
-The runner aggregator reads `MCP_MAX_BODY_MB` at startup. Its automatic POST `/mcp` limit is `max(8 MiB, Worker limit + 1 MiB)` (8 MiB without configuration); `off` disables the automatic limit. A valid `RUNNER_MCP_MAX_BYTES` environment value (1–67,108,864 bytes) overrides automatic sizing. Restart after changes. A separate local HTTP front end can impose its own limit. For example, two 4 MiB files encoded together as base64 exceed 8 MiB: use separate calls, upload chunks, or raise both limits.
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: running the server on your own computer over stdio, with client set-up and settings.
 
 Local mode runs the same tools as the hosted runner, on your own Windows, macOS or Linux machine. It talks to your
@@ -105,6 +100,10 @@ apart, never the key and not a guaranteed unique identifier.
 starts and kept until it stops (48 random bits, generated independently per process); it tells one start from the next and says nothing
 about your computer, you or your token. (On GitHub Actions it is the run id with `"kind": "actions"`.) `mode`
 (`"local"`), `run_id` (`null` here) and the audit lines' `conn` are unchanged; audit lines do not carry `boot`.
+
+### Runner request size
+
+The runner aggregator reads `MCP_MAX_BODY_MB` at startup. Its automatic POST `/mcp` limit is `max(8 MiB, Worker limit + 1 MiB)` (8 MiB without configuration); `off` disables the automatic limit. A valid `RUNNER_MCP_MAX_BYTES` environment value (1–67,108,864 bytes) overrides automatic sizing. Restart after changes. A separate local HTTP front end can impose its own limit. For example, two 4 MiB files encoded together as base64 exceed 8 MiB: use separate calls, upload chunks, or raise both limits.
 
 ### Console tail (off by default)
 

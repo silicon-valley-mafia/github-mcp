@@ -1,7 +1,5 @@
 # Linux: Ubuntu, Debian and derivatives (x64 and ARM64)
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: install, connect and keep running the server on Ubuntu / Debian. All systems: [README.md](README.md).
 
 ## 1. Install

@@ -1,17 +1,5 @@
 # Hosting it yourself (HTTP mode)
 
-### Official backend health and shutdown
-
-The Actions runner checks the official binary PID separately from Node. Every 20 seconds a local `tools/list` probe has a 5-second timeout. `/status` exposes `official_health` with `degraded`, `failures`, `probes` and `restart_requests`. A dead PID or 3 consecutive failed probes triggers independent binary recovery with the last working feature flags, up to 5 restarts per run. Recovery refreshes local discovery without re-registering, replaying calls, or polling the Worker. A confirmed registration recovery clears the dropped flag. Exhausting 5 restarts emits a GitHub Actions error annotation and a job summary before the failed exit. During incomplete discovery the startup script retries only the local list after 1, 2 and 4 seconds; if still degraded it omits the catalog from registration rather than replacing the last complete Worker snapshot.
-
-
-Background URL jobs contribute to `in_flight` until cleanup. Handover uses the existing 30-second grace and 24 drain checks spaced 5 seconds apart. The final signal drain shares `AUDIT_SHUTDOWN_MS` (default 20,000 ms); cancellation can impose a shorter external deadline. Inspect the destination for any unresolved saves.
-### Runner registration limits
-
-`POST /runner/register` authenticates the runner key first. Quick Tunnel and VPC registrations require a JSON object measured on the incoming stream. The Worker environment variable `RUNNER_REGISTER_MAX_BYTES` defaults to 4,194,304 bytes (4 MiB). Set 1–16,777,216 bytes; invalid values use the default. Keep at least twice the measured schema payload available. `run_id` is required: send 1–20 decimal digits as a string; nonnegative safe JSON integers are also accepted. If supplied, `tools` must be an array of at most 512 objects with unique names matching `[A-Za-z0-9_.-]{1,128}`. Oversize bodies return HTTP 413; malformed registrations return HTTP 400 before route testing or state changes. For a Quick Tunnel only, `run.sh` can also send the literal `local` when outside Actions. VPC always requires a numeric ID. Registration is independent of `MCP_MAX_BODY_MB`.
-
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: running the server on your own machine or container over HTTP, without Cloudflare or GitHub
 Actions.
 
@@ -197,6 +185,18 @@ Soft thresholds report `archive_due` and are capped at the hard settings. There 
 **Archive quota (optional, SQLite only).** With `PC_INBOX_ARCHIVE` unset, no archive alarm or GitHub traffic is added. No KV, cron or new binding is needed. Each alarm handles one page of at most 128 records and 256 KiB before adding stream IDs. It produces at most 2 parts and 1 manifest. Per target: up to 2 App calls, 1 privacy check and 3 files × 3 calls (lookup, create, read-back). Three App targets use at most 36 subrequests; a guard refuses a 41st. No redirects. Further pages run on later alarms. Alarm scheduling, verification, deletes and retries consume shared Free quotas; this is not an account-wide reservation or a CPU benchmark.
 
 Bodies are limited to 2,048 bytes. Pages hold at most 128 records and 256 KiB. Waking reads metadata and the two sequence endpoints, not all queued bodies. Workers Free quotas are shared across objects. The local PC probe restarts workerd on the same state directory and checks persistence, retry, release and SQL cursor reads with 1,000 waiting records.
+## Hosted runner operations
+
+### Official backend health and shutdown
+
+The Actions runner checks the official binary PID separately from Node. Every 20 seconds a local `tools/list` probe has a 5-second timeout. `/status` exposes `official_health` with `degraded`, `failures`, `probes` and `restart_requests`. A dead PID or 3 consecutive failed probes triggers independent binary recovery with the last working feature flags, up to 5 restarts per run. Recovery refreshes local discovery without re-registering, replaying calls, or polling the Worker. A confirmed registration recovery clears the dropped flag. Exhausting 5 restarts emits a GitHub Actions error annotation and a job summary before the failed exit. During incomplete discovery the startup script retries only the local list after 1, 2 and 4 seconds; if still degraded it omits the catalog from registration rather than replacing the last complete Worker snapshot.
+
+
+Background URL jobs contribute to `in_flight` until cleanup. Handover uses the existing 30-second grace and 24 drain checks spaced 5 seconds apart. The final signal drain shares `AUDIT_SHUTDOWN_MS` (default 20,000 ms); cancellation can impose a shorter external deadline. Inspect the destination for any unresolved saves.
+### Runner registration limits
+
+`POST /runner/register` authenticates the runner key first. Quick Tunnel and VPC registrations require a JSON object measured on the incoming stream. The Worker environment variable `RUNNER_REGISTER_MAX_BYTES` defaults to 4,194,304 bytes (4 MiB). Set 1–16,777,216 bytes; invalid values use the default. Keep at least twice the measured schema payload available. `run_id` is required: send 1–20 decimal digits as a string; nonnegative safe JSON integers are also accepted. If supplied, `tools` must be an array of at most 512 objects with unique names matching `[A-Za-z0-9_.-]{1,128}`. Oversize bodies return HTTP 413; malformed registrations return HTTP 400 before route testing or state changes. For a Quick Tunnel only, `run.sh` can also send the literal `local` when outside Actions. VPC always requires a numeric ID. Registration is independent of `MCP_MAX_BODY_MB`.
+
 ## Hosted storage rollover
 
 ### Opt-in hosted proof
@@ -221,16 +221,7 @@ GitHub variables are separate writes. The Worker retains the previous view throu
 
 For manual E2E checks, use [hybrid lanes and request budgets](CI.md#e2e-lanes-and-worker-request-budgets) to move eligible reads to the serving runner after [one-time provisioning](CI.md#one-time-provisioning-after-merge). Writes and deletes always use the Worker. Select `worker` for full-path checks. Scheduled smoke, OAuth, protocol and layout remain Worker-only. Missing tunnel access falls back to Worker requests, not skipped tests. Check the run summary for actual spend, including discovery and the audit receipt. `E2E_WORKER_BUDGET` is a post-run assertion, not a daily quota or a stop switch.
 
-Account-wide, **00:00 UTC** reset. Admin → Usage → **Cloudflare daily quota** shows used / limit, percentage and projected end of day (ceiling of usage × 86,400 / elapsed UTC seconds at sample time). These are adaptive analytics estimates, not a billing ledger. The existing Status alerts show 50% and 80% levels by default (table below) based on measured use, not projection. The sampler logs threshold crossings. No new alert transport.
-
-| Resource | Free per UTC day | 50% | 80% |
-|---|---:|---:|---:|
-| Worker requests | 100,000 | 50,000 | 80,000 |
-| KV reads | 100,000 | 50,000 | 80,000 |
-| KV writes, deletes and lists, each separately | 1,000 | 500 | 800 |
-| Durable Object requests | 100,000 | 50,000 | 80,000 |
-| Durable Object SQLite rows read | 5,000,000 | 2,500,000 | 4,000,000 |
-| Durable Object SQLite rows written | 100,000 | 50,000 | 80,000 |
+See [Costs and limits](COSTS.md#cloudflare-free) for the account-wide UTC budgets, reset time and alert levels.
 
 ### Enable measurement
 

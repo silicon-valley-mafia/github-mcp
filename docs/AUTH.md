@@ -1,8 +1,5 @@
 # Authentication
 
-**Authorization page limits.** GET `/oauth/authorize` allows 60 requests for unapproved clients per caller address (IPv6 /64) in a rolling 10 minutes, then returns 429. This light in-memory guard holds 2,048 address windows per guard instance; eviction or restart resets a window. Known approved URL and registered clients bypass this check without consuming slots. The guard keeps the latest 100 approved client digests for 30 days, including grant seeding and successful refresh. Metadata fetch and password limits remain independent. Basic credentials must contain a colon between client ID and secret; otherwise token and revoke return 401.
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: how clients prove who they are (API key header or OAuth sign-in), which secrets exist, and
 which part uses which key. Names and formats only. No secret values are ever stored in this repository.
 
@@ -28,16 +25,16 @@ Why this mode:
 Not used: API key in the query string (ends up in URLs and logs), no auth (the URL is public). Apps that can only sign
 in with OAuth use the Worker's own sign-in below.
 
-## Chat apps: OAuth sign-in (`OAUTH=on`, TODO-6 #76 A1)
+<a id="chat-apps-oauth-sign-in-oauthon-todo-6-76-a1"></a>
+## Chat apps: OAuth sign-in
 
 Claude (claude.ai, Desktop, phone; Free plan included), ChatGPT, the Gemini app, grok.com and Perplexity can only add a
 remote MCP server through a **sign-in button**; they have no field for the header above. With the repository variable
-**`OAUTH=on`** the Worker is its own small OAuth 2.1 server for `/mcp`. (TODO-6 #76 A1 in the heading = the backlog
-item that added this sign-in; the heading keeps the tag because other pages link to it.) The header keeps working exactly as before.
+**`OAUTH=on`** the Worker is its own small OAuth 2.1 server for `/mcp`. The header keeps working exactly as before.
 
 **Switch on / off:** set the variable `OAUTH` to `on` (or delete it / set `off`), then run the workflow
 "ops: apply Worker settings". No redeploy. `/health` (with the runner key) shows `configured.oauth`.
-Off = every OAuth address answers 404 and existing sign-ins stop working at once.
+Off = every OAuth address answers 404 and existing sign-ins are refused when the handling Worker sees the updated setting. See [containment timing](INCIDENT.md#minute-12-contain).
 
 **Connecting an app:** give the app the server address `https://<worker>/mcp`. The app finds everything else itself:
 
@@ -69,6 +66,8 @@ substituting an unrestricted read-only profile. The rollback switch still works 
 **Ending a sign-in:** disable the connection in Admin or disconnect it in the app (`/oauth/revoke`).
 The revoking Worker invalidates its local grant entry. After revocation, disconnect or refresh-token reuse detection, another Worker may accept an existing access token for up to **5 seconds** plus KV propagation time. Revocation is not instantaneous across locations.
 When a grant read fails the Worker refuses access and does not renew a stale positive cache entry.
+
+**Authorization page limits.** GET `/oauth/authorize` allows 60 requests for unapproved clients per caller address (IPv6 /64) in a rolling 10 minutes, then returns 429. This light in-memory guard holds 2,048 address windows per guard instance; eviction or restart resets a window. Known approved URL and registered clients bypass this check without consuming slots. The guard keeps the latest 100 approved client digests for 30 days, including grant seeding and successful refresh. Metadata fetch and password limits remain independent. Basic credentials must contain a colon between client ID and secret; otherwise token and revoke return 401.
 
 ### URL client IDs
 

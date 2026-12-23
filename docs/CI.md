@@ -60,7 +60,7 @@ Separately, 144 cold storage reads cost 144 instead of 288 requests and skip 144
 ### One-time provisioning after merge
 
 1. On `main`, run `gh workflow run e2e-tunnel-key.yml --ref main` in the repository. This uses the existing App signer (`GH_APP_ID`, `GH_APP_PRIVATE_KEY`, optional `GH_APP_INSTALLATION_ID`). The installation must have repository **Secrets: write**. The workflow requests that permission for this repo only, checks for an existing secret, and otherwise generates 32 random bytes. It does not deploy.
-2. If the App lacks permission, a repository administrator can instead create the missing secret directly: `openssl rand -hex 32 | gh secret set E2E_TUNNEL_KEY --repo silicon-valley-mafia/github-mcp`. Do not run that command over an existing secret.
+2. If the App lacks permission, a repository administrator can instead create the missing secret directly: `openssl rand -hex 32 | gh secret set E2E_TUNNEL_KEY --repo '<owner>/<repo>'`. Do not run that command over an existing secret.
 3. After provisioning succeeds, run `gh workflow run deploy.yml --ref main` and wait for secret sync. Let a fresh runner start from `main` before testing. No manual copying of the value is required. Until both ends are configured, use the Worker fallback.
 
 ## Baseline — 2026-12-21 UTC, through 20:55:03
