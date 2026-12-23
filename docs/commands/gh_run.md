@@ -20,7 +20,7 @@ Run one supported GitHub CLI command for owner/repo using args, not a shell or -
 |---|---|---|---|
 | `owner` | string | **yes** |  |
 | `repo` | string | **yes** |  |
-| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"] |
+| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"]. No org/user secrets or URLs. Allowed: release (list/view/create/upload/edit/delete/delete-asset); secret (list/set/delete); variable (list/get/set/delete); workflow (list/view/enable/disable/run); run (list/view/rerun/cancel/delete); cache (list/delete); label (list/create/edit/delete); ruleset (list/view/check); repo (view/sync); pr (list/view/checks/diff/status/comment/edit/ready/close/reopen/review/merge); issue (list/view/status/create/comment/edit/close/reopen/pin/unpin/lock/unlock/delete) |
 | `stdin_text` | string |  | Text given to the command on standard input (secret values for "secret set"; never echoed back) |
 | `files` | array of object |  | Release assets staged in the empty work folder; use exact relative names |
 

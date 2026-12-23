@@ -12,7 +12,7 @@
 
 ## What it does
 
-Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local; not a commit.
+Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local, not a commit: lost on shutdown (15 min idle by default); unused uploads expire after 60 min by default (UPLOAD_IDLE_MS).
 
 ## Arguments
 

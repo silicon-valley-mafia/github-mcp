@@ -336,7 +336,7 @@ Run one supported GitHub CLI command for owner/repo using args, not a shell or -
 |---|---|---|---|
 | `owner` | string | **yes** |  |
 | `repo` | string | **yes** |  |
-| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"] |
+| `args` | array of string | **yes** | gh arguments without the leading "gh", e.g. ["release","list","--limit","5"]. No org/user secrets or URLs. Allowed: release (list/view/create/upload/edit/delete/delete-asset); secret (list/set/delete); variable (list/get/set/delete); workflow (list/view/enable/disable/run); run (list/view/rerun/cancel/delete); cache (list/delete); label (list/create/edit/delete); ruleset (list/view/check); repo (view/sync); pr (list/view/checks/diff/status/comment/edit/ready/close/reopen/review/merge); issue (list/view/status/create/comment/edit/close/reopen/pin/unpin/lock/unlock/delete) |
 | `stdin_text` | string |  | Text given to the command on standard input (secret values for "secret set"; never echoed back) |
 | `files` | array of object |  | Release assets staged in the empty work folder; use exact relative names |
 
@@ -437,7 +437,7 @@ Call GitHub REST by method and path (not URL), or GraphQL by document and variab
 
 | argument | type | required | meaning |
 |---|---|---|---|
-| `method` | "GET" \| "HEAD" \| "POST" \| "PUT" \| "PATCH" \| "DELETE" |  | HTTP method (default GET) |
+| `method` | "GET" \| "HEAD" \| "POST" \| "PUT" \| "PATCH" \| "DELETE" |  | GET (default)/HEAD: read; POST/PUT/PATCH: write; DELETE, repository transfers and PR merges: destructive. Repo/org paths require an allowed owner, even for reads. |
 | `path` | string |  | REST path starting with /, e.g. /repos/OWNER/REPO/releases |
 | `query` | object |  | Query parameters (string / number / boolean values), e.g. {"per_page": 100, "state": "open"} |
 | `body` | object |  | JSON request body for POST / PUT / PATCH / DELETE |
@@ -797,7 +797,7 @@ Same as github_api PATCH /repos/{owner}/{repo} (+ PUT .../topics); prefer that. 
 - **How to call:** listed directly (core)
 - **Permission class:** write
 
-Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local; not a commit.
+Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local, not a commit: lost on shutdown (15 min idle by default); unused uploads expire after 60 min by default (UPLOAD_IDLE_MS).
 
 | argument | type | required | meaning |
 |---|---|---|---|

@@ -114,12 +114,6 @@ export const GITHUB_CALL_TOOL = {
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 };
 
-// Only advertise examples from the filtered catalogue. Discovery still searches every visible tool.
-function examples(names) {
-  const preferred = ['get_file_contents','get_commit','get_job_logs','list_issues','create_pull_request','delete_repository','github_api','gh_run'];
-  const sample = [...new Set([...preferred.filter(n=>names.includes(n)), ...names])].slice(0,8);
-  return sample.join(', ') + (names.length>sample.length ? ', …' : '');
-}
 const DISPATCHERS = new Set([GITHUB_TOOL.name, GITHUB_TOOLS_TOOL.name, GITHUB_CALL_TOOL.name]);
 
 export function listingMode(env = {}, profile = null) {
@@ -141,7 +135,7 @@ export function compactList(visible, core = DEFAULT_CORE) {
     const rest = visible.filter(t=>!shown.has(t) && !DISPATCHERS.has(t.name)).map(t=>t.name);
     out.push(GITHUB_TOOLS_TOOL, {
       ...GITHUB_CALL_TOOL,
-      description: `${GITHUB_CALL_TOOL.description} Not listed (${rest.length}): ${examples(rest)}.`,
+      description: `${GITHUB_CALL_TOOL.description} Not listed (${rest.length}): ${rest.join(", ")}.`,
     });
   }
   return out;
@@ -153,7 +147,7 @@ export function prefixList(visible, core = PREFIX_CORE) {
   const hidden = visible.filter((t) => !want.has(t.name) && !DISPATCHERS.has(t.name));
   if (!hidden.length) return listed;
   const rest = hidden.map((t) => t.name);
-  return [...listed, { ...GITHUB_TOOL, description: `${GITHUB_TOOL.description} Reachable tools (${rest.length}): ${examples(rest)}.` }];
+  return [...listed, { ...GITHUB_TOOL, description: `${GITHUB_TOOL.description} Reachable tools (${rest.length}): ${rest.join(", ")}.` }];
 }
 
 export function listFor(mode, visible, env = {}) {

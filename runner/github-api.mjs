@@ -37,7 +37,7 @@ export const GITHUB_API_TOOL = {
   inputSchema: {
     type: "object",
     properties: {
-      method: { type: "string", enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], description: "HTTP method (default GET)" },
+      method: { type: "string", enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], description: "GET (default)/HEAD: read; POST/PUT/PATCH: write; DELETE, repository transfers and PR merges: destructive. Repo/org paths require an allowed owner, even for reads." },
       path: { type: "string", description: "REST path starting with /, e.g. /repos/OWNER/REPO/releases" },
       query: { type: "object", description: "Query parameters (string / number / boolean values), e.g. {\"per_page\": 100, \"state\": \"open\"}" },
       body: { type: "object", description: "JSON request body for POST / PUT / PATCH / DELETE" },

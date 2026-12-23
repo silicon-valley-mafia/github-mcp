@@ -16,7 +16,7 @@ const KEY_RE = /^[\x21-\x7e]{1,200}$/; // printable ASCII, no spaces
 
 export const ARG_SCHEMA = {
   type: "string",
-  description: "Optional unique write key (1–200 printable ASCII characters, no spaces). Repeat only with identical arguments and identity. Verify the destination after a lost reply; replay is time-limited.",
+  description: "Optional unique write key (1–200 printable ASCII characters, no spaces). Repeat only with identical arguments and identity. Verify the destination after a lost reply; replay is time-limited, process-local on the runner; hosted keyed writes have a 3-minute claim and 15-minute success receipt.",
 };
 
 // Canonical JSON (sorted keys) so the same arguments always hash the same.

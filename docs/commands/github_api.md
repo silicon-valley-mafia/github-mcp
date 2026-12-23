@@ -18,7 +18,7 @@ Call GitHub REST by method and path (not URL), or GraphQL by document and variab
 
 | argument | type | required | meaning |
 |---|---|---|---|
-| `method` | "GET" \| "HEAD" \| "POST" \| "PUT" \| "PATCH" \| "DELETE" |  | HTTP method (default GET) |
+| `method` | "GET" \| "HEAD" \| "POST" \| "PUT" \| "PATCH" \| "DELETE" |  | GET (default)/HEAD: read; POST/PUT/PATCH: write; DELETE, repository transfers and PR merges: destructive. Repo/org paths require an allowed owner, even for reads. |
 | `path` | string |  | REST path starting with /, e.g. /repos/OWNER/REPO/releases |
 | `query` | object |  | Query parameters (string / number / boolean values), e.g. {"per_page": 100, "state": "open"} |
 | `body` | object |  | JSON request body for POST / PUT / PATCH / DELETE |

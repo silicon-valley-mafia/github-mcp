@@ -26,7 +26,7 @@ export const GH_RUN_TOOL = {
     type: "object",
     properties: {
       owner: { type: "string" }, repo: { type: "string" },
-      args: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 60, description: "gh arguments without the leading \"gh\", e.g. [\"release\",\"list\",\"--limit\",\"5\"]" },
+      args: { type: "array", items: { type: "string" }, minItems: 2, maxItems: 60, description: "gh arguments without the leading \"gh\", e.g. [\"release\",\"list\",\"--limit\",\"5\"]. No org/user secrets or URLs. Allowed: " + Object.entries(GH_COMMANDS).map(([group, commands]) => `${group} (${Object.keys(commands).join("/")})`).join("; ") },
       stdin_text: { type: "string", description: "Text given to the command on standard input (secret values for \"secret set\"; never echoed back)" },
       files: { type: "array", maxItems: 50, description: "Release assets staged in the empty work folder; use exact relative names",
         items: { type: "object", properties: { name: { type: "string" }, text: { type: "string" }, content_base64: { type: "string" } }, required: ["name"], additionalProperties: false } },

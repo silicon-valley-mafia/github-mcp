@@ -854,7 +854,7 @@ export const CUSTOM_TOOLS = [
   },
   {
     name: "upload_chunk",
-    description: "Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local; not a commit.",
+    description: "Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local, not a commit: lost on shutdown (15 min idle by default); unused uploads expire after 60 min by default (UPLOAD_IDLE_MS).",
     inputSchema: S({
       upload_id: str("Leave empty for the first piece"), seq: num("Piece number, starting at 0"),
       data_base64: str("This piece as base64"), chunk_sha256: str("Optional SHA-256 (hex) of this piece's bytes"),

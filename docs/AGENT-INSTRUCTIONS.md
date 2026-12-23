@@ -73,6 +73,7 @@ SAFE WRITES
 
 BIG DATA
 - Keep filters and immutable refs. Follow the tool's own cursor, offset, next_call or _auto_paging.next.
+  For github_api, _auto_paging.next_page identifies the page; merge _auto_paging.next into query to retain partial-page offsets.
   For list_files use next_offset; narrow if github_tree_truncated. For download_folder use next_file_offset in files
   mode and next_offset in ZIP mode. Only use fields, verbosity or all_pages when the schema supports them.
 - Decode only base64 data, not UTF-8 text or padding. Gunzip compressed slices after decoding. Join in offset order
