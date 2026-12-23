@@ -509,10 +509,10 @@ export const profileNotice=Symbol('profile save notice');
 // A partition may leave the DO alive. The next profile read from an
 // isolate that observed it must revoke the old proof before comparison.
 export const recoveringGuards=new WeakSet();
-async function boundedGuard(promise) {
+async function boundedGuard(promise, ms = 1500) {
   let timer;
   try {return await Promise.race([promise,new Promise(resolve=>{
-    timer=setTimeout(()=>resolve(null),1500);
+    timer=setTimeout(()=>resolve(null),ms);
   })]);} finally {clearTimeout(timer);}
 }
 async function retireProfile(env) {
@@ -577,6 +577,23 @@ function failureStore(env) {
     delete: k => entries.delete(k),
   };
 }
+export class GuardUnavailable extends Error {}
+async function grantCall(env, body) {
+  const result = await call(env, body);
+  if (typeof result?.ok !== 'boolean') throw new GuardUnavailable();
+  return result;
+}
+
+// A fresh disable or rotation takes precedence over a stale KV passcode.
+export async function approvalAdmin(env) {
+  if (env.AUTH_GUARD) {
+    const d = await boundedGuard(call(env, { op: 'doc_get', name: 'admin' }));
+    if (d?.has) return d.gone ? null : JSON.parse(d.text);
+    if (d?.has !== false) return null;
+  }
+  return env.STATE.get('admin', 'json');
+}
+
 export const guard = {
   async check(env, kind, ip) {
     if (!env.AUTH_GUARD) return failCheck(failureStore(env),kind,ip);
@@ -588,9 +605,12 @@ export const guard = {
   },
   async fail(env, kind, ip) { return (await call(env, { op: "fail_add", kind, ip })) || failAdd(failureStore(env), kind, ip); },
   async clear(env, kind, ip) { if (!(await call(env, { op: "fail_clear", kind, ip }))) await failClear(failureStore(env), kind, ip); },
-  async claim(env, g, exp) { const r = await call(env, { op: "claim_code", g, exp }); return r ? !!r.ok : claimCode(kvStore(env), g, exp); },
-  async refresh(env, b) { return (await call(env, { op: "refresh", ...b })) || refreshKV(env, b); },
-  async revoke(env, b) { return (await call(env, { op: "revoke", ...b })) || revokeKV(env, b); },
+  async claim(env, g, exp) {
+    if (!env.AUTH_GUARD) return claimCode(kvStore(env), g, exp);
+    return (await grantCall(env, { op: 'claim_code', g, exp })).ok;
+  },
+  async refresh(env, b) { return env.AUTH_GUARD ? grantCall(env, { ...b, op: 'refresh' }) : refreshKV(env, b); },
+  async revoke(env, b) { return env.AUTH_GUARD ? grantCall(env, { ...b, op: 'revoke' }) : revokeKV(env, b); },
 };
 
 // ---- G9-G12 step 2: the state lock ----
@@ -607,7 +627,8 @@ function view(env, raw, locked) {
     get(t, p) {
       if (p === "get") return async (k, o) => {
         if (locked && DOC_KEYS.includes(k)) {
-          const d = await call(env, { op: "doc_get", name: k });
+          const read = call(env, { op: 'doc_get', name: k });
+          const d = env.__stopDeadline ? await boundedGuard(read, Math.max(0, env.__stopDeadline - Date.now())) : await read;
           if (d && d.has) return d.gone ? null : typed(d.text, o);
         }
         return t.get(k, o);
@@ -616,7 +637,9 @@ function view(env, raw, locked) {
         if (k==='profiles') return putProfiles(env,v,o);
         await t.put(k, v, o);
         if (DOC_KEYS.includes(k)) {
-          await call(env, { op: "doc_put", name: k, text: typeof v === "string" ? v : null });
+          const write = call(env, { op: 'doc_put', name: k, text: typeof v === 'string' ? v : null });
+          if (env.__stopDeadline) await boundedGuard(write, Math.max(0, env.__stopDeadline - Date.now()));
+          else await write;
         }
       };
       if (p === "delete") return async (k) => {
@@ -648,10 +671,19 @@ export function wrapState(env) {
 export async function withStateLock(env, fn) {
   if (!env || !env.STATE || !env.AUTH_GUARD || env.__stateLocked) return fn(env); // no object, or already held
   const raw = env.__rawState || env.STATE;
-  const got = await call(env, { op: "lock", name: "state" });
-  const token = got && got.token;
-  try { return await fn(derive(env, raw, true)); } // a timed-out wait runs anyway (as before step 2), reads still fresh
-  finally { if (token) await call(env, { op: "unlock", name: "state", token }); }
+  const stop = Number.isFinite(env.__stopDeadline);
+  const wait = stop ? Math.max(0, env.__stopDeadline - Date.now()) : LOCK_WAIT_MS;
+  const release = token => call(env, { op: 'unlock', name: 'state', token });
+  let token;
+  if (wait > 0) {
+    const pending = call(env, { op: 'lock', name: 'state', wait_ms: wait });
+    const got = await boundedGuard(pending, stop ? wait : wait + 1500);
+    token = got?.token;
+    if (!got) void pending.then(late => late?.token && release(late.token));
+  }
+  if (!token && env.__adminWrite && !stop) throw new GuardUnavailable();
+  try { return await fn(derive(env, raw, true)); }
+  finally { if (token) await boundedGuard(release(token)); }
 }
 // Phase 0b (gaAA01 review S3): a named lock OTHER than "state" (agent sign-ins never wait on it). Used to keep the
 // admin page's slow saves (GitHub variables, runner calls) in order with each other.
