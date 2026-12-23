@@ -2,7 +2,7 @@
 
 # `git_session_close`
 
-[All commands](README.md) · Git sessions (clone, run git, push)
+[All commands](README.md) · Git sessions (clone, run git, push) · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -24,7 +24,7 @@ Delete a git session's workspace (unpushed work is lost). owner / repo are optio
 
 ## Extra arguments added by this server
 
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 

@@ -2,7 +2,7 @@
 
 # `create_repository_ruleset`
 
-[All commands](README.md) · Repositories and settings
+[All commands](README.md) · Repositories and settings · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -33,12 +33,12 @@ Create a new ruleset at the repository, organization, or enterprise level
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
-Create repository ruleset. See "What it does". For calls this server can do better (exact bytes, files over 1 MiB, many files in one commit, appends, server-side edits) prefer the tools in [Files and content](README.md#files-and-content).
+Create repository ruleset. Check the required arguments above and the connection’s permission class.
 
 ## Example call
 
@@ -61,8 +61,8 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Limits and refusals
 
-- The connection's permissions decide first (read / write / destructive class, repositories, branches): a refused call changes nothing.
-- Unknown argument names are refused (strict arguments).
+- The connection's permissions decide first (read / write / destructive class, repositories, branches): a pre-dispatch refusal makes no change. Verify the destination after an ambiguous write.
+- Unknown argument names are refused under strict argument checking.
 
 ## Related
 

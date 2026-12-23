@@ -2,7 +2,7 @@
 
 # `push_files`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -27,12 +27,12 @@ Push multiple files to a GitHub repository in a single commit
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
-Push files to repository. See "What it does". For calls this server can do better (exact bytes, files over 1 MiB, many files in one commit, appends, server-side edits) prefer the tools in [Files and content](README.md#files-and-content).
+Commit complete text files with files[].content. For binary, deletion, a head precondition or preview/plan use [commit_files](commit_files.md) with files[].text for text.
 
 ## Example call
 
@@ -44,7 +44,12 @@ Push files to repository. See "What it does". For calls this server can do bette
     "owner": "your-name",
     "repo": "your-repo",
     "branch": "main",
-    "files": [],
+    "files": [
+      {
+        "path": "notes.txt",
+        "content": "Hello"
+      }
+    ],
     "message": "Describe the change"
   }
 }
@@ -56,8 +61,8 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Limits and refusals
 
-- The connection's permissions decide first (read / write / destructive class, repositories, branches): a refused call changes nothing.
-- Unknown argument names are refused (strict arguments).
+- The connection's permissions decide first (read / write / destructive class, repositories, branches): a pre-dispatch refusal makes no change. Verify the destination after an ambiguous write.
+- Unknown argument names are refused under strict argument checking.
 
 ## Related
 

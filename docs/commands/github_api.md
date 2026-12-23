@@ -2,7 +2,7 @@
 
 # `github_api`
 
-[All commands](README.md) · REST, GraphQL and gh CLI
+[All commands](README.md) · REST, GraphQL and gh CLI · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) with this server's token, for things no other tool covers: releases, webhooks, deployments/environments, branch protection, Actions variables, collaborators, milestones, commit statuses, compare, merges... Paths only (e.g. /repos/OWNER/REPO/releases), never full URLs. GET/HEAD and GraphQL queries are reads; POST/PUT/PATCH are writes; DELETE is destructive - this connection's permission level decides. /repos and /orgs paths must belong to an allowed owner. Use all_pages for long GET lists.
+Call GitHub REST by method and path (not URL), or GraphQL by document and variables. Prefer a named tool when available. GET auto-paging stops at 20 pages. Check the effect and verify any uncertain mutation before retrying.
 
 ## Arguments
 
@@ -44,9 +44,9 @@ See the argument's meaning above for what each one needs.
 ## Extra arguments added by this server
 
 - `all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
 - `max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 - `verbosity` - `full` (default) | `lean` (no API links; users -> login; repos -> full_name) | `minimal` (lean + long text cut)
 
 ## When to use

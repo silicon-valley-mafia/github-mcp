@@ -2,17 +2,17 @@
 
 # `patch_text`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
 | Source | this server - runner 0.59.0 |
 | How to call | listed directly (core) |
-| Permission class | write (with `dry_run: true`: read) (with `dry_run: true`: read) |
+| Permission class | write (with `dry_run: true`: read) |
 
 ## What it does
 
-Edit text files in place on the server; only the edits travel through you, not the file. Each edit has exactly ONE target (old, regex, after, before, between, lines or at_line) plus new. old / regex / after / before / between must match exactly once unless count or nth says otherwise. Line edits refer to the file BEFORE the call, may not overlap and run first (add expect so a stale line number fails); the others then run in order. Several files: files: [{path, edits}]. All edits of all files land in one commit or none. The reply shows where each edit landed (line numbers + context); a target not found names the closest line; an unknown edit field is refused. In an all-CRLF file, line breaks in edit texts are matched and written as CRLF unless the target holds a carriage return (then used exactly as given). dry_run:true writes nothing and shows what would change (diff per file) plus a plan token; the same call with plan:<token> then writes exactly that, or refuses if the branch moved (run dry_run again).
+Edit existing UTF-8 files in place by anchor or line. Send path + edits or files (50 edits/file, 20 files, 200 edits total). Guard lines with expect. Preview with dry_run:true; apply with plan and an idempotency_key. Verify uncertain writes first.
 
 ## Arguments
 
@@ -31,8 +31,8 @@ Edit text files in place on the server; only the edits travel through you, not t
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 

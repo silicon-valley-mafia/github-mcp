@@ -2,7 +2,7 @@
 
 # `get_file_blame`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -33,12 +33,12 @@ Get git blame information for a file, showing the commit that last modified each
 - `all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)
 - `keep_fields` - keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. `["number","title","user.login"]`; max 50
 - `max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 - `verbosity` - `full` (default) | `lean` (no API links; users -> login; repos -> full_name) | `minimal` (lean + long text cut)
 
 ## When to use
 
-Get file blame information. See "What it does". For calls this server can do better (exact bytes, files over 1 MiB, many files in one commit, appends, server-side edits) prefer the tools in [Files and content](README.md#files-and-content).
+Get file blame information. Check the required arguments above and the connection’s permission class.
 
 ## Example call
 
@@ -60,8 +60,8 @@ The official server's reply, unchanged except for the extra arguments above (e.g
 
 ## Limits and refusals
 
-- The connection's permissions decide first (read / write / destructive class, repositories, branches): a refused call changes nothing.
-- Unknown argument names are refused (strict arguments).
+- The connection's permissions decide first (read / write / destructive class, repositories, branches): a pre-dispatch refusal makes no change. Verify the destination after an ambiguous write.
+- Unknown argument names are refused under strict argument checking.
 
 ## Related
 

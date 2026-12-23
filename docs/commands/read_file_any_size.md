@@ -2,7 +2,7 @@
 
 # `read_file_any_size`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always returns size, SHA-256, git blob sha, type and whether the bytes match GitHub's blob sha. Content is inline only for small slices (max_inline_bytes, default 30000): text as text, binary as base64. Big files: offset/length slices, or lines ("120-160", "120-" = to the end; reply gives lines.total; numbered: true gives "N<tab>line" for patch_text lines edits). as="none": facts only (checksums). as="link" (or a slice too big to inline): a resource_link github://owner/repo/path?ref=&offset=&length= for resources/read (up to 200000 bytes per link), plus read_calls (max 8 pinned file or blob calls that return it inline) and read_calls_next_offset for clients without resources/read. as="image": PNG/JPEG/GIF/WebP up to 1 MiB (whole file) as an MCP image item for vision-capable clients (e.g. interactive-runner screenshots), plus the facts as text.
+Read exact bytes, checksums, numbered lines or an image by path (100 MiB file; 1 MiB image). UTF-8 text or base64. Inline: 30000 bytes by default, max 200000. Follow pinned read_calls and read_calls_next_offset for larger slices. Use read_file_padded only for bulk transfer.
 
 ## Arguments
 
@@ -31,11 +31,11 @@ Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). Always re
 
 ## Extra arguments added by this server
 
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
-Reading any file exactly: files over GitHub's 1 MiB contents-API limit (up to 100 MB), binary files, a few lines of a big file (`lines`), a checksum only (`as: "none"`), or a picture for a vision-capable client (`as: "image"`). Prefer it over `get_file_contents` whenever exact bytes or size matter.
+Reading any file exactly: files above 1 MiB (up to 100 MiB), binary files, a few lines of a big file (`lines`), a checksum only (`as: "none"`), or a picture for a vision-capable client (`as: "image"`). Prefer it over `get_file_contents` whenever exact bytes or size matter.
 
 ## Example call
 
@@ -57,11 +57,13 @@ Reading any file exactly: files over GitHub's 1 MiB contents-API limit (up to 10
 
 A slice bigger than `max_inline_bytes` (default 30000, max 200000) carries no content; it has a `content_note`, `read_calls` (the exact follow-up calls, max 8) and `resource_links` (a `github://` link MCP clients can read with resources/read).
 
+Follow pinned `read_calls`, continuing at `read_calls_next_offset` when present. For bytes request `as:"base64"`, decode each slice separately and verify the assembled file against the original SHA-256. Do not decode a `text` field.
+
 `as` values: `auto` (default: `text` if UTF-8, else `content_base64`), `text`, `base64`, `none` (facts only), `link` (facts + `resource_links` + `read_calls`, no content), `image` (an `image` field plus the picture as an MCP image content item).
 
 ## Limits and refusals
 
-- 100 MB per file; Git LFS files return the pointer file.
+- 100 MiB (104,857,600 bytes) per file; Git LFS files return the pointer file.
 - `as: "image"`: PNG / JPEG / GIF / WebP only (judged by the bytes, not the extension), whole file (no offset/length), at most 1 MiB; otherwise a `content_note` says why (a bigger image also gets `read_calls` for base64).
 - `lines` and `offset`/`length` can't be combined (`give lines or offset/length, not both`); `numbered` only with `lines`. `lines` start at 1; an end past the last line is cut to it; a start past it is refused (`lines start at 12 but the file has 10 line(s)`).
 - A missing repository, ref or path is named in the error instead of a bare 404.

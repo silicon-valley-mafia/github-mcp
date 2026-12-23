@@ -4,6 +4,8 @@
 
 Every command this MCP server exposes: **172** = 4 answered by the Worker, 44 of this server's runner (0.59.0) and 124 official GitHub MCP tools (snapshot 2026-12-10). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.
 
+[Choose a tool](../TOOL-CHOOSER.md) · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Preview and apply](../TOOL-CHOOSER.md#preview-and-apply)
+
 ## How to call a command
 
 Most clients see only a few tools directly (prefix listing). Everything else goes through `github`:
@@ -20,9 +22,9 @@ Find commands with `github` {"find": "words"}, get exact argument schemas with `
 - `all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)
 - `page_offset` - with `all_pages`: resume inside a large page using `_auto_paging.next`
 - `max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
 - `keep_fields` - keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. `["number","title","user.login"]`; max 50
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 - `dry_run` + `plan` (on `commit_files`, `patch_text`, `append_text`, `undo_commit`) - preview a write, then apply exactly that preview
 
 Unknown argument names are refused on every command, so a typo never runs silently.
@@ -54,12 +56,12 @@ Unknown argument names are refused on every command, so a typo never runs silent
 | command | what it does | class | source |
 |---|---|---|---|
 | [`fetch`](fetch.md) | Full text of one search result (read-only). | read | this server |
-| [`github`](github.md) | The one entry point for everything not listed here: every official GitHub MCP tool (issues, pull requests, actions, releases, search, security, projects, ...),  | that of the tool it runs (`find` / `schema`: read, metadata only) | Worker |
-| [`github_call`](github_call.md) | Run any tool of this server by name, including the ones not listed directly (find them and their arguments with github_tools). | that of the tool it runs (`find` / `schema`: read, metadata only) | Worker |
+| [`github`](github.md) | Find or run a tool not listed directly. | that of the tool it runs (`find` / `schema`: read, metadata only) | Worker |
+| [`github_call`](github_call.md) | Run a permitted tool by name in compact mode. | that of the tool it runs (`find` / `schema`: read, metadata only) | Worker |
 | [`github_support_docs_search`](github_support_docs_search.md) | Retrieve documentation relevant to answer GitHub product and support questions. | read | official |
-| [`github_tools`](github_tools.md) | Find tools of this server that are not listed directly (compact listing). | read (metadata from the cached tool list; nothing is read from GitHub) | Worker |
+| [`github_tools`](github_tools.md) | Discover permitted tools in compact mode. | read (metadata from the cached tool list; nothing is read from GitHub) | Worker |
 | [`search`](search.md) | Search GitHub (read-only) for repositories, issues, pull requests and code of this server's allowed owners. | read | this server |
-| [`server_info`](server_info.md) | Identify this MCP server: returns server = "custom-github-mcp", runner version, the commit it runs, when it started and its own tool names. | read | this server |
+| [`server_info`](server_info.md) | Identify the runner and inspect permitted diagnostics without calling GitHub. | read | this server |
 | [`ui_get`](ui_get.md) | Fetch UI data for MCP Apps (labels, assignees, milestones, issue types, branches, issue fields, reviewers). | read | official |
 | [`wake_runner`](wake_runner.md) | Start the runner ahead of time (it sleeps after 15 idle minutes and needs about 1 minute to start). | read | Worker |
 
@@ -201,29 +203,29 @@ Unknown argument names are refused on every command, so a typo never runs silent
 
 | command | what it does | class | source |
 |---|---|---|---|
-| [`append_text`](append_text.md) | Append text to the end of a file on the server side (the old content never passes through you). | write (with `dry_run: true`: read) | this server |
-| [`commit_files`](commit_files.md) | One atomic commit with many files (text, base64 binary, uploads, deletions). | write (with `dry_run: true`: read) | this server |
+| [`append_text`](append_text.md) | Append UTF-8 text or create a missing file. | write (with `dry_run: true`: read) | this server |
+| [`commit_files`](commit_files.md) | Commit up to 200 paths atomically: text, content_base64, upload_id or deletion. | write (with `dry_run: true`: read) | this server |
 | [`concat_parts`](concat_parts.md) | Join part files (e.g. | write | this server |
 | [`copy_path`](copy_path.md) | Copy, move or rename files on the server without sending their bytes: inside one repository the new paths re-use the existing blobs (any size, one commit); with | write | this server |
 | [`create_or_update_file`](create_or_update_file.md) | Create or update a single file in a GitHub repository. | write | official |
 | [`delete_file`](delete_file.md) | Delete a file from a GitHub repository | destructive | official |
 | [`delete_upload`](delete_upload.md) | Delete uploads made with upload_chunk from the runner (nothing on GitHub changes). | write | this server |
-| [`download_folder`](download_folder.md) | Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a | read (write with `save_to`) | this server |
+| [`download_folder`](download_folder.md) | Get a folder as ZIP slices or paged files (200 MiB, 20000 files). | read (write with `save_to`) | this server |
 | [`fetch_url`](fetch_url.md) | Download a file from an https link on the server (like curl) and save it to a repository, send it back to you, or both (mode: save (default) \| send \| save_and | write | this server |
 | [`get_file_blame`](get_file_blame.md) | Get git blame information for a file, showing the commit that last modified each line. | read | official |
 | [`get_file_contents`](get_file_contents.md) | Get the contents of a file or directory from a GitHub repository | read | official |
 | [`get_repository_tree`](get_repository_tree.md) | Get the tree structure (files and directories) of a GitHub repository at a specific ref or SHA | read | official |
-| [`grep_repo`](grep_repo.md) | Search the text of every file in a repository at a ref, private repositories included (GitHub code search often returns nothing there). | read | this server |
+| [`grep_repo`](grep_repo.md) | Search text at a ref, including private repositories. | read | this server |
 | [`list_files`](list_files.md) | List files under a folder with size, git blob sha, type and an over-1-MiB flag (from the git tree; no content). | read | this server |
-| [`patch_text`](patch_text.md) | Edit text files in place on the server; only the edits travel through you, not the file. | write (with `dry_run: true`: read) | this server |
+| [`patch_text`](patch_text.md) | Edit existing UTF-8 files in place by anchor or line. | write (with `dry_run: true`: read) | this server |
 | [`push_files`](push_files.md) | Push multiple files to a GitHub repository in a single commit | write | official |
-| [`read_blob`](read_blob.md) | Read a git blob by its sha (up to 100 MB, exact bytes), e.g. | read | this server |
-| [`read_file_any_size`](read_file_any_size.md) | Read any file up to 100 MB exactly (no 1 MiB limit, no MIME guessing). | read | this server |
-| [`read_file_padded`](read_file_padded.md) | Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least min_output_bytes (default 65536), for clients that | read | this server |
+| [`read_blob`](read_blob.md) | Read exact bytes by 40-character git blob SHA, not commit SHA (100 MiB max). | read | this server |
+| [`read_file_any_size`](read_file_any_size.md) | Read exact bytes, checksums, numbered lines or an image by path (100 MiB file; 1 MiB image). | read | this server |
+| [`read_file_padded`](read_file_padded.md) | Bulk base64 transfer for clients that save large replies, not ordinary reads. | read | this server |
 | [`repo_overview`](repo_overview.md) | One-call overview of a repository before reading its files: description, default branch, visibility, size, topics, license, languages (%), last commit, latest r | read | this server |
 | [`undo_commit`](undo_commit.md) | Undo one commit on a branch with ONE new commit (history is never rewritten). | write (with `dry_run: true`: read) | this server |
-| [`upload_chunk`](upload_chunk.md) | Send a big file in small pieces (e.g. | write | this server |
-| [`write_binary`](write_binary.md) | Commit one file with EXACT bytes (images, PDFs, zips, anything) to a branch, never forced. | write | this server |
+| [`upload_chunk`](upload_chunk.md) | Stage a file up to 100 MiB when one input cannot fit. | write | this server |
+| [`write_binary`](write_binary.md) | Write one exact file (up to 100 MiB) from content_base64, HTTPS url or upload_id. | write | this server |
 
 ## Branches, refs, commits and tags
 
@@ -306,9 +308,9 @@ Unknown argument names are refused on every command, so a typo never runs silent
 
 | command | what it does | class | source |
 |---|---|---|---|
-| [`full_app`](full_app.md) | Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), wi | depends on the arguments (judged per call) | this server |
-| [`gh_run`](gh_run.md) | Run one GitHub CLI (gh) command against owner/repo, e.g. | depends on the arguments (judged per call) | this server |
-| [`github_api`](github_api.md) | Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) with this server's token, for things no other tool covers: releases, webhooks, de | depends on the arguments (judged per call) | this server |
+| [`full_app`](full_app.md) | Run an allowed GitHub App command. | depends on the arguments (judged per call) | this server |
+| [`gh_run`](gh_run.md) | Run one supported GitHub CLI command for owner/repo using args, not a shell or --repo. | depends on the arguments (judged per call) | this server |
+| [`github_api`](github_api.md) | Call GitHub REST by method and path (not URL), or GraphQL by document and variables. | depends on the arguments (judged per call) | this server |
 
 ## Wiki
 

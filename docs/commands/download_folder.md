@@ -2,7 +2,7 @@
 
 # `download_folder`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository archive once and keeps only that folder (in a repository over 150 MB it reads just that folder's files instead, at most 2,000). format "zip" (default): returns the zip's size, SHA-256, a file manifest (path, bytes, mode, git_blob_sha) and a base64 slice of the zip - call again with offset = next_offset and ref = the returned commit until next_offset is null, then decode each slice, join the bytes and check sha256. With save_to the zip is committed to a repository instead (for chats that can't take big replies). format "files": the manifest plus the content of small files (bigger ones list read_calls pinned to the commit), paged with file_offset. path "" = whole repository. Limits: folder <= 200 MB, <= 20,000 files; Git LFS files come back as pointer files.
+Get a folder as ZIP slices or paged files (200 MiB, 20000 files). Pin the returned commit. Use next_offset for ZIP or next_file_offset for files. save_to writes a ZIP; verify its destination before retrying.
 
 ## Arguments
 
@@ -37,12 +37,12 @@ Download a whole folder (all sub-folders and files) of a repository in ONE call:
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
-With `save_to` this is a write and accepts `idempotency_key`; without it this is a read. ZIP slices clamp to the inline budget. Continue at the returned offset and commit.
+With `save_to` this is a write and accepts `idempotency_key`; without it this is a read. ZIP slices clamp to the inline budget. Use the returned commit. For ZIP pass `next_offset` as `offset` and verify the joined ZIP SHA-256. For files pass `next_file_offset` as `file_offset`.
 Getting a whole folder (or the whole repository, `path: ""`) in one go - as a zip sliced into base64 parts, as file contents (`format: "files"`), or committed as a zip into another repository (`save_to`) when the client can't hold big replies.
 
 ## Example call
@@ -68,8 +68,8 @@ Next slices: same call plus `offset` = `next_offset`, `ref` = the returned `comm
 
 ## Limits and refusals
 
-- Folder at most 200 MB and 20,000 files; Git LFS files come back as pointer files (`lfs_pointers`, `lfs_note`).
-- `max_inline_bytes` default 30,000, max 200,000. A slice bigger than that is not sent (`content_note`: ask for a smaller `length`).
+- Folder at most 200 MiB and 20,000 files; Git LFS files come back as pointer files (`lfs_pointers`, `lfs_note`).
+- `max_inline_bytes` default 30,000, max 200,000. ZIP slices are clamped to this budget; do not assume the requested length was returned.
 - `format: "files"`: `file_limit` default 100, max 1,000; files that don't fit the inline budget list `read_calls` pinned to the commit. With zip, `manifest_limit` default 200, max 2,000; 0 = none.
 - Big repositories (over 150 MB, e.g. the artifacts shards): a folder is read file by file from its git tree instead
   of the whole archive - at most 2,000 files (narrow with `include` / `exclude`); the reply says `route`. The whole

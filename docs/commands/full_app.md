@@ -2,7 +2,7 @@
 
 # `full_app`
 
-[All commands](README.md) · REST, GraphQL and gh CLI
+[All commands](README.md) · REST, GraphQL and gh CLI · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, organization, user and enterprise permissions), with that App's installation token. Find first: {find: "words"} (optional permission, kind R/O/U/E, max_risk), {action: "schema", command} for its path parameters and docs link, {action: "accounts"} for the accounts it is installed on (and the permissions each lacks), {action: "graphql", graphql, variables?, account?} for GraphQL (Discussions, Projects ...). Run: {command, params: {owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).
+Run an allowed GitHub App command. Discover with find, inspect action:schema and action:accounts, then choose command and params or action:graphql. Account access and risk policy apply. Verify uncertain writes first.
 
 ## Arguments
 
@@ -49,9 +49,9 @@ See the argument's meaning above for what each one needs.
 ## Extra arguments added by this server
 
 - `all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
 - `max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
