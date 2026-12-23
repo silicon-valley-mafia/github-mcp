@@ -43,12 +43,14 @@ Off = every OAuth address answers 404 and existing sign-ins are refused when the
 3. it registers (`/oauth/register`, Dynamic Client Registration) or uses an https URL as its client id (Client ID
    Metadata Document);
 4. Your browser opens **the approval page** (`/oauth/authorize`). The app supplies its own name; the name is not verified. Check the entire return address, including the path and query, against the app you started from. Dynamically registered clients also show their registration time.
-   Approving needs the **owner's master password** (secret `ADMIN_MASTER_PASSWORD`, the same as the admin page).
+   Enter either the **owner's master password** (`ADMIN_MASTER_PASSWORD`) or the **current admin passcode** in the same field. The passcode works only while the admin page is enabled and unexpired. Approval is separate from admin login: even in `both` mode, either credential can approve a default-tier connection. Protect the runner key: its holder can enable the page and set a passcode. A rejected submission counts once and does not identify which credential failed.
    After 5 mistakes an address (IPv6 /64) is locked for the rest of the 15-minute window. At 50 failures across addresses, only an exact address among the last 20 distinct successful admin logins within 30 days can try. Other addresses receive HTTP 429 before password comparison. OAuth approval alone does not establish trust.
 
    Invalid client, callback, response type, PKCE or resource requests show a local HTTP 400 page. **Deny** needs no password and ends on a local HTTP 403 page. The app receives no `access_denied` callback and will time out unless you cancel the pending connection. Only approval can return a code. Browser navigation (`Sec-Fetch-Mode: navigate`) finishes on a no-store page that opens the validated callback, with a manual link if scripts are disabled. Non-navigation clients receive HTTP 302. The password form submits only to the same origin;
 5. the app gets an access token (1 hour) and a refresh token that ends after the connection's **idle limit**
    (default **30 days** without use, renewed on use; see below).
+
+**When the sign-in guard is unavailable:** code exchange, refresh and revocation return HTTP 503 (`temporarily_unavailable`) instead of using KV alone. Retry when the service recovers; a failed revoke does not confirm sign-out. Deployments without a guard binding still use KV. Changing admin requests that cannot obtain the state lock return HTTP 503; retry the save. Confirmed Emergency Stop waits only for the remainder of its 5-second budget before proceeding without the lock. Logging out, logging out everywhere and disabling the admin page with the runner key can also proceed without a lock token. The usual authentication checks still apply. Resume, session renewal and enabling the page still require the lock when configured.
 
 **Idle limit (per connection).** Admin page → the `OAuth: <app>` row → *sign-in idle limit*: empty = **30 days**
 (default), a number of days **1–3650**, or **off** (the sign-in never ends for inactivity; it still ends on revoke,

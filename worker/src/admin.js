@@ -13,7 +13,7 @@ import {overWildcardLimit,APP_PATTERN_ERROR} from './full-app.js';
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { guard, clientIp, withStateLock, withNamedLock, profileNotice } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, GuardUnavailable, clientIp, withStateLock, withNamedLock, profileNotice } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, replayPolicy, publishing, bookBase } from './policy-writer.js';
 import { policyOn, followOn, policyPath, policyResponse, policyArchive, policyControl, policyRevision, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
@@ -648,6 +648,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings, checkE
     await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
     return j({ ok: true, enabled: false });
   }
+  if (env.__reduceOnly) throw new GuardUnavailable();
   if (b.action === "enable") {
     if (!/^[a-f0-9]{64}$/.test(String(b.pass_hash || "")) || !/^[a-f0-9]{16,}$/.test(String(b.salt || ""))) return j({ error: "pass_hash (sha256 hex) and salt (hex) required" }, 400);
     const old = await env.STATE.get("admin", "json");
@@ -800,6 +801,7 @@ export async function handleAdmin(request, env, path, deps) {
   try {
     const notice={};
     const scope=Object.create(env);
+    scope.__adminWrite = request.method !== 'GET' && request.method !== 'HEAD';
     scope[profileNotice]=notice;
     let closeFailed=false,priorWarning;
     const response=await dispatchAdmin(request,scope,path,{...deps,async checkE2eSave(...args){
@@ -827,14 +829,20 @@ export async function handleAdmin(request, env, path, deps) {
     return new Response(JSON.stringify(body),{status:response.status,headers});
   }
   catch (error) {
+    if (error instanceof GuardUnavailable) return j({error:'State lock unavailable. Please retry.', retryable:true},503);
     if (!(error instanceof AdminBodyError)) throw error;
     return error.message === 'too large' ? j({error:'admin body exceeds 2000000 bytes'},413) : j({error:'invalid JSON object'},400);
   }
 }
 async function dispatchAdmin(request, env, path, deps) {
+  // Stop and Resume share a route. Only a confirmed Stop may run without a token.
+  // Start one budget before reading the bounded body, including on KV-only policy deployments.
+  if (path === '/admin/api/stop' && request.method === 'POST') {
+    const deadline = Date.now() + 5000;
+    const body = await readBody(request.clone());
+    if (body.action === 'stop' && body.confirm === 'stop') env = Object.assign(Object.create(env), {__stopDeadline:deadline});
+  }
   if (!hasWriter(env)) return adminAttempt(request,env,path,deps);
-  // One deadline for this request, inherited by all retry and lock scopes.
-  if(path==='/admin/api/stop')env=Object.assign(Object.create(env),{__stopDeadline:Date.now()+5000});
   // Each attempt gets its own request body, admin document and after-lock list.
   // Only an explicit pre-commit CAS refusal can trigger a replay.
   try {
@@ -883,7 +891,20 @@ async function adminAttempt(request, env, path, deps) {
     deps = {...deps, verifiedToken:prepared.verified};
   }
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
-  const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
+  // Only a failed acquisition can enter reduction-only mode. Never replay a handler.
+  let entered = false, res;
+  try {
+    res = await withStateLock(e2, e => {
+      entered = true;
+      return handleAdminLocked(request, e, path, deps);
+    });
+  } catch (error) {
+    if (entered || !(error instanceof GuardUnavailable) || request.method !== 'POST' ||
+        !['/admin/logout', '/admin/api/session', '/admin/control'].includes(path)) throw error;
+    // Keep Origin, session, runner key and capped body checks in their original handlers.
+    e2.__reduceOnly = true;
+    res = await handleAdminLocked(request, e2, path, deps);
+  }
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
   return res;
 }
@@ -1057,6 +1078,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const end = Date.parse(s.expires_at) || Infinity;
     const info = () => ({minutes, now, exp:Math.min(current.exp,end)});
     if (request.method === 'GET') return j(info());
+    if (env.__reduceOnly && postBody.action !== 'everywhere') throw new GuardUnavailable();
     if (postBody.action === 'stay') {
       if (current.exp <= now || end <= now) return j({error:'login required'},401);
       current.exp = Math.min(end,now + minutes * 60000);

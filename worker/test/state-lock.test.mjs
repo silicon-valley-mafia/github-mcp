@@ -198,7 +198,9 @@ test("wiring: every profile/admin save path takes the lock", () => {
   assert.equal((idx.match(/const env = wrapState\(await withSettings\(rawEnv\)\)/g) || []).length, 2, "fetch and scheduled");
   assert.match(idx, /withStateLock\(env, \(e\) => oauthSweep\(e\)\)/);
   assert.match(adm, /if \(await adminLockFree\(request, path\)\) return withNamedLock\(env, "admin-slow", \(\) => handleAdminLocked\(request, env, path, \{ \.\.\.deps, lockFree: true \}\)\);/);
-  assert.match(adm, /const res = await withStateLock\(e2, \(e\) => handleAdminLocked\(request, e, path, deps\)\);/);
+  assert.match(adm, /res = await withStateLock\(e2, e => \{\s+entered = true;\s+return handleAdminLocked\(request, e, path, deps\);\s+\}\);/);
+  assert.match(adm, /if \(entered \|\| !\(error instanceof GuardUnavailable\) \|\| request.method !== 'POST' \|\|\s+!\['\/admin\/logout', '\/admin\/api\/session', '\/admin\/control'\]\.includes\(path\)\) throw error;/);
+  assert.match(adm, /e2\.__reduceOnly = true;\s+res = await handleAdminLocked\(request, e2, path, deps\);/);
   assert.ok(adm.includes('const fresh = deps.lockFree || (path === "/admin/api/events" && request.method === "GET");'), "S2 / B6: which requests check the login against the newest admin doc");
   assert.ok(adm.includes("const s = fresh ? (deps.lockFree ? await withStateLock(env, (e) => loadState(e)) : await loadStateFresh(env)) : await loadState(env);"), "S2: fresh login check (the event files' GET: only the read is under the lock, PR #435 piece 8d)");
   // Phase 0b: only these named routes skip the request-wide lock (they wait on GitHub / the runner); their KV writes

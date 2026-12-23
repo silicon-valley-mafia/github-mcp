@@ -335,6 +335,32 @@ test('confirmed emergency Stop closes both private side slots even during handov
   assert.deepEqual(seen,['default','h'].map(slot=>[slot,'/e2e/close','POST',true,true]));
 });
 
+test('S6n-02: no state token refuses a save without changing the admin document', async () => {
+  const env = setup(), cookie = await loggedIn(env);
+  const before = await env.STATE.get('admin');
+  env.AUTH_GUARD = { idFromName:n=>n, get:()=>({fetch:async()=>Response.json({token:null,timeout:true})}) };
+  const { r, d } = await call(env, '/admin/api/timer', { cookie, body:{minutes:30} });
+  assert.equal(r.status, 503);
+  assert.equal(d.retryable, true);
+  assert.equal(await env.STATE.get('admin'), before);
+});
+test('S6o-01: Stop bounds its lock wait and succeeds with guard down; Resume does not bypass', async () => {
+  const env = setup(), cookie = await loggedIn(env);
+  const waits = [];
+  env.AUTH_GUARD = { idFromName:n=>n, get:()=>({fetch:async(url, init)=>{
+    const b = JSON.parse(init.body);
+    if (b.op === 'lock' && b.name === 'state') waits.push(b.wait_ms);
+    throw Error('offline');
+  }}) };
+  const send = body => call(env, '/admin/api/stop', { cookie, body });
+  const { r, d } = await send({action:'stop',confirm:'stop'});
+  assert.equal(r.status, 200, JSON.stringify(d));
+  assert.ok(d.stopped.includes(await keyId(KEY)));
+  assert.ok(waits[0] > 0 && waits[0] <= 5000);
+  assert.equal((await send({action:'resume'})).r.status, 503);
+  assert.ok((await env.STATE.get('profiles','json')).paused);
+});
+
 test("emergency stop switches every enabled connection off in one write; resume restores exactly those", async () => {
   const env = setup();
   let cookie = await loggedIn(env);

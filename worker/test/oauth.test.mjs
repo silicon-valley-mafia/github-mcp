@@ -67,6 +67,67 @@ async function signIn(env, ctx, reg = {}) {
   return { client, code, tok: await t.json(), status: t.status };
 }
 
+async function approvalFixture(over = {}, state = {}) {
+  const { env, ctx } = setup(over);
+  const salt = '0123456789abcdef';
+  const pass_hash = Buffer.from(await crypto.subtle.digest('SHA-256', Buffer.from(salt + 'test-code'))).toString('hex');
+  await env.STATE.put('admin', JSON.stringify({ enabled: true, mode: 'both', salt, pass_hash, ...state }));
+  const { j: { client_id } } = await register(env, ctx);
+  const req = reqOf(await (await consent(env, ctx, client_id)).text());
+  return { env, ctx, client_id, submit: value => approve(env, ctx, req, value) };
+}
+for (const [label, value, over] of [['master password', PW, {}], ['active passcode', 'test-code', {}],
+  ['passcode without master', 'test-code', { ADMIN_MASTER_PASSWORD: undefined }]]) {
+  test(`S6m-03: approval accepts ${label}`, async () => {
+    const { submit } = await approvalFixture(over);
+    const r = await submit(value);
+    assert.equal(r.status, 302);
+    assert.ok(new URL(r.headers.get('location')).searchParams.get('code'));
+  });
+}
+test('S6m-03: neither credential matches; one generic refusal costs exactly one miss', async () => {
+  const { env, submit } = await approvalFixture();
+  const r = await submit('incorrect');
+  assert.equal(r.status, 401);
+  assert.match(await r.text(), /Wrong password or passcode \(4 tries left/);
+  assert.equal((await loginGuard.check(env, 'oauth', 'unknown')).left, 4);
+  assert.equal((await submit('test-code')).status, 302);
+  assert.equal((await loginGuard.check(env, 'oauth', 'unknown')).left, 5);
+});
+for (const [name, state] of [['expired', {expires_at:new Date(0).toISOString()}], ['disabled', {enabled:false}], ['missing', {pass_hash:null}]]) {
+  test(`S6m-03: ${name} passcode cannot approve`, async () => {
+    const { submit } = await approvalFixture({}, state);
+    assert.equal((await submit('test-code')).status, 401);
+  });
+}
+const offlineGuard = { idFromName: n => n, get: () => ({ fetch: async () => { throw Error('offline'); } }) };
+async function expectUnavailable(r) {
+  assert.equal(r.status, 503);
+  assert.equal((await r.json()).error, 'temporarily_unavailable');
+}
+test('S6m-04: failed guard claim leaves code available for retry', async () => {
+  const { env, ctx, client_id, submit } = await approvalFixture();
+  const code = new URL((await submit(PW)).headers.get('location')).searchParams.get('code');
+  const exchange = () => call(env, ctx, '/oauth/token', form({ grant_type:'authorization_code', client_id, code, redirect_uri:CB, code_verifier:VERIFIER }));
+  env.AUTH_GUARD = offlineGuard;
+  await expectUnavailable(await exchange());
+  delete env.AUTH_GUARD;
+  assert.equal((await exchange()).status, 200);
+});
+for (const op of ['refresh', 'access_token', 'refresh_token']) {
+  test(`S6m-04: guard outage returns 503 without KV mutation for ${op}`, async () => {
+    const { env, ctx } = setup();
+    const { client: {client_id}, tok } = await signIn(env, ctx);
+    const key = 'oauth_grant:' + tok.refresh_token.split('.')[1];
+    const before = await env.STATE.get(key);
+    assert.ok(before);
+    env.AUTH_GUARD = offlineGuard;
+    await expectUnavailable(await (op === 'refresh' ? refreshGrant(env, ctx, client_id, tok.refresh_token) :
+      call(env, ctx, '/oauth/revoke', form({ client_id, token:tok[op] }))));
+    assert.equal(await env.STATE.get(key), before);
+  });
+}
+
 const longRegistration = tail => ({ redirect_uris: [CB, `https://client.example/${'x'.repeat(400)}`, `https://client.example/${tail}`] });
 const refreshGrant = (env, ctx, client_id, refresh_token) => call(env, ctx, '/oauth/token',
   form({ grant_type: 'refresh_token', client_id, refresh_token }));
