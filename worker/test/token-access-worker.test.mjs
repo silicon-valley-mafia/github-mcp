@@ -88,7 +88,8 @@ test('server_info: only the Worker selects rate scope and owner visibility',asyn
       body:JSON.stringify({jsonrpc:'2.0',id:10,method:'tools/call',params:{name:'server_info',arguments:{}}})}),env,{waitUntil(){}});
     const h=forwarded[0].headers;
     assert.equal(h['x-mcp-info-owner'],tier==='full'?'1':undefined);
-    if(tier!=='full'){
+    if(tier==='full')assert.equal(h['x-mcp-rate-scope'],undefined);
+    else{
       assert.deepEqual(JSON.parse(decodeURIComponent(h['x-mcp-rate-scope'])).repos,[['o/one']]);
       assert.equal(h['x-mcp-token-pin'],'user');
       assert.equal(h['x-mcp-token-access'],'main');

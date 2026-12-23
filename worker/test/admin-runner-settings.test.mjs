@@ -64,6 +64,32 @@ test('Log writes: strict settings and default, minimum, maximum and help for eve
   new Function(cardScript);
 });
 
+test('6g: rescue overflow persists a single event with the first 240 valid IDs',async()=>{
+  const env=setup();await loggedIn(env);
+  const oldest=Array.from({length:260},(_,i)=>'1234567890123456-'+'a'.repeat(36)+':'+i);
+  const {r}=await call(env,'/runner/log-rescue',{headers:{'x-runner-key':RUNNER_KEY},
+    body:{op:'save',rows:[],role:'a',count:260,oldest}});
+  assert.equal(r.status,200);
+  const entries=JSON.parse(env.STATE.m.get('admin')).log.filter(x=>x.what.startsWith('Log writes overflow:'));
+  assert.equal(entries.length,1);
+  assert.equal(entries[0].what,`Log writes overflow: 260 oldest dropped; log_ids: ${oldest.slice(0,240).join(', ')}`);
+});
+
+test('6g: invalid log settings show defaults without writing until an explicit save',async()=>{
+  const env=setup(),cookie=await loggedIn(env),path='/admin/api/log-writes';
+  for(const raw of ['{','{"retired":true}','{"LOG_BATCH_FILES":1}']){
+    env.STATE.m.set(logKey,raw);
+    const {r,d}=await call(env,path,{cookie,method:'GET'});
+    assert.equal(r.status,200);assert.equal(d.reset,true);
+    assert.deepEqual(d.values,logConfig());assert.deepEqual(d.fields,logFields);
+    assert.equal(env.STATE.m.get(logKey),raw);
+  }
+  const values=logConfig({LOG_BATCH_FILES:9});
+  assert.equal((await call(env,path,{cookie,body:{action:'save',values}})).r.status,200);
+  const {d}=await call(env,path,{cookie,method:'GET'});
+  assert.deepEqual(d.values,values);assert.ok(!d.reset);
+});
+
 test('Log writes: signed admin only, saved KV reaches authenticated pull, live flush is logged',async()=>{
   const env=setup(),cookie=await loggedIn(env),path='/admin/api/log-writes';
   const body={action:'flush'},headers={'x-log-flush':'1'};
