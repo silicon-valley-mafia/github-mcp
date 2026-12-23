@@ -122,6 +122,7 @@ export function keysPage() {
         } else if (path === keysPath) data = { ...result, runner: data.runner };
         draw();
         notice.replaceChildren(reverse ? undoToast('Saved.', () => review('Undo ' + title, 'Restore prior settings.', reverse)) : element('p', 'Saved.'));
+        if (result.warning) notice.append(element('p', result.warning, 'banner'));
       } catch (error) {
         if (body.action === 'replace' && error.reason) {
           notice.textContent = 'Refused, nothing changed. ' + String(error.reason.error || '').replaceAll(body.token, '[hidden]');

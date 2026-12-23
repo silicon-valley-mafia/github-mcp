@@ -1,3 +1,4 @@
+import { deploymentOwners } from './full-app.js';
 import { tokenStatusGate } from './cron-state.js';
 import { scrubEvent } from './admin-events.js';
 // custom GitHub MCP Worker - extra GitHub tokens, source A (TODO #131).
@@ -13,7 +14,7 @@ import { parseRepoRules, parseInternalToken, ruleText } from "./token-rules.js";
 import { RESERVED_TOKEN_NAMES } from "./token-rules.js";
 import { normalizePem, validAppId, checkApp, appFetch } from "./app-key.js";
 import { manifestStart, takeManifestState, convertManifest } from "./app-manifest.js";
-import { deviceStart, devicePoll, refreshUserTokens, userTokensView, userTokensForRunner } from "./app-device.js";
+import { USER_TOKENS_MAX, validLogin, revokeUser, deviceStart, devicePoll, refreshUserTokens, userTokensView, userTokensForRunner } from "./app-device.js";
 export const EXTRA_KV = "extra_tokens";
 export const EXTRA_MAX = 20;
 export const EXTRA_PREFS = ["mine", "this"];
@@ -29,25 +30,31 @@ const enc = new TextEncoder();
 const b64 = (u8) => btoa(String.fromCharCode(...new Uint8Array(u8)));
 const unb64 = (s) => Uint8Array.from(atob(String(s)), (c) => c.charCodeAt(0));
 
+// Preserve the exact transport-key bytes: trimming here would strand existing encrypted records.
 async function keyOf(secret) {
   if (!secret || String(secret).length < 16) throw new Error("RUNNER_KEY is not set (needed to encrypt extra tokens)");
   const base = await crypto.subtle.importKey("raw", enc.encode(String(secret)), "HKDF", false, ["deriveKey"]);
   return crypto.subtle.deriveKey({ name: "HKDF", hash: "SHA-256", salt: enc.encode("custom-github-mcp/extra-tokens/v1"), info: enc.encode("aes-gcm") },
     base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
-export async function sealToken(secret, token) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv }, await keyOf(secret), enc.encode(String(token)));
-  return { enc: b64(ct), iv: b64(iv) };
+function binding(entry,field){
+  if(!entry?.name)throw Error('Missing credential identity');
+  return enc.encode(JSON.stringify([entry.name,entry.kind||'pat',String(entry.app_id||''),field]));
 }
-export async function openToken(secret, rec) {
-  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(rec.iv) }, await keyOf(secret), unb64(rec.enc));
+export async function sealToken(secret, token, entry, field='key') {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, ...(entry?{additionalData:binding(entry,field)}:{}) }, await keyOf(secret), enc.encode(String(token)));
+  return { enc: b64(ct), iv: b64(iv), ...(entry?{bound:1}:{}) };
+}
+export async function openToken(secret, rec, entry=rec, field='key') {
+  if(rec.bound!==undefined && rec.bound!==1)throw Error('Invalid credential envelope');
+  const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: unb64(rec.iv), ...(rec.bound?{additionalData:binding(entry,field)}:{}) }, await keyOf(secret), unb64(rec.enc));
   return new TextDecoder().decode(pt);
 }
 
 export async function loadExtra(env) {
   const d = env.STATE ? await env.STATE.get(EXTRA_KV, "json") : null;
-  return { version: Number((d && d.version) || 0), prefer_default: EXTRA_PREFS.includes(d && d.prefer_default) ? d.prefer_default : "mine",
+  const doc = { version: Number((d && d.version) || 0), prefer_default: EXTRA_PREFS.includes(d && d.prefer_default) ? d.prefer_default : "mine",
     tokens: Array.isArray(d && d.tokens) ? d.tokens : [],
     // #156 / #157 (token-rules.js): per-repository token rules and the internal-actions choice.
     repo_rules: Array.isArray(d && d.repo_rules) ? parseRepoRules(d.repo_rules).rules : [],
@@ -55,10 +62,57 @@ export async function loadExtra(env) {
     repo_rules_raw: typeof (d && d.repo_rules_raw) === "string" ? d.repo_rules_raw : "",
     internal_token: typeof (d && d.internal_token) === "string" ? parseInternalToken(d.internal_token).canonical : "",
     groups: d && d.groups && typeof d.groups === "object" ? d.groups : {} };
+  return doc;
 }
-async function saveExtra(env, d) {
-  d.version = (Number(d.version) || 0) + 1;
-  await env.STATE.put(EXTRA_KV, JSON.stringify(d));
+
+const same=(a,b)=>JSON.stringify(a)===JSON.stringify(b);
+const byName=(doc,name)=>doc.tokens.find(t=>t.name===name);
+class Conflict extends Error {}
+function conflict(){throw new Conflict('Credentials changed while saving. Reload and retry.')}
+// Merge only the edited fields, never a stale copy of the complete document.
+// Compare the preimage of a changed field; an overlapping edit must be retried.
+function mergeFields(old,next,live,skip=[]){
+  for(const key of new Set([...Object.keys(old),...Object.keys(next)])){
+    if(skip.includes(key)||same(old[key],next[key]))continue;
+    if(!same(old[key],live[key])){
+      conflict();
+    }
+    if(Object.hasOwn(next,key))Object.defineProperty(live,key,{value:next[key],enumerable:true,writable:true,configurable:true});
+    else delete live[key];
+  }
+}
+async function commitExtra(env,before,d){
+  // KV has no atomic compare-and-swap. No await between this read and put.
+  const live=await loadExtra(env);
+  if(live.version<before.version)conflict();
+  mergeFields(before,d,live,['tokens','version']);
+  for(const old of before.tokens){
+    const next=byName(d,old.name);
+    if(same(old,next))continue;
+    const current=byName(live,old.name);
+    if(!current || current.kind!==old.kind || current.app_id!==old.app_id ||
+        current.added_at!==old.added_at || current.enc!==old.enc || current.iv!==old.iv){
+      conflict();
+    }
+    if(!next){live.tokens.splice(live.tokens.indexOf(current),1);continue}
+    mergeFields(old,next,current,['approved','user_tokens']);
+    for(const field of ['approved','user_tokens']){
+      if(same(old[field],next[field]))continue;
+      if(field==='user_tokens' && current.user_signin!==old.user_signin){
+        conflict();
+      }
+      const map=current[field]??={};
+      mergeFields(old[field]||{},next[field]||{},map);
+      if(field==='user_tokens' && Object.keys(map).length>USER_TOKENS_MAX)conflict();
+    }
+  }
+  for(const next of d.tokens)if(!byName(before,next.name)){
+    if(byName(live,next.name)||live.tokens.length>=EXTRA_MAX)conflict();
+    live.tokens.push(next);
+  }
+  live.version++;
+  await env.STATE.put(EXTRA_KV,JSON.stringify(live));
+  Object.assign(d,live);
   return d;
 }
 // 2026-12-15 (owner): every installation of an extra GitHub App is used only after the owner approves exactly that
@@ -134,8 +188,16 @@ async function checkWithGitHub(token, fetchImpl) {
 }
 
 // Admin API body { action: add | replace | remove | prefer | default, ... } -> { ok, ...publicView } or { error, status }.
-export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = null, prepare = false, verified = null, now = () => new Date(), origin = "" } = {}) {
-  const d = await loadExtra(env);
+export async function extraAdmin(env,b,opts){
+  try{return await editExtra(env,b,opts)}catch(e){
+    if(e instanceof Conflict)return {status:409,error:e.message};
+    throw e;
+  }
+}
+async function editExtra(env, b, { fetchImpl = fetch, primaryLogin = null, prepare = false, verified = null, now = () => new Date(), origin = "" } = {}) {
+  const before=await loadExtra(env);
+  const d=structuredClone(before);
+  const saveExtra=()=>commitExtra(env,before,d);
   const action = String((b && b.action) || "");
   const name = String((b && b.name) || "").trim().toLowerCase();
   const pref = (v) => { const s = String(v || "default").trim().toLowerCase(); return s === "default" || EXTRA_PREFS.includes(s) ? s : null; };
@@ -169,20 +231,20 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
         return { status: 400, error: "replacement must belong to the same GitHub account" };
       const scope = parseScope(current.scope);
       if (scope.error) return { status: 400, error: scope.error };
-      const sealed = await sealToken(env.RUNNER_KEY, token);
+      const sealed = await sealToken(env.RUNNER_KEY, token,{name});
       const record = { ...current, ...sealed, account: c.account, expires: c.expires,
         hint: token.slice(-4) };
       d.tokens[d.tokens.indexOf(current)] = record;
-      await saveExtra(env, d);
+      await saveExtra();
       return { ok: true, replaced: { name, account: c.account, expires: c.expires } };
     }
     const u = b.use === undefined ? "full" : b.use;
     if (!USES.includes(u)) return { status: 400, error: "class: full, read or off" };
     const sc = parseScope(b.scope);
     if (sc.error) return { status: 400, error: sc.error };
-    const s = await sealToken(env.RUNNER_KEY, token);
+    const s = await sealToken(env.RUNNER_KEY, token,{name});
     d.tokens.push({ name, ...s, hint: token.slice(-4), prefer: p, account: c.account, expires: c.expires, added_at: now().toISOString(), use: u, scope: sc.scope });
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, added: { name, account: c.account, expires: c.expires }, ...publicView(d) };
   }
   // An extra GitHub App: App ID (or Client ID) + private key (.pem). Checked once with GitHub (GET /app), then sealed.
@@ -206,10 +268,10 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const c = verified ?? await checkApp(appId, k.pem, fetchImpl);
     if (prepare && !c.error) return {verified:c};
     if (c.error) return { status: 400, error: c.error };
-    const s = await sealToken(env.RUNNER_KEY, k.pem);
+    const s = await sealToken(env.RUNNER_KEY,k.pem,{name,kind:"app",app_id:appId});
     d.tokens.push({ use: u, scope: sc.scope, name, kind: "app", app_id: appId, ...s, hint: `App ${c.slug || appId}`, prefer: p, account: c.slug ? `${c.slug}[bot]` : null,
       app_owner: c.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {} });
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, added: { name, account: c.slug ? `${c.slug}[bot]` : null, expires: "never", installs: c.installs, installations: c.installations }, ...publicView(d) };
   }
   // 2026-12-15: create a full-permission App on GitHub from here (app-manifest.js). Start = remember a one-time state.
@@ -235,12 +297,12 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!k) return { status: 400, error: "GitHub's private key could not be read; generate a key on the App's page and use Add a GitHub App" };
     const c = await checkApp(cv.id, k.pem, fetchImpl);
     if (c.error) return { status: 400, error: c.error };
-    const s = await sealToken(env.RUNNER_KEY, k.pem);
+    const s = await sealToken(env.RUNNER_KEY,k.pem,{name:tname,kind:"app",app_id:cv.id});
     const slug = c.slug || cv.slug;
     d.tokens.push({ name: tname, kind: "app", app_id: cv.id, ...s, hint: `App ${slug || cv.id}`, prefer: st.prefer || "default", account: slug ? `${slug}[bot]` : null,
       app_owner: c.owner || cv.owner, installations: c.installations, installs: c.installs, expires: "never", added_at: now().toISOString(), approved: {}, made_here: true,
       use: USES.includes(st.use) ? st.use : "off", scope: [] });
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, added: { name: tname, account: slug ? `${slug}[bot]` : null, app_id: cv.id, slug, install_url: slug ? `https://github.com/apps/${slug}/installations/new` : null,
       installs: c.installs, installations: c.installations }, ...publicView(d) };
   }
@@ -255,16 +317,19 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
       if (!t.approved[id]) return { status: 404, error: "that installation is not approved" };
       const acc = t.approved[id].account;
       delete t.approved[id];
-      await saveExtra(env, d);
+      await saveExtra();
       return { ok: true, revoked: { name, id, account: acc }, ...publicView(d) };
     }
     const rs = await loadRunnerStatus(env);
     const row = rs && rs.tokens.find((x) => x.name === name);
     const inst = row && Array.isArray(row.installations) ? row.installations.find((x) => x.id === id) : null;
     if (!inst) return { status: 404, error: "the runner has not reported this installation yet (wait a minute and reload), or it was uninstalled" };
+    if(!validLogin(inst.account))return {status:400,error:'Invalid GitHub account'};
+    const warning=deploymentOwners(env).includes(inst.account.toLowerCase()) ? null :
+      'This account is not in ALLOWED_OWNERS. Ordinary tools can use this installation, but App commands cannot.';
     t.approved[id] = { account: inst.account, at: now().toISOString() };
-    await saveExtra(env, d);
-    return { ok: true, approved: { name, id, account: inst.account }, ...publicView(d) };
+    await saveExtra();
+    return { ok: true, ...(warning?{warning}:{}), approved: { name, id, account: inst.account }, ...publicView(d) };
   }
   // 2026-12-15: a token's class (use) and scope.
   if (action === "class") {
@@ -281,7 +346,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
       if (fa && fa.app === t.name) return { status: 409, confirm: true, error: `"${t.name}" is the App chosen for App commands (every permission). Class "${u}" gives EVERY connection on "default" its ${u === "read" ? "read" : "read + write"} token for ordinary tools too. Confirm to do it anyway.` };
     }
     t.use = u; t.scope = sc.scope;
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, ...publicView(d) };
   }
   if (action === "groups") {
@@ -289,7 +354,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const g = parseGroups(b.groups);
     if (g.errors.length) return { status: 400, error: g.errors.join("; ") };
     d.groups = g.groups;
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, ...publicView(d) };
   }
   // full_app user sign-in (app-device.js): start / poll the device flow, forget a user, set the client secret
@@ -301,37 +366,43 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const o = { fetchImpl, now: () => now().getTime() };
     if (action === "user_signin") {
       if (b && b.on === true) t.user_signin = true; else delete t.user_signin;
-      await saveExtra(env, d);
+      await saveExtra();
       return { ok: true, ...publicView(d) };
     }
     if ((action === "device_start" || action === "device_poll") && t.user_signin !== true)
       return { status: 403, error: `user sign-in is switched off for App "${name}" (admin page: GitHub Apps -> Signed-in users -> switch on)` };
-    if (action === "device_start") { const r = await deviceStart(env, d, t, o); if (r.ok) await saveExtra(env, d); return r; }
+    if (action === "device_start") { const r = await deviceStart(env, d, t, o); if (r.ok) await saveExtra(); return r; }
     if (action === "device_poll") {
       let r;
-      try { r = await devicePoll(env, d, t, {...o,save:()=>saveExtra(env,d)}); } catch (e) { return { status: 400, error: scrubEvent((e && e.message) || e).slice(0, 200) }; }
+      try { r = await devicePoll(env, d, t, {...o,save:saveExtra}); } catch (e) { return { status: 400, error: scrubEvent((e && e.message) || e).slice(0, 200) }; }
       if (r.ok) return { ...r, ...publicView(d) };
       return r;
     }
     if (action === "user_remove") {
       const login = String((b && b.login) || "").toLowerCase();
-      if (!t.user_tokens || !t.user_tokens[login]) return { status: 404, error: `no signed-in user "${login}" on App "${name}"` };
+      if(!validLogin(login))return {status:400,error:'Invalid GitHub login'};
+      if (!t.user_tokens || !Object.hasOwn(t.user_tokens,login)) return { status: 404, error: `no signed-in user "${login}" on App "${name}"` };
+      const removed=t.user_tokens[login];
       delete t.user_tokens[login];
-      await saveExtra(env, d);
+      await saveExtra();
+      await revokeUser(env,t,login,removed,fetchImpl);
       return { ok: true, removed: login, ...publicView(d) };
     }
     const sec = String((b && b.client_secret) || "").trim();
-    if (!sec) { delete t.client_secret; await saveExtra(env, d); return { ok: true, ...publicView(d) }; }
+    if (!sec) { delete t.client_secret; await saveExtra(); return { ok: true, ...publicView(d) }; }
     if (!/^[0-9a-f]{40}$/i.test(sec)) return { status: 400, error: "client secret: the 40-character value from the App's settings -> Client secrets -> Generate" };
-    t.client_secret = await sealToken(env.RUNNER_KEY, sec);
-    await saveExtra(env, d);
+    t.client_secret = await sealToken(env.RUNNER_KEY,sec,t,"client");
+    await saveExtra();
     return { ok: true, ...publicView(d) };
   }
   if (action === "remove") {
+    const removed=byName(d,name);
     const n = d.tokens.length;
     d.tokens = d.tokens.filter((t) => t.name !== name);
     if (d.tokens.length === n) return { status: 404, error: `no token named "${name}"` };
-    await saveExtra(env, d);
+    await saveExtra();
+    if(removed?.kind==='app')await Promise.all(Object.entries(removed.user_tokens||{}).map(
+      ([login,u])=>revokeUser(env,removed,login,u,fetchImpl)));
     return { ok: true, ...publicView(d) };
   }
   if (action === "prefer") {
@@ -340,14 +411,14 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (!t) return { status: 404, error: `no token named "${name}"` };
     if (!p) return { status: 400, error: "prefer: default, mine or this" };
     t.prefer = p;
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, ...publicView(d) };
   }
   if (action === "default") {
     const p = String((b && b.prefer) || "").trim().toLowerCase();
     if (!EXTRA_PREFS.includes(p)) return { status: 400, error: "default preference: mine or this" };
     d.prefer_default = p;
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, ...publicView(d) };
   }
   // #156: replace the whole rule list (text lines or [{ repo, token, only }]). A rule naming an unknown extra token is
@@ -361,7 +432,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     if (typeof b.rules === "string" && b.rules.length > 20000) return { status: 400, error: "the rules text is longer than 20,000 characters" };
     d.repo_rules = p.rules;
     d.repo_rules_raw = typeof b.rules === "string" ? b.rules.replace(/\r\n/g, "\n").replace(/\s+$/, "") : "";
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, ...publicView(d) };
   }
   // #157: which token the server's own GitHub calls use.
@@ -369,7 +440,7 @@ export async function extraAdmin(env, b, { fetchImpl = fetch, primaryLogin = nul
     const p = parseInternalToken(b.value);
     if (p.error) return { status: 400, error: p.error };
     d.internal_token = p.canonical;
-    await saveExtra(env, d);
+    await saveExtra();
     return { ok: true, ...publicView(d) };
   }
   return { status: 400, error: "action: add, add_app, manifest_start, from_manifest, approve_install, revoke_install, class, groups, remove, prefer, default, rules or internal" };
@@ -424,18 +495,95 @@ export async function loadRunnerStatus(env) {
   return d && Array.isArray(d.tokens) ? d : null;
 }
 
+// A refresh consumes a single-use token. Merge its result by App identity
+// and login, not by serialized record: metadata edits and key re-seals are
+// unrelated. Never recreate a removed login or overwrite a newer sign-in.
+async function commitRefresh(env,before,d){
+  const updates=[];
+  for(const old of before.tokens){
+    if(old.kind!=='app'||!old.user_signin)continue;
+    const next=byName(d,old.name);
+    for(const [login,user] of Object.entries(old.user_tokens||{})){
+      const fresh=next.user_tokens[login];
+      if(fresh && !same(user,fresh))updates.push({old,login,user,fresh});
+    }
+  }
+  const matches=(a,b)=>a?.kind==='app' && a.app_id===b.app_id && a.added_at===b.added_at;
+  const verified=new Map();
+  for(let attempt=0;attempt<3;attempt++){
+    const live=await loadExtra(env);
+    if(live.version<before.version)continue;
+    let changed=false;
+    const checks=[];
+    for(const update of updates){
+      const {old,login,user,fresh}=update;
+      const app=byName(live,old.name);
+      if(!matches(app,old)||!Object.hasOwn(app.user_tokens||{},login))continue;
+      const current=app.user_tokens[login];
+      if(!current?.refresh)continue;
+      if(!same(current.refresh,user.refresh)){
+        const check=verified.get(update);
+        if(!check||!same(check.record,current.refresh)){
+          checks.push({update,app,record:current.refresh});
+          continue;
+        }
+        if(!check.equal)continue;
+      }
+      if(fresh.refresh_failed){
+        // A failure only updates the indicator, never rolls credentials back.
+        if(!current.refresh_failed){current.refresh_failed=true;changed=true}
+        continue;
+      }
+      app.user_tokens[login]={...current,...fresh};
+      delete app.user_tokens[login].refresh_failed;
+      if(!fresh.refresh){
+        delete app.user_tokens[login].refresh;
+        delete app.user_tokens[login].refresh_expires;
+      }
+      changed=true;
+    }
+    if(checks.length){
+      // Only a changed envelope needs a comparison. Re-read after crypto.
+      for(const {update,app,record} of checks){
+        const field='refresh:'+update.login;
+        const previous=await openToken(env.RUNNER_KEY,update.user.refresh,update.old,field);
+        const equal=await openToken(env.RUNNER_KEY,record,app,field).then(v=>v===previous,()=>false);
+        verified.set(update,{record,equal});
+      }
+      continue;
+    }
+    if(changed){
+      live.version++;
+      try{await env.STATE.put(EXTRA_KV,JSON.stringify(live))}
+      catch(error){if(attempt<2)continue;throw error}
+    }
+    Object.assign(d,live);
+    return;
+  }
+  conflict();
+}
+
 // GET /runner/tokens (runner key checked by the caller): the decrypted list for the runner.
 export async function runnerTokens(env) {
-  const d = await loadExtra(env);
+  const before=await loadExtra(env);
+  const d=structuredClone(before);
   const tokens = [];
   const errors = [];
   let refreshed = false;
+  for(const t of d.tokens)if(t.kind==='app' && t.user_signin===true && t.user_tokens)
+    if(await refreshUserTokens(env,t).catch(()=>false))refreshed=true;
+  if(refreshed){
+    try{await commitRefresh(env,before,d)}
+    catch{
+      Object.assign(d,await loadExtra(env));
+      errors.push('App refresh could not be saved; retry later');
+    }
+  }
   for (const t of d.tokens) {
     try {
       const cls = { use: useOf(t), scope: Array.isArray(t.scope) ? t.scope : [] };
       if (t.kind === "app") {
         const signin = t.user_signin === true && t.user_tokens;
-        if (signin && (await refreshUserTokens(env, t).catch(() => false))) refreshed = true;
         tokens.push({ name: t.name, kind: "app", app_id: t.app_id, key: await openToken(env.RUNNER_KEY, t), prefer: t.prefer || "default",
           approved: approvedList(t).map(({ id, account }) => ({ id, account })), ...cls, ...(signin ? { users: await userTokensForRunner(env, t) } : {}) });
       }
@@ -443,7 +591,6 @@ export async function runnerTokens(env) {
     }
     catch { errors.push(`${t.name}: cannot be decrypted (RUNNER_KEY changed?); remove and add it again`); }
   }
-  if (refreshed) await saveExtra(env,d).catch(()=>errors.push('App user token refresh could not be saved; check sign-in.'));
   for(const t of d.tokens)if(t.user_signin && Object.values(t.user_tokens||{}).some(u=>u?.refresh_failed))
     errors.push(`${t.name}: user token refresh failed; sign in again before expiry`);
   return { version: d.version, prefer_default: d.prefer_default, tokens, repo_rules: d.repo_rules, internal_token: d.internal_token, groups: d.groups || {},

@@ -138,7 +138,7 @@ test('6j: do not poll at capacity; revoke dropped token and retain state on look
 });
 
 test('6j: refresh warning preserves access until expiry and clears on success',async()=>{
-  const env=fixture(),t={client_id:'fixture',client_secret:await sealToken(env.RUNNER_KEY,'secret')};
+  const env=fixture(),t={name:'fixture',client_id:'fixture',client_secret:await sealToken(env.RUNNER_KEY,'secret')};
   await storeUserToken(env,t,'me',{access_token:'old-value',refresh_token:'inert',expires_in:600});
   const expires=t.user_tokens.me.expires;
   assert.equal(await refreshUserTokens(env,t,{fetchImpl:async()=>Response.json({error:'invalid_grant'})}),true);

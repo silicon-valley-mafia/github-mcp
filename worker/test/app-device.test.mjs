@@ -165,3 +165,157 @@ test("round 11: the Worker reads the chosen App's user sign-in switch per call (
   env.STATE.m.set("full_app_cfg", JSON.stringify({ on: true, app: "other" }));
   assert.equal((await loadFullAppCfg(env)).user_signin, false, "unknown App = off");
 });
+
+test('slow validation saves only the add; concurrent installation revoke and class survive',async()=>{
+  const env=await setup({approved:{'8':{account:'me'}}});
+  const fetchImpl=async()=>{
+    assert.ok((await extraAdmin(env,{action:'revoke_install',name:'full',id:'8'})).ok);
+    assert.ok((await extraAdmin(env,{action:'class',name:'full',use:'read',confirm:true})).ok);
+    return Response.json({login:'friend'});
+  };
+  assert.ok((await extraAdmin(env,{action:'add',name:'second',token:'a'.repeat(30)},{fetchImpl})).ok);
+  const d=await runnerTokens(env);
+  assert.equal(d.version,4);
+  assert.equal(d.tokens.length,2);
+  assert.equal(d.tokens[0].use,'read');
+  assert.deepEqual(d.tokens[0].approved,[]);
+});
+
+async function signedIn(){
+  const env=await setup({approved:{'8':{account:'me'}}});
+  const {storeUserToken}=await import('../src/app-device.js');
+  const d=await loadExtra(env),t=d.tokens[0];
+  t.client_secret=await sealToken(RUNNER_KEY,'synthetic');
+  await storeUserToken(env,t,'me',{access_token:'example',refresh_token:'refresh',expires_in:60});
+  env.STATE.m.set('extra_tokens',JSON.stringify(d));
+  await extraAdmin(env,{action:'default',prefer:'this'});
+  return env;
+}
+test('concurrent installation revoke during refresh survives in KV and in runner response',async t=>{
+  const env=await signedIn();
+  const mock=t.mock.method(globalThis,'fetch',async()=>{
+    await extraAdmin(env,{action:'revoke_install',name:'full',id:'8'});
+    return Response.json({access_token:'renewed',expires_in:3600});
+  });
+  const r=await runnerTokens(env);
+  assert.equal(mock.mock.callCount(),1);
+  assert.equal(r.tokens[0].users.me.token,'renewed');
+  assert.deepEqual(r.tokens[0].approved,[]);
+  assert.deepEqual((await loadExtra(env)).tokens[0].approved,{});
+});
+test('refresh cannot restore removed user or App; GitHub revocation is best effort after local save',async t=>{
+  for(const action of ['user_remove','remove']){
+    const env=await signedIn(),calls=[];
+    const fetchImpl=async(url,init)=>{
+      calls.push([url,init.method,init.redirect,JSON.parse(init.body).access_token,
+        !!(await loadExtra(env)).tokens[0]?.user_tokens?.me]);
+      throw Error('unavailable');
+    };
+    const mock=t.mock.method(globalThis,'fetch',async()=>{
+      await extraAdmin(env,{action,name:'full',login:'me'},{fetchImpl});
+      return Response.json({access_token:'discarded'});
+    });
+    const r=await runnerTokens(env);
+    mock.mock.restore();
+    assert.deepEqual(calls,[['https://api.github.com/applications/Iv23abc/token','DELETE','manual','example',false]]);
+    assert.equal(r.tokens[0]?.users?.me,undefined);
+    assert.equal((await loadExtra(env)).tokens[0]?.user_tokens?.me,undefined);
+    assert.equal(r.tokens.length,action==='remove'?0:1);
+  }
+});
+test('reserved logins cannot be added or removed',async()=>{
+  const env=await setup(),{storeUserToken}=await import('../src/app-device.js');
+  for(const login of ['__proto__','Constructor','prototype']){
+    assert.equal((await extraAdmin(env,{action:'user_remove',login,name:'full'})).status,400);
+    await assert.rejects(storeUserToken(env,(await loadExtra(env)).tokens[0],login,{}),/Invalid/);
+  }
+});
+test('legacy values stay byte-identical; only newly sealed values bind to entries and fields',async()=>{
+  const env=await setup({client_secret:await sealToken(RUNNER_KEY,'client'),
+    user_tokens:{me:{access:await sealToken(RUNNER_KEY,'access'),refresh:await sealToken(RUNNER_KEY,'refresh')}}});
+  const before=(await loadExtra(env)).tokens[0];
+  assert.equal((await runnerTokens(env)).tokens[0].users.me.token,'access');
+  await extraAdmin(env,{action:'default',prefer:'this'});
+  const row=(await loadExtra(env)).tokens[0],{openToken}=await import('../src/extra-tokens.js');
+  for(const [rec,field] of [[row,'key'],[row.client_secret,'client'],[row.user_tokens.me.access,'access:me'],[row.user_tokens.me.refresh,'refresh:me']]){
+    assert.deepEqual(row,before);
+    assert.equal(rec.bound,undefined);
+    const value=await openToken(RUNNER_KEY,rec,row,field);
+    const sealed=await sealToken(RUNNER_KEY,value,row,field);
+    assert.equal(sealed.bound,1);
+    assert.equal(await openToken(RUNNER_KEY,sealed,row,field),value);
+    await assert.rejects(openToken(RUNNER_KEY,sealed,{...row,name:'different'},field));
+    await assert.rejects(openToken(RUNNER_KEY,sealed,row,'other'));
+    await assert.rejects(openToken(RUNNER_KEY,{...sealed,bound:undefined},row,field));
+  }
+});
+
+test('one-use refresh survives concurrent re-sealing, metadata edits and disabling sign-in',async t=>{
+  const env=await signedIn();
+  const {openToken}=await import('../src/extra-tokens.js');
+  const mock=t.mock.method(globalThis,'fetch',async()=>{
+    const d=await loadExtra(env),app=d.tokens[0],user=app.user_tokens.me;
+    Object.assign(app,await sealToken(RUNNER_KEY,await openToken(RUNNER_KEY,app),app));
+    user.refresh=await sealToken(RUNNER_KEY,'refresh',app,'refresh:me');
+    user.label='concurrent';
+    app.user_signin=false;
+    d.version++;
+    env.STATE.m.set('extra_tokens',JSON.stringify(d));
+    return Response.json({access_token:'new-access',refresh_token:'new-refresh',expires_in:3600});
+  });
+  const result=await runnerTokens(env);
+  assert.equal(mock.mock.callCount(),1);
+  assert.equal(result.tokens[0].users,undefined);
+  const app=(await loadExtra(env)).tokens[0],user=app.user_tokens.me;
+  assert.equal(app.user_signin,false);
+  assert.equal(user.label,'concurrent');
+  assert.equal(await openToken(RUNNER_KEY,user.refresh,app,'refresh:me'),'new-refresh');
+  assert.equal(await openToken(RUNNER_KEY,user.access,app,'access:me'),'new-access');
+});
+
+test('transient KV failure retries the merge without spending another refresh token',async t=>{
+  const env=await signedIn();
+  const initial=await loadExtra(env);
+  const put=env.STATE.put;
+  let attempts=0;
+  env.STATE.put=async(...args)=>{
+    if(++attempts===1){
+      const live=await loadExtra(env);
+      live.tokens[0].approved={};
+      live.version++;
+      await put('extra_tokens',JSON.stringify(live));
+      throw Error('temporary failure');
+    }
+    return put(...args);
+  };
+  const mock=t.mock.method(globalThis,'fetch',async()=>Response.json({
+    access_token:'new-access',refresh_token:'new-refresh',expires_in:3600
+  }));
+  const result=await runnerTokens(env);
+  assert.equal(mock.mock.callCount(),1);
+  assert.equal(attempts,2);
+  assert.deepEqual(result.tokens[0].approved,[]);
+  assert.equal(result.tokens[0].users.me.token,'new-access');
+  const stored=(await loadExtra(env)).tokens[0];
+  assert.equal(stored.enc,initial.tokens[0].enc);
+  assert.deepEqual(stored.client_secret,initial.tokens[0].client_secret);
+  assert.equal(stored.user_tokens.me.refresh.bound,1);
+});
+
+test('refresh failure preserves bound access; successful retry clears warning and preserves a concurrent revoke',async t=>{
+  const env=await signedIn();
+  let attempts=0;
+  t.mock.method(globalThis,'fetch',async()=>{
+    if(++attempts===1)return Response.json({error:'invalid_grant'});
+    await extraAdmin(env,{action:'revoke_install',name:'full',id:'8'});
+    return Response.json({access_token:'renewed',refresh_token:'next',expires_in:3600});
+  });
+  const first=await runnerTokens(env);
+  assert.match(first.errors[0],/refresh failed/);
+  assert.equal(first.tokens[0].users.me.token,'example');
+  const second=await runnerTokens(env);
+  assert.equal(second.errors,undefined);
+  assert.equal(second.tokens[0].users.me.token,'renewed');
+  assert.deepEqual(second.tokens[0].approved,[]);
+  assert.equal((await loadExtra(env)).tokens[0].user_tokens.me.refresh_failed,undefined);
+});
