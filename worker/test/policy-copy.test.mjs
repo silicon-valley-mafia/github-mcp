@@ -80,6 +80,29 @@ test('4.3 authentication, CSRF and method guards precede all Book access',async 
   assert.equal(f.counts()[1],0);
   const page=await f.page();assert.match(page,/Policy store/);assert.match(page,/Re-seed copy/);
 });
+sqlTest('6h clear-stop uses an authenticated, confirmed, fresh comparison and cannot resume',async t=>{
+  const {publisher}=await import('./book-fixture.mjs');
+  const binding={};
+  const f=await fixture(t,binding);
+  const {book}=publisher(t,f.env.STATE);
+  f.env.POLICY_BOOK.get=()=>book;
+  f.env.POLICY_FOLLOW='on';
+  const seed=await book.seed(text);
+  assert.ok((await book.setMode('book',seed.digest)).ok);
+  const stamp=new Date().toISOString();
+  await book.markStop(stamp);
+  const proof=await f.api('digests');
+  const body={confirm:'clear-stop',intent:proof.stop_intent,digest:proof.kv_digest,prior:proof.digest,from:'book'};
+  const path='/api/policy/clear-stop';
+  assert.equal((await f.request(path,body)).status,401);
+  assert.equal((await f.request(path,body,{cookie:f.cookie,'x-admin':''})).status,400);
+  assert.equal((await f.request(path,{...body,confirm:'retry'},{cookie:f.cookie})).status,409);
+  assert.equal((await f.request(path,body,{cookie:f.cookie})).status,200);
+  assert.equal((await f.request(path,body,{cookie:f.cookie})).status,409);
+  assert.equal(f.db.get('profiles'),text);
+  assert.match(await f.page(),/Clear Stop intent/);
+});
+
 test('archive requires session and CSRF, returns metadata only until a verified download',async t=>{
   const key={revision:2,live_digest:hash(text),pending_digest:hash(text+' ')};
   const book={reviews:()=>[{...key,text}],reviewBytes:()=>new TextEncoder().encode(text).buffer};

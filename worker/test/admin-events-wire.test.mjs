@@ -64,6 +64,35 @@ const cfgOf = (env) => JSON.parse(env.STATE.m.get(EVENTS_CFG_KEY) || "null");
 const others = (env) => JSON.stringify([...env.STATE.m.entries()].filter(([k]) => k !== "admin").sort());
 const CFG = { action: "config", on: true, repo: REPO, branch: "main", identity: "main" };
 const save = (env, cookie, more = {}) => raw(env, "/admin/api/events", { body: { ...CFG, ...more }, cookie });
+test("6h: malformed receipt IDs cannot hold back valid receipts and are counted once",async()=>{
+  const {prunePending}=await import('../src/admin-events-routes.js');
+  const {env}=await setup();
+  const at=new Date().toISOString();
+  const s={pending:[...Array.from({length:100},()=>({id:'x'.repeat(65),at,what:'bad'})),{id:'valid_6h',at,what:'good'}]};
+  queueEvents(env,s);await eventsIdle();
+  assert.ok(queue(env).items.some(e=>e.id==='valid_6h'));
+  prunePending(s);prunePending(s);
+  assert.equal(s.pending_dropped,100);
+  assert.equal(s.pending.length,0);
+});
+test("6h: event destination must be verifiably private before enabling, but disabling needs no GitHub",async()=>{
+  const {env,cookie}=await setup();
+  let calls=0;
+  for(const meta of [{private:false},{},null,{private:true,permissions:{push:false}}]){
+    globalThis.fetch=async(u,init)=>{
+      calls++;assert.equal(init.redirect,'manual');assert.equal(String(u),`https://api.github.com/repos/${REPO}`);
+      return Response.json(meta);
+    };
+    const r=await save(env,cookie);
+    assert.equal(r.s,400);assert.match(r.d.error,/private repository|only read/);
+    assert.equal(cfgOf(env),null);
+  }
+  globalThis.fetch=async()=>Response.json({private:true});
+  assert.equal((await save(env,cookie)).s,200);
+  globalThis.fetch=async()=>{calls++;throw Error('offline')};
+  assert.equal((await save(env,cookie,{on:false})).s,200);
+  assert.equal(calls,4);
+});
 const flush = (env, cookie) => raw(env, "/admin/api/events", { body: { action: "flush", rev: cfgOf(env).rev }, cookie });
 const timer = async (env, cookie, minutes) => { const r = await raw(env, "/admin/api/timer", { body: { minutes }, cookie }); await eventsIdle(); return r; };
 
@@ -91,7 +120,7 @@ function github({ repos = [REPO], branch = "main", status = 0, account = "owner1
     const repo = m[1], rest = m[2] || "";
     if (rest === "installation") return res(200, { id: g.inst, account: { login: g.account } });
     if (rest === `branches/${branch}`) return res(200, { name: branch });
-    if (rest === "") return res(200, { full_name: repo });
+    if (rest === "") return res(200, { full_name: repo, private:true });
     if (!rest.startsWith("contents/")) return res(404, { message: "Not Found" });
     const path = rest.slice("contents/".length), k = `${repo}:${path}`;
     if (method === "PUT") {
@@ -123,7 +152,7 @@ function github({ repos = [REPO], branch = "main", status = 0, account = "owner1
   return g;
 }
 const realFetch = globalThis.fetch;
-test.beforeEach(() => { globalThis.fetch = async () => new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
+test.beforeEach(() => { globalThis.fetch = async u => String(u)===`https://api.github.com/repos/${REPO}` ? Response.json({private:true}) : new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
 test.after(() => { globalThis.fetch = realFetch; });
 const linesOf = (text) => text.replace(/^\ufeff/, "").trim().split("\n").map((l) => JSON.parse(l));
 const ev = (i, at) => ({ id: "ev-test-" + String(i).padStart(4, "0"), at: at || new Date(Date.UTC(2026, 11, 16, 10, 0, i)).toISOString(), text: "event " + i });
@@ -488,8 +517,8 @@ test("B2: an event logged while GitHub is being written stays in the queue; only
 test("flush: GitHub refuses -> 502 {error}, every event stays, no token in the answer or in what is stored", async () => {
   const { env, cookie } = await setup();
   const g = github({ status: 403 });
+  assert.equal((await save(env, cookie)).s,200);
   globalThis.fetch = g.fetch;
-  await save(env, cookie);
   await eventsIdle();
   const before = JSON.stringify(queue(env).items);
   const r = await flush(env, cookie);

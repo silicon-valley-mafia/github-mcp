@@ -78,7 +78,7 @@ function github() {
     if (p === `/repos/${REPO}/installation`) return res(200, { id: 77, account: { login: "Owner1" } });
     if (p === "/app/installations/77/access_tokens" && method === "POST") { g.bodies.push(JSON.parse(init.body)); return res(201, { token: `ghs_installationtoken${g.bodies.length}x0123456789abcdef`, expires_at: new Date(Date.now() + 3600000).toISOString() }); }
     if (p === `/repos/${REPO}/branches/main`) return res(200, { name: "main" });
-    if (p === `/repos/${REPO}`) return res(200, { full_name: REPO });
+    if (p === `/repos/${REPO}`) return res(200, { full_name: REPO, private:true });
     const pre = `/repos/${REPO}/contents/`;
     if (!p.startsWith(pre)) return res(404, { message: "Not Found" });
     const path = p.slice(pre.length);
@@ -102,7 +102,7 @@ function github() {
   return g;
 }
 const realFetch = globalThis.fetch;
-test.beforeEach(() => { globalThis.fetch = async () => new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
+test.beforeEach(() => { globalThis.fetch = async u => String(u)===`https://api.github.com/repos/${REPO}` ? Response.json({private:true}) : new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
 test.after(() => { globalThis.fetch = realFetch; });
 const PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
 // the token page as stored: [{ name, secret, app?, scope?, approved?, use?, added_at? }]
@@ -746,6 +746,7 @@ test("S8: the event files' own requests never follow a redirect - a 3xx is one f
   assert.equal((await save(env, cookie)).s, 200);
   await eventsIdle();
   const waiting = queue(env).items.length;
+  assert.deepEqual(seen.splice(0),[{path:`/repos/${REPO}`,method:'GET',redirect:'manual'}]);
   redirect = true;
   const r = await eventsFlush(env, { by: "page" });
   assert.equal(r.ok, false);

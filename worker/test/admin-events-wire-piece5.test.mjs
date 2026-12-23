@@ -79,7 +79,7 @@ function github() {
     if (p === `/repos/${REPO}/installation`) return res(200, { id: 77, account: { login: "Owner1" } });
     if (p === "/app/installations/77/access_tokens" && method === "POST") { g.bodies.push(JSON.parse(init.body)); return res(201, { token: `ghs_installationtoken${g.bodies.length}x0123456789abcdef`, expires_at: new Date(Date.now() + 3600000).toISOString() }); }
     if (p === `/repos/${REPO}/branches/main`) return res(200, { name: "main" });
-    if (p === `/repos/${REPO}`) return res(200, { full_name: REPO });
+    if (p === `/repos/${REPO}`) return res(200, { full_name: REPO, private:true });
     const pre = `/repos/${REPO}/contents/`;
     if (!p.startsWith(pre)) return res(404, { message: "Not Found" });
     const path = p.slice(pre.length);
@@ -103,7 +103,7 @@ function github() {
   return g;
 }
 const realFetch = globalThis.fetch;
-test.beforeEach(() => { globalThis.fetch = async () => new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
+test.beforeEach(() => { globalThis.fetch = async u => String(u)===`https://api.github.com/repos/${REPO}` ? Response.json({private:true}) : new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
 test.after(() => { globalThis.fetch = realFetch; });
 const PEM = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" });
 // the token page as stored: [{ name, secret, app?, scope?, approved?, use?, added_at? }]
@@ -133,6 +133,7 @@ test("S8: the cron starts no write when the run has too few calls left - and doe
   await twoWeeks(env);
   await eventsIdle();
   const before = Q(env);
+  assert.deepEqual(g.calls.splice(0),[`GET /repos/${REPO}`],"save verifies privacy before cron starts");
   assert.equal(await eventsTick(env, { maxCalls: CRON_MIN_CALLS - 1 }), "budget");
   assert.equal(g.calls.length, 0, "no call to GitHub");
   assert.equal(Q(env), before); assert.equal(queue(env).claim, null, "nothing claimed");
@@ -391,6 +392,7 @@ test("S8: eventsTick with an unknown allowance writes nothing and claims nothing
   assert.equal((await save(env, cookie)).s, 200);
   await eventsIdle();
   const before = Q(env);
+  assert.deepEqual(g.calls.splice(0),[`GET /repos/${REPO}`],"save verifies privacy before cron starts");
   for (const maxCalls of [null, undefined, NaN, "40"]) assert.equal(await eventsTick(env, { maxCalls }), "budget_unknown");
   assert.equal(g.calls.length, 0); assert.equal(Q(env), before); assert.equal(queue(env).claim, null);
   assert.equal(await eventsTick(env, { maxCalls: 40 }), "flushed");
