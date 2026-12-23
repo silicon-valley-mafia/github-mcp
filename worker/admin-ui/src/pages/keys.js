@@ -2,6 +2,7 @@ import { request } from '../core/api.js';
 import { drafts } from '../core/store.js';
 import { action, element, link, segments, undoToast } from '../ui/components.js';
 import { agentSheet } from '../ui/components.js';
+import {appInventory} from '../ui/app-inventory.js';
 
 const keysPath = '/admin/api/tokens';
 const connectPath = '/admin/api/connect';
@@ -261,6 +262,10 @@ export function keysPage() {
     step(true);
   }
   function apps() {
+    const inventory=element('div');
+    content.append(inventory);
+    request('/admin/api/rates').then(({rate})=>inventory.replaceChildren(appInventory(rate)))
+      .catch(()=>inventory.replaceChildren(appInventory(null)));
     const add = card('Add an existing App');
     const nameField = fieldFor(add,'App name');
     const id = fieldFor(add,'App ID');
@@ -323,8 +328,8 @@ export function keysPage() {
   function routing() {
     const box = card('Repository routing');
     for (const rule of data.repo_rules) {
-      const kind = data.tokens.some(t => t.name === rule.token && t.kind === 'app') || rule.token === 'reserve' ? 'App ' : 'token ';
-      box.append(element('p', 'For ' + rule.repo + (rule.only ? ', use only ' : ', prefer ') + kind + rule.token + '.'));
+      const target = rule.token==='reserve'?'reserve pool':(data.tokens.some(t => t.name === rule.token && t.kind === 'app') || rule.token.startsWith('app:') ? 'App ' : 'token ') + rule.token;
+      box.append(element('p', 'For ' + rule.repo + (rule.only ? ', use only ' : ', prefer ') + target + '.'));
     }
     box.append(element('p', 'One per line: owner/repo = name. Use owner/* for all repos or append only to block fallback. Options: main, reserve, ' + keyBody('rules', {}, data).known.join(', ')));
     function editor(parent, title, kind, field, initial, options) {

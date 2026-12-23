@@ -1661,7 +1661,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
       if (!keyEqual(req.headers["x-runner-key"] || "", runnerKey)) return send(401, { error: "unauthorized" });
       const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
       if (req.method === "GET" && url === "/status") {
-        return send(200, { idle_seconds: Math.round((Date.now() - state.last) / 1000), requests: state.requests, hosted: state.remoteNote, ...(extraStatus ? extraStatus() : {}) });
+        return send(200, { idle_seconds: Math.round((Date.now() - state.last) / 1000), requests: state.requests, hosted: state.remoteNote, ...(extraStatus ? extraStatus(req.headers['x-mcp-admin-rate']==='1') : {}) });
       }
       if (url !== "/mcp" || req.method !== "POST") return send(405, { error: "POST /mcp only" });
       state.last = Date.now();

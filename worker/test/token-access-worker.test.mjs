@@ -74,6 +74,27 @@ test("Worker forwards the list as headers; a client's own copies are replaced", 
 });
 
 // ---- presets: what each one allows, through the real permission check ----
+test('server_info: only the Worker selects rate scope and owner visibility',async()=>{
+  for(const tier of ['read-only','read-write','full']){
+    _resetMemory();_resetSettings();
+    const env={MCP_KEY,RUNNER_KEY,GH_REPO:'o/github-mcp',STATE:kv(),AUDIT:'off'};
+    env.STATE.m.set('runner',JSON.stringify({url:TUNNEL,run_id:'7',at:Date.now()}));
+    env.STATE.m.set('profiles',JSON.stringify({version:1,seeded:'x',connections:{[await keyId(MCP_KEY)]:{
+      tier,repos:['o/one'],token_access:['main'],token_choice:'user'
+    }}}));
+    forwarded=[];
+    await worker.fetch(new Request('https://w.example.workers.dev/mcp',{method:'POST',
+      headers:{authorization:`Bearer ${MCP_KEY}`,'content-type':'application/json','x-mcp-info-owner':'1','x-mcp-rate-scope':'forged'},
+      body:JSON.stringify({jsonrpc:'2.0',id:10,method:'tools/call',params:{name:'server_info',arguments:{}}})}),env,{waitUntil(){}});
+    const h=forwarded[0].headers;
+    assert.equal(h['x-mcp-info-owner'],tier==='full'?'1':undefined);
+    if(tier!=='full'){
+      assert.deepEqual(JSON.parse(decodeURIComponent(h['x-mcp-rate-scope'])).repos,[['o/one']]);
+      assert.equal(h['x-mcp-token-pin'],'user');
+      assert.equal(h['x-mcp-token-access'],'main');
+    }
+  }
+});
 const C = {
   read: ["get_file_contents", { owner: "me", repo: "a", path: "x" }],
   comment: ["add_issue_comment", { owner: "me", repo: "a", issue_number: 1, body: "hi" }],

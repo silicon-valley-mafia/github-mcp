@@ -1,3 +1,5 @@
+import {saveRunnerStatus} from '../src/extra-tokens.js';
+import {saveConnectStatus} from '../src/connect.js';
 import {connectionRequest} from './connection-request.mjs';
 // #135 (2026-12-06): admin page status panel + alerts, "Hand over runner now", emergency stop / resume, and the
 // "this save widens access" check (same function runs in the page).
@@ -74,6 +76,44 @@ test('weak timed secret: admin warning without disclosure',async()=>{
     assert.equal(d.alerts.some(a=>a.level==='warn' && a.text.includes('TIMED_FINGERPRINT_KEY')),key!==undefined && key.trim().length<32);
     assert.ok(!JSON.stringify(d).includes('short-fixture-key'));
   }
+});
+
+test('sleeping runner: last reported reserve and Connect Apps survive without persisting live rates',async()=>{
+  const env=setup(),cookie=await loggedIn(env);
+  await saveRunnerStatus(env,{tokens:[],reserve:[{app_id:'77',installation_id:'9',account:'owner',
+    remaining:4500,key:'private-canary',permissions:{contents:'read'}}]});
+  await saveConnectStatus(env,{app_id:'6158491',installations:[{id:'18',account:'org',permissions:{issues:'write'}}]});
+  calls=[];
+  const {d}=await call(env,'/admin/api/rates',{method:'GET',cookie});
+  assert.deepEqual(d.rate.identities.map(r=>r.app_id),['77','6158491']);
+  assert.match(d.rate.lines[1],/installation 9.*contents: read/);
+  assert.doesNotMatch(JSON.stringify(d),/private-canary|4500/);
+  assert.equal(calls.length,0);
+});
+
+test('Apps inventory is session-only, no wake or GitHub fetch, and projects only allowed fields',async()=>{
+  const env=setup(),cookie=await loggedIn(env);
+  const rates=()=>call(env,'/admin/api/rates',{method:'GET',cookie});
+  assert.equal((await call(env,'/admin/api/rates',{method:'GET'})).r.status,401);
+  assert.equal((await rates()).d.rate,null);
+  env.STATE.m.set('full_app_cfg',JSON.stringify({on:true,app:'full'}));
+  reg(env);_resetMemory();calls=[];
+  live.rate={identities:[
+    {name:'app',kind:'app',app_id:'77',installation_id:'1',account:'example'},
+    {name:'full',kind:'extra_app',app_name:'svm-mcp-full',app_id:'6220612',installation_id:'2',account:'org',
+      permissions:{issues:'write',bad:'private-canary'},token:'private-canary',remaining:0,limit:5000},
+    {name:'app:org',kind:'connect_app_installation',app_id:'6158491',installation_id:'3',account:'org'}
+  ],totals:{remaining:0,token:'private-canary'}};
+  try{
+    const {d}=await rates();
+    assert.equal(d.rate.identities.length,3);
+    assert.match(d.rate.lines[1],/Reserve App/);
+    assert.match(d.rate.lines[2],/Full App.*svm-mcp-full.*6220612.*installation 2.*0 left.*issues: write/);
+    assert.match(d.rate.lines[3],/Connect App.*6158491/);
+    assert.doesNotMatch(JSON.stringify(d),/private-canary/);
+    assert.deepEqual(calls.map(x=>x.url),[TUNNEL+'/status']);
+    assert.deepEqual((await call(env,'/admin/api/status',{method:'GET',cookie})).d.status.rate.totals.remaining,0);
+  }finally{delete live.rate;}
 });
 
 test("status: needs a session; shows Worker + live runner data and alerts; never wakes a runner", async () => {

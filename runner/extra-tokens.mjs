@@ -19,6 +19,7 @@ import { statsError } from './redact.mjs';
 import { allowedExtraTokens, noteExtraTokenUsed, readOnlyNow } from "./call-context.mjs";
 import { parseRepoRules, ruleFor as matchRule } from "../worker/src/token-rules.js";
 import { appJwt, maskInActions } from "./token-pool.mjs";
+import {countedFetch,rateRow,rateHandle,sampleRate} from './rate.mjs';
 
 // 2026-12-13 (owner): extra GitHub Apps added on the admin page (App ID + private key). One record per App; every
 // installation of it gets its own installation token (minted on demand, renewed when the 10-minute repository re-check finds under 10 min left) and
@@ -110,6 +111,38 @@ export function cleanGroups(g) {
 export function makeExtraTokens({ primary = "", envText = "", env = process.env, workerUrl = "", runnerKey = "",
   fetchImpl = fetch, now = () => Date.now(), log = () => {}, local = false, jwt = appJwt, mask = maskInActions } = {}) {
   const list = new Map(); // name -> record
+  let primaryMeter,reserveReport;
+  function rateTarget(tok){
+    if(!tok)return;
+    for(const r of list.values()){
+      if(r.token===tok)return rateHandle(r);
+      if(r.kind!=='app')continue;
+      for(const x of r.insts.values())if(x.token===tok||x.rtoken===tok)return rateHandle(x);
+      for(const u of r.users.values())if(u.token===tok)return rateHandle(u);
+    }
+  }
+  function rateRows(){
+    const rows=[],t=now();
+    for(const r of list.values()){
+      const state=r.enabled?'enabled':'disabled';
+      if(r.kind!=='app'){
+        rows.push(rateRow(r,{name:r.name,kind:'pat',account:r.login,state},t));
+        continue;
+      }
+      const meta={name:r.name,kind:'extra_app',app_id:r.appId,app_name:r.slug||r.name};
+      const installations=new Map((r.inventory||r.seen||[]).map(x=>[x.id,x]));
+      for(const x of r.insts.values())if(!installations.has(x.id))installations.set(x.id,{id:x.id,account:x.login});
+      if(!installations.size)rows.push(rateRow(r,{...meta,account:r.owner,permissions:r.permissions,state:'no installations reported'},t));
+      for(const item of installations.values()){
+        const x=r.insts.get(item.id);
+        rows.push(rateRow(x,{...meta,account:item.account,installation_id:item.id,
+          permissions:item.permissions||x?.perms,state:item.suspended?'suspended':stillApproved(r,x)?'approved':'pending'},t));
+      }
+      for(const [login,u] of r.users)rows.push(rateRow(u,{...meta,kind:'app_user',account:login,state:'signed in'},t));
+      if(installations.size && r.jwtUsed)rows.push(rateRow(r,{...meta,kind:'app_jwt',account:r.owner,permissions:r.permissions,state:'App-level'},t));
+    }
+    return rows;
+  }
   const stats = { resolved: 0, used: {}, primary_preferred: 0, access_checks: 0, worker_pulls: 0, worker_errors: 0, last_worker_error: null };
   let preferDefault = normPref(env.EXTRA_TOKENS_PREFER, "mine");
   // #156 / #157: env (REPO_TOKEN_RULES / INTERNAL_TOKEN, e.g. local mode) until the Worker sends its own.
@@ -131,7 +164,15 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
 
   function add(t) {
     const old = list.get(t.name);
-    if (old && sameEntry(old, t) && old.source === t.source) { old.prefer = normPref(t.prefer); old.use = normUse(t.use); old.scope = normScope(t.scope); if (old.kind === "app") old.users = usersOf(t.users); return old; }
+    if (old && sameEntry(old, t) && old.source === t.source) {
+      old.prefer = normPref(t.prefer); old.use = normUse(t.use); old.scope = normScope(t.scope);
+      if (old.kind === "app") {
+        const users=usersOf(t.users);
+        for(const [login,u] of users)if(old.users.has(login))users.set(login,Object.assign(old.users.get(login),u));
+        old.users=users;
+      }
+      return old;
+    }
     if (old && old.source === "secret" && t.source === "admin") return old; // the secret keeps the name; that admin entry is ignored
     const r = rec(t);
     list.set(t.name, r);
@@ -161,6 +202,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     if (a.status === 401) { r.enabled = false; r.reason = "GitHub rejected the App ID / private key (key deleted or App removed?)"; return; }
     if (a.status !== 200) { r.reason = `GET /app: HTTP ${a.status}`; return; }
     const ad = await a.json().catch(() => ({}));
+    r.slug=ad?.slug;r.owner=ad?.owner?.login;r.permissions=ad?.permissions;
     r.login = ad && ad.slug ? `${ad.slug}[bot]` : `app-${r.appId}`;
     const all = [];
     for (let page = 1; page <= 10; page++) {
@@ -183,6 +225,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const approved = ok.has(`${id}:${login}`);
       const row = { id, account: login, type: i.target_type === "Enterprise" ? "Enterprise" : i.account && i.account.type === "Organization" ? "Organization" : "User",
         repository_selection: i.repository_selection === "all" ? "all" : "selected", repos: null, approved, suspended: !!i.suspended_at };
+      row.permissions=i.permissions;
       seen.push(row);
       if (!approved || i.suspended_at) continue;
       const old = r.insts.get(id);
@@ -195,7 +238,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       try {
         const tok = await mintInst(r, x);
         for (let page = 1; page <= 20; page++) {
-          const y = await fetchImpl(`${API}/installation/repositories?per_page=100&page=${page}`, { headers: hdrs(tok) });
+          const y = await countedFetch(x,now,fetchImpl,`${API}/installation/repositories?per_page=100&page=${page}`, { headers: hdrs(tok) });
           observe(r, y.headers);
           if (y.status !== 200) throw new Error(`listing ${x.login}'s repositories: HTTP ${y.status}`);
           const d = await y.json().catch(() => ({}));
@@ -211,6 +254,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     for (const [k, e] of repos) if (!insts.has(e.inst)) repos.delete(k);
     for (const row of seen) row.approved = nowOk.has(`${row.id}:${row.account}`);
     r.insts = insts; r.repos = repos; r.reposAt = now(); r.seen = seen.slice(0, 200);
+    r.inventory=seen;
     r.expiry = "never";
     const waiting = seen.filter((x) => !x.approved).length;
     if (!all.length) { r.enabled = true; r.reason = "the App is not installed anywhere yet"; return; }
@@ -242,7 +286,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       try {
         if (r.kind === "app") { await discoverApp(r); return; }
         if (primary && r.token === primary) { r.enabled = false; r.reason = "this is the main token itself"; return; }
-        const u = await fetchImpl(API + "/user", { headers: hdrs(r.token) });
+        const u = await countedFetch(r,now,fetchImpl,API + "/user", { headers: hdrs(r.token) });
         observe(r, u.headers);
         if (u.status === 401) { r.enabled = false; r.reason = "GitHub rejected this token (revoked, expired or mistyped)"; return; }
         if (u.status !== 200) { r.reason = `GET /user: HTTP ${u.status}`; return; }
@@ -255,7 +299,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
         }
         const repos = new Map();
         for (let page = 1; page <= MAX_REPO_PAGES; page++) {
-          const x = await fetchImpl(`${API}/user/repos?per_page=100&page=${page}`, { headers: hdrs(r.token) });
+          const x = await countedFetch(r,now,fetchImpl,`${API}/user/repos?per_page=100&page=${page}`, { headers: hdrs(r.token) });
           observe(r, x.headers);
           if (x.status !== 200) break;
           const arr = await x.json().catch(() => []);
@@ -291,7 +335,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     let v = { at: now(), read: false, push: false };
     if (primary) {
       try {
-        const r = await fetchImpl(`${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, { headers: hdrs(primary) });
+        const r = await countedFetch(primaryMeter,now,fetchImpl,`${API}/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`, { headers: hdrs(primary) });
         if (r.status === 200) {
           const d = await r.json().catch(() => ({}));
           const pm = (d && d.permissions) || {};
@@ -370,6 +414,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   function noteReply(name, status, headers) {
     const r = list.get(name);
     if (!r) return;
+    if(r.kind!=='app')sampleRate(r,headers,now());
     observe(r, headers);
     if (status === 401 && r.kind === "app") { for (const x of r.insts.values()) { x.token = null; x.expiresAt = 0; x.rtoken = null; x.rexpiresAt = 0; } } // re-mint next time
     else if (status === 401) { r.enabled = false; r.reason = "GitHub rejected this token (revoked or expired); fix or remove it"; log(`extra token ${name}: rejected by GitHub (401), disabled`); }
@@ -437,18 +482,38 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
   async function pushStatus() {
     if (!workerUrl || !runnerKey) return;
     const tokens = statusBody();
-    const key = JSON.stringify(tokens);
+    // Keep only static metadata in the existing report; live rate changes
+    // must not cause KV writes, even on a busy runner.
+    const reserve=reserveReport?.()||[];
+    const key = JSON.stringify([tokens,reserve]);
     if (key === lastStatus) return;
     try {
       const r = await fetchImpl(String(workerUrl).replace(/\/+$/, "") + "/runner/tokens/status", {
         method: "POST", headers: { "x-runner-key": runnerKey, "content-type": "application/json" },
-        body: JSON.stringify({ tokens, env_errors: envErrors.slice(0, 20) }),
+        body: JSON.stringify({ tokens, env_errors: envErrors.slice(0, 20),...(reserve.length?{reserve}:{}) }),
       });
       if (r.status === 200 || r.status === 404) { lastStatus = key; stats.status_posts = (stats.status_posts || 0) + (r.status === 200 ? 1 : 0); }
     } catch {}
   }
 
   const api = {
+    rateVisible(row,repoOk,ownerOk,fullApp){
+      const r=list.get(row.name);
+      if(!r?.enabled || !r.login)return false;
+      if(row.kind==='pat' && r.kind!=='app'){
+        for(const key of r.repos.keys())if(repoOk(key,r.name)&&!accessOf(r,key,false).problem)return true;
+        return false;
+      }
+      if(row.kind!=='extra_app'||r.kind!=='app'||!ownerOk(row.account))return false;
+      const x=r.insts.get(row.installation_id);
+      if(!stillApproved(r,x)||x.login!==row.account||row.state!=='approved')return false;
+      const command=fullApp?.name===r.name && fullApp.owners?.includes(x.login);
+      for(const [key,entry] of r.repos){
+        if(entry.inst!==x.id||!repoOk(key,r.name))continue;
+        if(command || !accessOf(r,key,false).problem)return true;
+      }
+      return false;
+    },
     async init({ primaryAccount = null } = {}) {
       primaryLogin = primaryAccount;
       const p = parseEnvTokens(envText);
@@ -507,7 +572,8 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       const init = { method, headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
       stats.used[name] = (stats.used[name] || 0) + 1;
       if (typeof onDispatch === "function") onDispatch();
-      return { response: await fetchImpl(API + path, init) };
+      r.jwtUsed=true;
+      return { response: await countedFetch(r,now,fetchImpl,API + path, init) };
     },
     async fullAppToken({ name, account = null, read = false } = {}) {
       const r = list.get(name);
@@ -544,6 +610,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
     ruleFor(owner, repo) { return matchRule(workerRules || envRules.rules, owner, repo); },
     internalToken() { return workerInternal !== null ? workerInternal : String(env.INTERNAL_TOKEN || ""); },
     ruleErrors() { return workerRules ? [] : envRules.errors; },
+    rateRows,rateTarget,setPrimaryMeter(handle){primaryMeter=handle;},setReserveReport(read){reserveReport=read;},
     noteReply,
     names() { return [...list.keys()]; },
     nameOf(tok) {
