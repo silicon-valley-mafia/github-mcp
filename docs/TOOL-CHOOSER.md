@@ -25,7 +25,7 @@ Use the direct tool if listed. Otherwise check the connection's catalogue before
 | Merge, tag, change executable bits or work with LFS | [git_session_open](commands/git_session_open.md) → [git_run](commands/git_run.md) → [git_push](commands/git_push.md) → [git_session_close](commands/git_session_close.md) | Local changes are not published until pushed. Defaults: 8 simultaneous sessions, 15 minutes idle, 2,000 MB per session. Sessions do not move on handover. |
 | Run a supported CLI operation | [gh_run](commands/gh_run.md) | Pass an argument array, not a shell command. Up to 50 input files, 100 MB combined. Check the subcommand's effect. |
 | Call REST or GraphQL | [github_api](commands/github_api.md) | Use a REST path, not a URL, or a GraphQL document. GET auto-paging caps at 20 pages and 5,000 items (default 1,000). Mutations require permission. |
-| Run an App-specific command | [full_app](commands/full_app.md) | Use `find`, `schema` and `accounts` first. The configured App, account access and risk ceiling (1–5) must permit the command. |
+| Run an App-specific command | [full_app](commands/full_app.md) | Use `find`, `schema` and `accounts` first. The App, account and risk ceiling (1–5) must permit it. For `update-a-repository`, `allow_forking` and `is_template` are risk 3 only on confirmed public targets; private, internal or unverified targets require risk 5. See [policy](ADMIN.md#app-commands-full_app). |
 
 ## Discovery and identity
 

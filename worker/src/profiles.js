@@ -915,7 +915,7 @@ function checkFullApp(p, args, now, opts) {
   }
   if (act !== "run") return { ok: true, effect: "read", workflows: false };
   const c0 = fullAppCatalog().get(String(args.command || ""));
-  const c = c0 ? fullAppEffective(c0, args) : null;
+  const c = c0 ? fullAppEffective(c0, args, opts?.publicRepo===true) : null;
   if (!c) return no("bad_arguments", `full_app: unknown command "${String(args.command || "").slice(0, 80)}"; find one with full_app {find: "words"}. Nothing was read or changed.`);
   const why = fullAppPolicyProblem(p.full_app, c);
   if (why) return no("full_app_policy", why + ". Nothing was read or changed.");
@@ -924,6 +924,11 @@ function checkFullApp(p, args, now, opts) {
   if (!c.installation && !c.jwt && cfg.user_signin === false) return no("user_signin_off", `full_app "${c.name}" acts as a signed-in person, and user sign-in is switched off for App "${cfg.app}" (admin page -> GitHub Apps -> Signed-in users). Nothing was read or changed.`);
   const req = fullAppRequest(c, args);
   if (req.error) return no("bad_arguments", `full_app: ${req.error}. Nothing was read or changed.`);
+  if(c.name==='create-a-repository-using-a-template' && p.repos.length){
+    const owner=req.body?.owner, name=req.body?.name;
+    if(typeof owner!=='string' || typeof name!=='string' || !profileAllowsRepo(p.repos,`${owner}/${name}`))
+      return no('repo_not_allowed','full_app: specify a destination owner and repository allowed by this connection.');
+  }
   // baOC02 review round 4 (PR #408): a repo-limited connection may run only repository commands; organization,
   // enterprise, user and app-level commands can't be tied to its repositories (reads included: they reach an
   // installation's account-wide data).

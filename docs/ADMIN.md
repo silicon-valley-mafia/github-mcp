@@ -482,7 +482,7 @@ joint project).
   re-install gets a new id and needs a new approval. Revoke stops use at the runner's next pull (about a minute).
 - **Make a new GitHub App with every permission** (2026-12-15): name here + App name on GitHub (must be unused,
   34 characters max) + optional organization, then **Create on GitHub**. The page sends GitHub an *App manifest*
-  (public App, every permission at its highest level, no webhooks); you confirm on GitHub with **Create GitHub App**;
+  (public by default, optionally private, every permission at its highest level, no webhooks); you confirm on GitHub with **Create GitHub App**;
   GitHub sends you back here and the Worker swaps the one-time code for the App's ID + private key and stores it like
   *Add a GitHub App* (key encrypted, never shown; the App's client and webhook secrets are not kept). The page then
   shows the App's install link: install it on your account or send it to a friend, then approve the installation.
@@ -598,6 +598,11 @@ organisation), **installation** id, **repositories** (`all` or `selected`, and h
 - Approve / Revoke start a profiles snapshot: the private config repo gets `profiles/connect.json`.
 
 ## App commands (full_app)
+
+- With a `-perm:` or `-cat:` restriction, GraphQL requires the exact `+graphql-query` or `+graphql-mutation` name. A wildcard is not enough. Direct denies and risk ceilings still win. Consecutive `*` collapse to one; each pattern permits at most 4 wildcards.
+- For `update-a-repository`, `allow_forking` and `is_template` qualify for risk 3 only on a verified public repository and only alongside other risk-3 fields. Private, internal and unverified targets require risk 5. A preview may read public metadata; execution checks visibility again. Template creation checks both source and destination owners.
+- App setup defaults to public so other accounts can install it. Select **Private App (owner only)** for `public: false`. Use one setup tab at a time: one pending manifest state is shared for 1 hour; another tab can replace it. The exchange code is single-use. The start route validates preference and class; the completion route checks the name again and defaults an unknown class to off.
+- At most 20 signed-in users per App. Remove a user before polling at capacity. Failed storage or user lookup triggers best-effort revocation when a client secret is available. If renewal fails, the existing access token remains usable until expiry. Check **Signed-in users** and sign in again if the warning persists.
 
 Owner 2026-12-15. Page **App commands** (`/admin/commands`). One tool, `full_app`, runs any of about 1240 GitHub REST
 commands (112 repository, organization, user and enterprise permissions) with the installation token of the

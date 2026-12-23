@@ -81,13 +81,13 @@ The `admin-browser` workflow runs `worker/test-browser/oauth-flow.mjs` in Chromi
 
 ### Optional Worker-only signing key
 
-`SIGNING_KEY_MODE=runner_key` is the default. It preserves the original signing and encryption bytes even when `MCP_SIGNING_KEY` is present. `RUNNER_KEY` always authenticates runner traffic.
+`SIGNING_KEY_MODE=runner_key` is the default. The runner also holds this key: use `separate` when signatures must protect against the runner. Both modes trim the selected signing root and require at least 16 characters after trimming. Separate mode compares trimmed values for independence. For keys without surrounding whitespace the default preserves the original signing bytes. Removing surrounding whitespace changes existing signatures; plan to reconnect clients. `RUNNER_KEY` still authenticates runner traffic and encrypts stored credentials without changing those bytes.
 
 To switch, first provision `MCP_SIGNING_KEY` as an independent random Worker secret (at least 16 characters, different from `RUNNER_KEY`). Deploy once in default mode, then set the Actions variable `SIGNING_KEY_MODE=separate` and deploy again. Check the admin page for the active mode. The deploy workflow uploads the optional secret only when present and leaves a manually provisioned Worker binding alone. Never set the signing key on the runner.
 
 **Switching modes signs every OAuth app out once.** Reconnect clients, repeat pending confirmations and request fresh file links. Separate mode also binds refresh hashes to the selected secret. Stored extra tokens, App keys, client secrets, device sign-in state and signed-in user credentials remain encrypted with `RUNNER_KEY` in both modes. Switching signing mode does not require re-entry or migration. Do not rotate `RUNNER_KEY` as part of this switch: it still protects stored credentials and authenticates the runner.
 
-If the separate secret is missing, too short or identical to the transport key, or the mode is invalid, the Worker refuses MCP, file and OAuth requests with HTTP 503. Admin status and the independently authenticated `/runner/tokens` route remain available. Restore the correct secret rather than falling back to an old key; restoring a former root can make still-valid old credentials usable again.
+If the signing root is missing or too short, the separate secret equals the transport key, or the mode is invalid, signing is blocked. Check **Worker signing mode** on the classic admin page for the configuration error. Restore the correct secret rather than falling back to an old key; restoring a former root can make still-valid old credentials usable again.
 
 **Authorization code exchange:** if `redirect_uri` was supplied at authorization, repeat that exact
 registered URI at `/oauth/token`. Omitting it or changing it returns `invalid_grant`. Only a client

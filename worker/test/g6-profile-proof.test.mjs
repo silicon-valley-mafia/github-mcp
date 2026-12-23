@@ -21,7 +21,7 @@ async function setup(t) {
   const rpc=b=>guard.fetch(new Request('https://guard.invalid/',{method:'POST',body:JSON.stringify(b)}));
   f.publish=()=>rpc({op:'doc_put',name:'profiles',text:JSON.stringify(policy)});
   await f.publish();
-  const env={MCP_KEY:key,AUDIT:'off',STATE:{
+  const env={MCP_KEY:key,RUNNER_KEY:'fixture-signing-root',AUDIT:'off',STATE:{
     async get(k){
       if(k!=='profiles')return null;
       f.reads++;

@@ -44,6 +44,8 @@ export const docsUrl = (c) => `https://docs.github.com/en/rest/${c.category}/${c
 export { FULL_APP_SOURCE };
 
 // ---------- policy ----------
+const compact = p => p.replace(/\*+/g,'*');
+const tooManyStars = p => p.split('*').length>5;
 const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUEAG]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
 // input -> "off" | { max_risk, allow, deny }; undefined = invalid. Text form: "off" | "on" (= risk 5) | "3" |
 // "3 +perm:issues +perm:pull_requests -delete-*" (+ = allow, - = deny; a bare pattern = allow). The word "tokens"
@@ -67,9 +69,11 @@ export function parseFullAppPolicy(v) {
     if (/^risk[:=]?[1-5]$/i.test(raw) && max === null) { max = Number(raw.slice(-1)); continue; }
     if (/^\d+$/.test(raw)) return undefined; // a level other than 1-5, or a second level
     const neg = raw.startsWith("-") || raw.startsWith("!");
-    const p = raw.replace(/^[-+!]/, "");
+    const source=raw.replace(/^[-+!]/, "");
+    if(source.length>120)return undefined;
+    const p = compact(source);
     const q = p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase();
-    if (!PAT_RE.test(q)) return undefined;
+    if (tooManyStars(q) || !PAT_RE.test(q)) return undefined;
     (neg ? deny : allow).push(q);
   }
   if (max === null) max = 1; // only patterns: reads of harmless data unless a level is given
@@ -79,15 +83,37 @@ export function parseFullAppPolicy(v) {
 function listOf(v) {
   if (v === undefined || v === null) return [];
   const arr = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim()).filter(Boolean)
-    .map((p) => (p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase()));
-  if (arr.length > 100 || arr.some((p) => !PAT_RE.test(p))) return undefined;
+    .map(p=>p.length>120?'':compact(p)).map((p) => (p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase()));
+  if (arr.length > 100 || arr.some((p) => tooManyStars(p) || !PAT_RE.test(p))) return undefined;
   return [...new Set(arr)];
 }
 export function policyText(p) {
   if (!p || p === "off") return "off";
   return [String(p.max_risk), ...p.allow.map((x) => "+" + x), ...p.deny.map((x) => "-" + x), ...(p.tokens ? ["tokens"] : [])].join(" ");
 }
-const globRe = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$");
+// Cache bounded, literal segments. No nested wildcard regex backtracking.
+const globs=new Map();
+function globRe(raw){
+  const g=compact(raw);
+  if(tooManyStars(g))return {test:()=>false};
+  if(!globs.has(g)){
+    const parts=g.split('*'),first=parts.shift(),last=parts.pop();
+    const test=value=>{
+      if(last===undefined)return value===first;
+      if(!value.startsWith(first)||!value.endsWith(last))return false;
+      let pos=first.length;
+      for(const part of parts){
+        const i=value.indexOf(part,pos);
+        if(i<0)return false;
+        pos=i+part.length;
+      }
+      return pos<=value.length-last.length;
+    };
+    if(globs.size>=512)globs.delete(globs.keys().next().value);
+    globs.set(g,{test});
+  }
+  return globs.get(g);
+}
 // A deny glob also matches the command's short name (gaOA01 #5: "delete-*" must catch "orgs/delete-attestations-by-id");
 // allow globs keep matching the full name only (never silently widened).
 export function patternMatches(pat, c, deny = false) {
@@ -150,7 +176,7 @@ const ARG_RISK = {
 // baOC02 round 9 (PR #408): a custom media type (diff, patch, raw, octet-stream ...) turns a harmless read into file
 // contents / code, so a risk-1 read with any accept other than plain JSON counts as a sensitive read (risk 2).
 const PLAIN_ACCEPT = new Set(["application/vnd.github+json", "application/vnd.github.v3+json", "application/json"]);
-export function effectiveCommand(c, args = {}) {
+export function effectiveCommand(c, args = {}, publicRepo=false) {
   if (c && c.risk === 1 && args && args.accept !== undefined && !PLAIN_ACCEPT.has(String(args.accept).trim().toLowerCase()))
     return { ...c, risk: 2, risk_note: `risk 2: accept "${String(args.accept).slice(0, 60)}" can return contents` };
   const rule = c && ARG_RISK[c.name];
@@ -159,7 +185,20 @@ export function effectiveCommand(c, args = {}) {
   const b = req.error ? null : req.body;
   if (!b || typeof b !== "object" || Array.isArray(b) || !Object.keys(b).length) return c;
   if (!Object.keys(b).every((k) => rule.safe.includes(k))) return c;
+  if(!publicRepo && (Object.hasOwn(b,'is_template') || Object.hasOwn(b,'allow_forking')))return c;
   return { ...c, risk: Math.min(c.risk, rule.risk), effect: rule.effect, risk_note: `risk ${rule.risk}: only ${Object.keys(b).join(", ")} changed` };
+}
+// Only GitHub metadata can attest visibility. Do not follow a renamed repository.
+export async function publicTarget(fetchImpl,path,token){
+  if(!/^\/repos\/[^/]+\/[^/]+$/.test(path))return false;
+  try{
+    const headers={accept:'application/vnd.github+json','user-agent':'custom-github-mcp'};
+    if(token)headers.authorization=`Bearer ${token}`;
+    const r=await fetchImpl('https://api.github.com'+path,{method:'GET',headers,redirect:'manual',signal:AbortSignal.timeout(10000)});
+    if(r.status!==200)return false;
+    const repo=await r.json();
+    return repo.private===false && repo.visibility==='public';
+  }catch{return false}
 }
 // null = allowed, else the reason (names the setting to change).
 export function policyProblem(policy, c) {
@@ -167,6 +206,8 @@ export function policyProblem(policy, c) {
   if (c.risk > policy.max_risk) return `"${c.name}" is risk ${c.risk} (${RISK_TEXT[c.risk]}); this connection may use full_app commands up to risk ${policy.max_risk} (admin page -> App commands)`;
   const d = policy.deny.find((p) => patternMatches(p, c, true));
   if (d) return `"${c.name}" matches this connection's full_app deny pattern "${d}" (admin page -> App commands)`;
+  if (c.method==='GRAPHQL' && policy.deny.some(p=>/^(perm|cat):/.test(p)) && !policy.allow.includes(c.name))
+    return `GraphQL cannot enforce perm: or cat: denies. Explicitly allow +${c.name} by name to use it`;
   if (policy.allow.length && !policy.allow.some((p) => patternMatches(p, c))) return `"${c.name}" is not in this connection's full_app allow patterns (${policy.allow.join(" ")})`;
   return null;
 }
@@ -305,7 +346,8 @@ export function deploymentOwners(env) {
 export function appOwnerProblem(allowed, args = {}) {
   const cmd = args.command && catalog().get(String(args.command));
   const target = cmd && actionOf(args) === 'run' ? accountOf(cmd,args) : null;
-  if ([target,args.account].some(x => x && !allowed.includes(String(x).toLowerCase())))
+  const destination=cmd?.name==='create-a-repository-using-a-template' && toRequest(cmd,args).body?.owner;
+  if ([target,args.account,destination].some(x => x && !allowed.includes(String(x).toLowerCase())))
     return 'full_app: target account is not in ALLOWED_OWNERS';
   return null;
 }
@@ -313,9 +355,9 @@ export function fullAppHeader(cfg, policy, readOnly = false, owners = null, allo
   if (!cfg || !cfg.on || !policy || policy === "off") return "";
   return encodeURIComponent(JSON.stringify({ app: cfg.app || "", r: policy.max_risk, a: policy.allow, d: policy.deny, ro: readOnly ? 1 : 0, t: policy.tokens ? 1 : 0, ...(owners ? { o: owners } : {}), ...(allowed ? { deployment: allowed } : {}) }));
 }
-const ownerGlob = (g) => new RegExp("^" + g.split("*").map((x) => x.replace(/[.+?^${}()|[\]\\/]/g, "\\$&")).join(".*") + "$", "i");
+
 export function accountVisible(owners, login) {
-  return !owners || owners.some((o) => ownerGlob(o).test(String(login || "")));
+  return !owners || owners.some((o) => globRe(o.toLowerCase()).test(String(login || "").toLowerCase()));
 }
 export function parseFullAppHeader(h) {
   if (typeof h !== "string" || !h) return null;
