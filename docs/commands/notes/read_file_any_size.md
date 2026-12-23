@@ -1,6 +1,6 @@
 ## When to use
 
-Reading any file exactly: files over GitHub's 1 MiB contents-API limit (up to 100 MB), binary files, a few lines of a big file (`lines`), a checksum only (`as: "none"`), or a picture for a vision-capable client (`as: "image"`). Prefer it over `get_file_contents` whenever exact bytes or size matter.
+Reading any file exactly: files above 1 MiB (up to 100 MiB), binary files, a few lines of a big file (`lines`), a checksum only (`as: "none"`), or a picture for a vision-capable client (`as: "image"`). Prefer it over `get_file_contents` whenever exact bytes or size matter.
 
 ## Example call
 
@@ -22,11 +22,13 @@ Reading any file exactly: files over GitHub's 1 MiB contents-API limit (up to 10
 
 A slice bigger than `max_inline_bytes` (default 30000, max 200000) carries no content; it has a `content_note`, `read_calls` (the exact follow-up calls, max 8) and `resource_links` (a `github://` link MCP clients can read with resources/read).
 
+Follow pinned `read_calls`, continuing at `read_calls_next_offset` when present. For bytes request `as:"base64"`, decode each slice separately and verify the assembled file against the original SHA-256. Do not decode a `text` field.
+
 `as` values: `auto` (default: `text` if UTF-8, else `content_base64`), `text`, `base64`, `none` (facts only), `link` (facts + `resource_links` + `read_calls`, no content), `image` (an `image` field plus the picture as an MCP image content item).
 
 ## Limits and refusals
 
-- 100 MB per file; Git LFS files return the pointer file.
+- 100 MiB (104,857,600 bytes) per file; Git LFS files return the pointer file.
 - `as: "image"`: PNG / JPEG / GIF / WebP only (judged by the bytes, not the extension), whole file (no offset/length), at most 1 MiB; otherwise a `content_note` says why (a bigger image also gets `read_calls` for base64).
 - `lines` and `offset`/`length` can't be combined (`give lines or offset/length, not both`); `numbered` only with `lines`. `lines` start at 1; an end past the last line is cut to it; a start past it is refused (`lines start at 12 but the file has 10 line(s)`).
 - A missing repository, ref or path is named in the error instead of a bare 404.

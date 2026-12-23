@@ -2,17 +2,17 @@
 
 # `github_call`
 
-[All commands](README.md) · Server and connection
+[All commands](README.md) · Server and connection · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
-| Source | this server - answered by the Worker itself (no runner needed) |
+| Source | Worker dispatcher; execution uses the target tool’s route and permissions |
 | How to call | listed in `compact` listing mode only; in the default `prefix` mode use `github` {find} / {schema} / {tool} |
 | Permission class | that of the tool it runs (`find` / `schema`: read, metadata only) |
 
 ## What it does
 
-Run any tool of this server by name, including the ones not listed directly (find them and their arguments with github_tools). Same permissions, limits and results as calling the tool itself.
+Run a permitted tool by name in compact mode. Discover it with github_tools. Put token and write keys inside arguments when supported. Verify uncertain writes before repeating.
 
 ## Arguments
 

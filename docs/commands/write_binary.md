@@ -2,7 +2,7 @@
 
 # `write_binary`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Commit one file with EXACT bytes (images, PDFs, zips, anything) to a branch, never forced. Source: content_base64 (small files), url (the runner downloads an https link), or upload_id (from upload_chunk, for big files sent in pieces). If expected_sha256 is given and the bytes differ, nothing is written. Returns commit, blob sha, size, SHA-256.
+Write one exact file (up to 100 MiB) from content_base64, HTTPS url or upload_id. Check expected_sha256 before committing. For several files use commit_files. After a lost reply verify the destination hash first.
 
 ## Arguments
 
@@ -31,8 +31,8 @@ Commit one file with EXACT bytes (images, PDFs, zips, anything) to a branch, nev
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 

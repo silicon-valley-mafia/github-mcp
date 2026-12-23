@@ -1,6 +1,6 @@
 ## When to use
 
-With `save_to` this is a write and accepts `idempotency_key`; without it this is a read. ZIP slices clamp to the inline budget. Continue at the returned offset and commit.
+With `save_to` this is a write and accepts `idempotency_key`; without it this is a read. ZIP slices clamp to the inline budget. Use the returned commit. For ZIP pass `next_offset` as `offset` and verify the joined ZIP SHA-256. For files pass `next_file_offset` as `file_offset`.
 Getting a whole folder (or the whole repository, `path: ""`) in one go - as a zip sliced into base64 parts, as file contents (`format: "files"`), or committed as a zip into another repository (`save_to`) when the client can't hold big replies.
 
 ## Example call
@@ -26,8 +26,8 @@ Next slices: same call plus `offset` = `next_offset`, `ref` = the returned `comm
 
 ## Limits and refusals
 
-- Folder at most 200 MB and 20,000 files; Git LFS files come back as pointer files (`lfs_pointers`, `lfs_note`).
-- `max_inline_bytes` default 30,000, max 200,000. A slice bigger than that is not sent (`content_note`: ask for a smaller `length`).
+- Folder at most 200 MiB and 20,000 files; Git LFS files come back as pointer files (`lfs_pointers`, `lfs_note`).
+- `max_inline_bytes` default 30,000, max 200,000. ZIP slices are clamped to this budget; do not assume the requested length was returned.
 - `format: "files"`: `file_limit` default 100, max 1,000; files that don't fit the inline budget list `read_calls` pinned to the commit. With zip, `manifest_limit` default 200, max 2,000; 0 = none.
 - Big repositories (over 150 MB, e.g. the artifacts shards): a folder is read file by file from its git tree instead
   of the whole archive - at most 2,000 files (narrow with `include` / `exclude`); the reply says `route`. The whole

@@ -16,7 +16,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { addExtraTools, SERVER_VERSION } from "../runner/server.mjs";
 import { CUSTOM_TOOLS } from "../runner/aggregator.mjs";
 import { NO_TOKEN_TOOLS } from "../runner/token-choice.mjs";
-import { baseEffect, ARG_DEPENDENT, DRY_RUN_TOOLS } from "../worker/src/profiles.js";
+import { baseEffect, ARG_DEPENDENT } from "../worker/src/profiles.js";
 import { GITHUB_TOOL, GITHUB_TOOLS_TOOL, GITHUB_CALL_TOOL } from "../worker/src/listing.js";
 import { WAKE, cell, typeOf, listing, effect } from "./gen-tools-doc.mjs";
 
@@ -124,6 +124,7 @@ function permission(c) {
   return effect(c.name);
 }
 function sourceText(c, snap) {
+  if (c.name === "github" || c.name === "github_call") return "Worker dispatcher; execution uses the target tool’s route and permissions";
   if (c.source === "worker") return "this server - answered by the Worker itself (no runner needed)";
   if (c.source === "server") return `this server - runner ${SERVER_VERSION}`;
   return `official GitHub MCP server - ${snap.source}; snapshot ${snap.snapshot_date}`;
@@ -142,9 +143,9 @@ const EXTRA_TEXT = {
   all_pages: "`all_pages` - `true` fetches the following pages too (whole pages, capped by `max_items`; the reply's `_auto_paging.next` continues exactly)",
   page_offset: "`page_offset` - with `all_pages`: resume inside a large page using `_auto_paging.next`",
   max_items: "`max_items` - with `all_pages`: stop after about this many items (default 200, max 1000)",
-  idempotency_key: "`idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying",
+  idempotency_key: "`idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).",
   keep_fields: "`keep_fields` - keep only these keys in each list item (or in the single object), dotted paths allowed, e.g. `[\"number\",\"title\",\"user.login\"]`; max 50",
-  token: "`token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)",
+  token: "`token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).",
 };
 function subActions(c) {
   const props = (c.inputSchema && c.inputSchema.properties) || {};
@@ -175,6 +176,8 @@ export function exampleCall(c) {
   const req = (c.inputSchema && c.inputSchema.required) || [];
   const args = {};
   for (const k of req) args[k] = placeholder(k, props[k]);
+  if (c.name === "push_files") args.files = [{path:"notes.txt",content:"Hello\
+"}];
   const sa = subActions(c);
   if (sa && !(sa.arg in args)) args[sa.arg] = sa.values[0];
   const call = c.source === "worker" && c.name !== "github_call" && c.name !== "github_tools" ? args : { tool: c.name, arguments: args };
@@ -228,11 +231,11 @@ export function renderPage(c, all, snap, noteText, example = null) {
   const lines = [
     GENERATED, "",
     `# \`${c.name}\``, "",
-    `[All commands](README.md) · ${groupOf(c.name)}`, "",
+    `[All commands](README.md) · ${groupOf(c.name)} · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)`, "",
     "| | |", "|---|---|",
     `| Source | ${sourceText(c, snap)} |`,
     `| How to call | ${howToCall(c)} |`,
-    `| Permission class | ${permission(c)}${ARG_DEPENDENT.has(c.name) ? " (judged per call from the arguments)" : ""}${DRY_RUN_TOOLS.has(c.name) ? " (with `dry_run: true`: read)" : ""} |`,
+    `| Permission class | ${permission(c)}${ARG_DEPENDENT.has(c.name) ? " (judged per call from the arguments)" : ""} |`,
     ...(c.source === "official" ? [`| GitHub's hints | ${c.read_only ? "read-only" : "writes"}${c.destructive ? ", may delete or overwrite" : ""} |`] : []),
     "",
     "## What it does", "",
@@ -248,10 +251,14 @@ export function renderPage(c, all, snap, noteText, example = null) {
   } else {
     const real = example ? realExample(c, example) : null;
     lines.push(
-      "## When to use", "", (c.title ? `${c.title}. ` : "") + "See \"What it does\". For calls this server can do better (exact bytes, files over 1 MiB, many files in one commit, appends, server-side edits) prefer the tools in [Files and content](README.md#files-and-content).", "",
+      "## When to use", "", c.name === "push_files"
+        ? "Commit complete text files with files[].content. For binary, deletion, a head precondition or preview/plan use [commit_files](commit_files.md) with files[].text for text."
+        : c.name === "get_file_contents"
+          ? "Read ordinary file content or an immediate directory. Inspect MCP resource items. Use [read_file_any_size](read_file_any_size.md) for exact bytes, checksums or numbered lines."
+          : (c.title || c.name) + ". Check the required arguments above and the connection’s permission class.", "",
       "## Example call", "", real ? real.call : exampleCall(c), "",
       "## Example reply", "", real ? real.reply : "The official server's reply, unchanged except for the extra arguments above (e.g. `verbosity`). Shapes follow GitHub's REST/GraphQL objects.", "",
-      "## Limits and refusals", "", "- The connection's permissions decide first (read / write / destructive class, repositories, branches): a refused call changes nothing.\n- Unknown argument names are refused (strict arguments).", "",
+      "## Limits and refusals", "", "- The connection's permissions decide first (read / write / destructive class, repositories, branches): a pre-dispatch refusal makes no change. Verify the destination after an ambiguous write.\n- Unknown argument names are refused under strict argument checking.", "",
       "## Related", "", related(c, all), "",
     );
   }
@@ -272,6 +279,7 @@ export function renderIndex(all, snap) {
     GENERATED, "",
     "# Command reference", "",
     `Every command this MCP server exposes: **${all.length}** = ${count("worker")} answered by the Worker, ${count("server")} of this server's runner (${SERVER_VERSION}) and ${count("official")} official GitHub MCP tools (snapshot ${snap.snapshot_date}). One page per command: what it does, arguments, sub-actions, an example call and reply, limits and related commands.`, "",
+    "[Choose a tool](../TOOL-CHOOSER.md) · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Preview and apply](../TOOL-CHOOSER.md#preview-and-apply)", "",
     "## How to call a command", "",
     "Most clients see only a few tools directly (prefix listing). Everything else goes through `github`:", "",
     "```json", "{ \"tool\": \"list_issues\", \"arguments\": { \"owner\": \"your-name\", \"repo\": \"your-repo\" } }", "```", "",

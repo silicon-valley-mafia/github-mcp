@@ -2,7 +2,7 @@
 
 # `server_info`
 
-[All commands](README.md) · Server and connection
+[All commands](README.md) · Server and connection · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Identify this MCP server: returns server = "custom-github-mcp", runner version, the commit it runs, when it started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.
+Identify the runner and inspect permitted diagnostics without calling GitHub. Omit view for the full permitted reply or use view:["summary"], ["rate"] or ["apps"]. Use tools/list for callable tools; own_tools is inventory only.
 
 ## Arguments
 
@@ -22,7 +22,9 @@ Identify this MCP server: returns server = "custom-github-mcp", runner version, 
 
 ## When to use
 
-To check which server and version answered, the runner's health (uploads, memory, queue, audit log), the token in use and its remaining rate limit, or the list of this server's own tools. Use it first when several GitHub connectors are attached to one client.
+Use this for identity and diagnostics, not discovery. `own_tools` is runner inventory. Use `tools/list` and the visible dispatcher to find callable tools. Missing sections are not zero balances.
+
+**Limited example (abridged):** `{"server":"custom-github-mcp","rate":{"identities":[],"totals":{"seen":false}},"own_tools":["server_info"]}`.
 
 **No arguments returns the full legacy reply plus a `views` hint.** The short `summary` is opt-in. Pass an array such as `{"view":["summary"]}` or `{"view":["rate","health"]}` to merge sections at the top level. Only arrays are advertised in the schema. At runtime a single name or comma-separated string is also accepted. Repeated choices are harmless. An unknown choice, even in a list, returns just `views` with the valid names, not an error.
 
@@ -55,7 +57,7 @@ On an owner/full connection, `rate.identities` lists the primary and reserve PAT
 
 ## Example reply
 
-Abridged (runner 0.59.0, 2026-12-12; numbers are examples):
+Owner/full example (abridged; values are illustrative):
 
 ```json
 {
@@ -83,8 +85,7 @@ Abridged (runner 0.59.0, 2026-12-12; numbers are examples):
               "commit_signing": { "default": "unsigned (signed: true asks GitHub to sign)" },
               "sources": [ { "name": "primary", "kind": "pat", "enabled": true, "remaining": 4967, "limit": 5000, "reset_at": "..." } ],
               "choice": { "argument": "token: auto | user | reserve" } },
-  "own_tools": ["read_file_any_size", "write_binary", "..."],
-  "note": "Official GitHub MCP tools are also served (writes run directly, no forms)."
+  "own_tools": ["read_file_any_size", "write_binary", "..."]
 }
 ```
 

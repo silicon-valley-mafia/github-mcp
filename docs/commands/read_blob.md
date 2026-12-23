@@ -2,7 +2,7 @@
 
 # `read_blob`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a file, or a blob sha from list_files / a tree. Returns size, SHA-256 and whether the bytes hash back to the sha; content inline for small slices (offset/length like read_file_any_size); a bigger slice lists read_calls, the exact calls that return it in parts.
+Read exact bytes by 40-character git blob SHA, not commit SHA (100 MiB max). Follow read_calls for large slices. Use read_file_any_size for paths, lines or images.
 
 ## Arguments
 
@@ -29,7 +29,7 @@ Read a git blob by its sha (up to 100 MB, exact bytes), e.g. an old version of a
 
 ## Extra arguments added by this server
 
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
