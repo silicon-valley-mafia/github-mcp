@@ -49,18 +49,24 @@ export async function appJwtWeb(appId, pemText, nowSec = Math.floor(Date.now() /
 export const validAppId = (s) => /^(\d{1,12}|Iv[0-9A-Za-z.]{6,40})$/.test(String(s || ""));
 
 // { slug, name, owner, installations: [login], installs } or { error }.
+export async function appFetch(fetchImpl,url,options){
+  const response=await fetchImpl(url,{...options,redirect:'manual',signal:AbortSignal.timeout(10000)});
+  if(response.status>=300 && response.status<400)throw Error('GitHub App request refused a redirect');
+  return response;
+}
+
 export async function checkApp(appId, pemText, fetchImpl = fetch, nowSec) {
   let jwt;
   try { jwt = await appJwtWeb(appId, pemText, nowSec); } catch (e) { return { error: `the private key cannot be used (${String((e && e.message) || e).slice(0, 80)})` }; }
   const h = { authorization: "Bearer " + jwt, accept: "application/vnd.github+json", "user-agent": "custom-github-mcp-worker", "x-github-api-version": "2022-11-28" };
-  const r = await fetchImpl("https://api.github.com/app", { headers: h });
+  const r = await appFetch(fetchImpl,"https://api.github.com/app", { headers: h });
   if (r.status === 401) return { error: "GitHub rejected the App ID / private key pair (wrong App ID, or a key of another App or a deleted key)" };
   if (r.status !== 200) return { error: `GitHub answered HTTP ${r.status} to GET /app; try again` };
   const a = await r.json().catch(() => ({}));
   const logins = [];
   let installs = 0;
   for (let page = 1; page <= 5; page++) {
-    const x = await fetchImpl(`https://api.github.com/app/installations?per_page=100&page=${page}`, { headers: h });
+    const x = await appFetch(fetchImpl,`https://api.github.com/app/installations?per_page=100&page=${page}`, { headers: h });
     if (x.status !== 200) break;
     const arr = await x.json().catch(() => []);
     if (!Array.isArray(arr)) break;

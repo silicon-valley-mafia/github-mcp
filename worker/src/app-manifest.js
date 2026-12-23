@@ -7,6 +7,7 @@
 //   4. the Worker swaps the code for the App's ID + private key (POST /app-manifests/{code}/conversions, no auth, the
 //      code works once and for 1 hour) and stores the App like "Add a GitHub App" (key sealed, never shown again).
 // The client secret and webhook secret GitHub also returns are not kept (not needed: no user sign-in, no webhooks).
+import {appFetch} from './app-key.js';
 export const MANIFEST_STATE_KV = "app_manifest_state";
 export const MANIFEST_TTL_MS = 3600000;
 
@@ -56,9 +57,9 @@ export function cleanPermissions(p) {
   return { perms: out };
 }
 
-export function buildManifest({ name, origin, permissions }) {
+export function buildManifest({ name, origin, permissions, public:listed=true }) {
   return {
-    name, url: origin, public: true,
+    name, url: origin, public: listed,
     description: "custom GitHub MCP - full-permission App; each installation is used only after the owner approves it on the admin page",
     hook_attributes: { url: `${origin}/github-app-hook-unused`, active: false },
     redirect_url: `${origin}/admin/apps`, // 2026-12-15: the GitHub Apps page
@@ -76,9 +77,10 @@ export async function manifestStart(env, b, { origin, now = () => Date.now() } =
   const cp = cleanPermissions(b && b.permissions);
   if (cp.error) return { status: 400, error: cp.error };
   if (!/^https:\/\/[^/]+$/.test(String(origin || ""))) return { status: 400, error: "the admin page must be opened over https" };
+  if(b.public!==undefined && typeof b.public!=='boolean')return {status:400,error:'public must be true or false'};
   const state = rand();
   await env.STATE.put(MANIFEST_STATE_KV, JSON.stringify({ state, until: now() + MANIFEST_TTL_MS, token_name: String(b.name || ""), prefer: b.prefer || "default", use: b.use || "off" }));
-  const manifest = buildManifest({ name, origin, permissions: cp.perms });
+  const manifest = buildManifest({ name, origin, permissions: cp.perms, public:b.public });
   const post_url = `https://github.com/${org ? `organizations/${org}/settings/apps/new` : "settings/apps/new"}?state=${state}`;
   return { ok: true, state, post_url, manifest, permissions: Object.keys(cp.perms).length };
 }
@@ -94,7 +96,7 @@ export async function takeManifestState(env, state, now = () => Date.now()) {
 // GitHub: POST /app-manifests/{code}/conversions -> { id, slug, pem, owner, ... } (201).
 export async function convertManifest(code, fetchImpl = fetch) {
   if (!/^[A-Za-z0-9_-]{8,80}$/.test(String(code || ""))) return { error: "the code from GitHub is malformed" };
-  const r = await fetchImpl(`https://api.github.com/app-manifests/${code}/conversions`, { method: "POST",
+  const r = await appFetch(fetchImpl,`https://api.github.com/app-manifests/${code}/conversions`, { method: "POST",
     headers: { accept: "application/vnd.github+json", "user-agent": "custom-github-mcp-worker", "x-github-api-version": "2022-11-28" } });
   if (r.status === 404 || r.status === 422) return { error: "GitHub did not accept the code (used already, or older than 1 hour): create the App again, or add it with App ID + key" };
   if (r.status !== 201 && r.status !== 200) return { error: `GitHub answered HTTP ${r.status} to the code exchange; try again` };
