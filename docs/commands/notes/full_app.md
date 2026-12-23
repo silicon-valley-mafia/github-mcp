@@ -40,7 +40,7 @@ then run.
 - Switched off for the server (admin page -> App commands) = hidden and refused for every connection, at once.
 - Per connection (admin page): `off` (default), or the highest risk 1-5 plus optional `+pattern` (allow only
   these) / `-pattern` (never these): command names with `*`, `perm:<permission>`, `kind:R|O|U|E`, `cat:<category>`.
-  Consecutive `*` count as one; at most 4 wildcards per pattern. With `perm:` or `cat:` denies,
+  At most 4 `*` characters per pattern, including consecutive ones. With `perm:` or `cat:` denies,
   GraphQL requires the exact `+graphql-query` or `+graphql-mutation` name; direct denies still win.
 - Every call is also judged exactly like the equivalent `github_api` request: level (read-only / read-write /
   full), repository list, write branches, protected paths, workflow files and the code guard, API rules.

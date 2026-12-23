@@ -1165,7 +1165,8 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
       const cmd=appCatalog().get(args.command);
       if(effectiveCommand(cmd,args).risk===5 && effectiveCommand(cmd,args,true).risk===3){
         const lower=checkCall(prof,name,args,callAt,{...policyOptions,publicRepo:true});
-        if(lower.ok && await publicTarget(fetch,appRequest(cmd,args).path))verdict=lower;
+        // A failed authenticated check must never retry anonymously.
+        if(lower.ok && await publicTarget(fetch,appRequest(cmd,args).path,env.MCP_GH_PAT?.trim()))verdict=lower;
       }
     }
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;

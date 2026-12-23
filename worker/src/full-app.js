@@ -46,16 +46,23 @@ export { FULL_APP_SOURCE };
 // ---------- policy ----------
 const compact = p => p.replace(/\*+/g,'*');
 const tooManyStars = p => p.split('*').length>5;
+export const APP_PATTERN_ERROR='App commands: use at most 4 * wildcards per pattern.';
+export function overWildcardLimit(value){
+  const fields=value && typeof value==='object' ? [value.allow,value.deny] : [value];
+  return fields.some(field=>(Array.isArray(field)?field:String(field??'').split(/[\s,]+/))
+    .some(pattern=>tooManyStars(String(pattern))));
+}
 const PAT_RE = /^(perm:[a-z0-9_]{1,80}|kind:[ROUEAG]|cat:[a-z0-9-]{1,60}|[a-z0-9*/-]{1,120})$/;
 // input -> "off" | { max_risk, allow, deny }; undefined = invalid. Text form: "off" | "on" (= risk 5) | "3" |
 // "3 +perm:issues +perm:pull_requests -delete-*" (+ = allow, - = deny; a bare pattern = allow). The word "tokens"
 // lets the connection see credentials in replies (show_tokens; baOC02 review: never the caller's own choice).
-export function parseFullAppPolicy(v) {
+export function parseFullAppPolicy(v, stored=false) {
   if (v === null || v === undefined || v === "" || v === false) return "off";
+  if(!stored && overWildcardLimit(v))return undefined;
   if (typeof v === "object" && !Array.isArray(v)) {
     const r = Number(v.max_risk);
     if (!Number.isInteger(r) || r < 1 || r > 5) return undefined;
-    const allow = listOf(v.allow), deny = listOf(v.deny);
+    const allow = listOf(v.allow,stored), deny = listOf(v.deny,stored);
     if (allow === undefined || deny === undefined) return undefined;
     return { max_risk: r, allow, deny, ...(v.tokens === true ? { tokens: true } : {}) };
   }
@@ -71,20 +78,20 @@ export function parseFullAppPolicy(v) {
     const neg = raw.startsWith("-") || raw.startsWith("!");
     const source=raw.replace(/^[-+!]/, "");
     if(source.length>120)return undefined;
-    const p = compact(source);
+    const p = stored && tooManyStars(source) ? source : compact(source);
     const q = p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase();
-    if (tooManyStars(q) || !PAT_RE.test(q)) return undefined;
+    if (!PAT_RE.test(q)) return undefined;
     (neg ? deny : allow).push(q);
   }
   if (max === null) max = 1; // only patterns: reads of harmless data unless a level is given
   if (allow.length > 100 || deny.length > 100) return undefined;
   return { max_risk: max, allow: [...new Set(allow)], deny: [...new Set(deny)], ...(tokens ? { tokens: true } : {}) };
 }
-function listOf(v) {
+function listOf(v,stored) {
   if (v === undefined || v === null) return [];
   const arr = (Array.isArray(v) ? v : String(v).split(/[\s,]+/)).map((x) => String(x).trim()).filter(Boolean)
-    .map(p=>p.length>120?'':compact(p)).map((p) => (p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase()));
-  if (arr.length > 100 || arr.some((p) => tooManyStars(p) || !PAT_RE.test(p))) return undefined;
+    .map(p=>p.length>120?'':stored && tooManyStars(p)?p:compact(p)).map((p) => (p.startsWith("kind:") ? "kind:" + p.slice(5).toUpperCase() : p.toLowerCase()));
+  if (arr.length > 100 || arr.some((p) => !PAT_RE.test(p))) return undefined;
   return [...new Set(arr)];
 }
 export function policyText(p) {
@@ -117,6 +124,8 @@ function globRe(raw){
 // A deny glob also matches the command's short name (gaOA01 #5: "delete-*" must catch "orgs/delete-attestations-by-id");
 // allow globs keep matching the full name only (never silently widened).
 export function patternMatches(pat, c, deny = false) {
+  // Do not compile legacy oversized globs or turn a deny into a no-op.
+  if(tooManyStars(pat))return deny;
   if (pat.startsWith("perm:")) return c.perms.some((p) => p.perm === pat.slice(5));
   if (pat.startsWith("kind:")) return c.kinds.includes(pat.slice(5));
   if (pat.startsWith("cat:")) return c.category === pat.slice(4);
@@ -363,7 +372,7 @@ export function parseFullAppHeader(h) {
   if (typeof h !== "string" || !h) return null;
   try {
     const j = JSON.parse(decodeURIComponent(h));
-    const p = parseFullAppPolicy({ max_risk: j.r, allow: j.a, deny: j.d, tokens: j.t === 1 });
+    const p = parseFullAppPolicy({ max_risk: j.r, allow: j.a, deny: j.d, tokens: j.t === 1 },true);
     if (!p || p === "off") return null;
     const owners = Array.isArray(j.o) ? j.o.filter((x) => typeof x === "string" && x).slice(0, 200) : null;
     return { app: typeof j.app === "string" ? j.app : "", policy: p, readOnly: j.ro === 1, owners,

@@ -1688,8 +1688,8 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   const runnerKey = process.env.RUNNER_KEY;
   const token = process.env.MCP_GH_PAT;
-  if (!runnerKey || runnerKey.length < 16 || !token) {
-    console.error("RUNNER_KEY (>= 16 chars) and MCP_GH_PAT are required");
+  if (!runnerKey || runnerKey.trim().length < 16 || !token) {
+    console.error("RUNNER_KEY (>= 16 chars after trimming) and MCP_GH_PAT are required");
     process.exit(1);
   }
   const gh = makeGh(token);

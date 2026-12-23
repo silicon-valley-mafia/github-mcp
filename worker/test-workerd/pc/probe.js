@@ -35,6 +35,6 @@ export default {
     if (path === '/observe') return env.PC_HUB.get(env.PC_HUB.idFromName('home')).fetch('https://pc.internal/observe');
     if (!['/mcp','/pc/connect'].includes(path) || env.PC_PROVIDER !== 'on') return new Response(null,{status:404});
     return worker.fetch(request, { PC_PROVIDER: env.PC_PROVIDER, PC_HUB: env.PC_HUB,
-      PC_CONNECTIONS: env.PC_CONNECTIONS, MCP_KEY: env.MCP_KEY, PROFILES: 'off' }, ctx);
+      PC_CONNECTIONS: env.PC_CONNECTIONS, MCP_KEY: env.MCP_KEY, RUNNER_KEY: 'synthetic-pc-probe-only', PROFILES: 'off' }, ctx);
   }
 };

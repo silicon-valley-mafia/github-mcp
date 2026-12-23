@@ -5,7 +5,7 @@ import {manifestStart,convertManifest} from '../src/app-manifest.js';
 import {deviceStart,devicePoll,storeUserToken,refreshUserTokens,userTokensView,userTokensForRunner,DEVICE_KV} from '../src/app-device.js';
 import {sealToken} from '../src/extra-tokens.js';
 import {signingRoot,signingStatus} from '../src/signing-key.js';
-import {appOwnerProblem,accountVisible,catalog,effectiveCommand,parseFullAppPolicy,policyProblem,graphqlCommand} from '../src/full-app.js';
+import {appOwnerProblem,accountVisible,catalog,effectiveCommand,parseFullAppPolicy,policyProblem,graphqlCommand,patternMatches,fullAppHeader,parseFullAppHeader} from '../src/full-app.js';
 import {checkCall,normalizeProfile} from '../src/profiles.js';
 import {PATTERNS} from '../src/secret-patterns.js';
 import worker from '../src/index.js';
@@ -60,6 +60,26 @@ test('6j: normalize repeated wildcards and bound command and owner patterns',()=
   assert.equal(accountVisible(['Ex***am*le'],'example'),true);
   assert.equal(accountVisible(['ab*bc'],'abc'),false);
   assert.equal(policyProblem(parseFullAppPolicy('5 +up*date*rep*ory'),catalog().get('update-a-repository')),null);
+});
+
+test('6j: reject new oversized patterns; existing denies match all and allows match none',()=>{
+  const command=catalog().get('update-a-repository');
+  for(const pattern of ['*****','*a*b*c*d*']){
+    assert.equal(parseFullAppPolicy(`5 -${pattern}`),undefined);
+    assert.equal(patternMatches(pattern,command,true),true);
+    assert.equal(patternMatches(pattern,command,false),false);
+    for(const field of ['allow','deny']){
+      const rule={max_risk:5,allow:[],deny:[],[field]:[pattern]};
+      assert.equal(parseFullAppPolicy(rule),undefined);
+      for(const saved of [rule,`5 ${field==='deny'?'-':'+'}${pattern}`]){
+        const policy=normalizeProfile({tier:'full',full_app:saved}).full_app;
+        const wire=parseFullAppHeader(fullAppHeader({on:true,app:'example'},policy));
+        for(const p of [policy,wire.policy]){
+          assert.match(policyProblem(p,command),field==='deny'?/deny pattern/:/not in .*allow/);
+        }
+      }
+    }
+  }
 });
 
 test('6j: verify template destination, including leftover params; ignore caller visibility hints',()=>{

@@ -5,6 +5,7 @@ import {readCron,recentSettings} from './cron-state.js';
 import { nextPage, nextAsset } from './admin-next/page.js';
 import { cachedQuota, quotaStatus, quotaRules, quotaSettings } from './cf-quota.js';
 import {signingStatus} from './signing-key.js';
+import {overWildcardLimit,APP_PATTERN_ERROR} from './full-app.js';
 // Admin page for per-connection permissions (TODO #76 Part B). Owner rulings 2026-12-01:
 // - Off by default. Turned on only by the workflow admin-enable.yml and off by admin-disable.yml.
 // - Login = one-time passcode (from the enable run) + master password (secret ADMIN_MASTER_PASSWORD).
@@ -680,6 +681,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings, checkE
     for (const id of ids) {
       const row = cfg.connections[id];
       if (!row || typeof row !== "object" || Array.isArray(row)) return j({ error: `${id}: profile object required` }, 400);
+      if (overWildcardLimit(row.full_app)) return j({error:APP_PATTERN_ERROR},400);
       const t = row.tier;
       if (t !== undefined && !TIERS.includes(t)) return j({ error: `${id}: tier must be one of ${TIERS.join(", ")}` }, 400);
     }
@@ -1028,7 +1030,8 @@ async function handleAdminLocked(request, env, path, deps) {
     const invalid = parseWorkflowWrites(profile.workflow_writes) === undefined || parseExtraTokens(profile.extra_tokens) === undefined ||
       parseTokenAccess(profile.token_access) === undefined || parseFullAppPolicy(profile.full_app) === undefined ||
       parseIdleDays(profile.oauth_idle_days) === undefined || tokenAccessProblem(profile);
-    return j({ current, row_rev:await connectionRevision(data,id), stored: Object.hasOwn(data.connections, id), after: normalizeProfile(profile, current.tier), assessment, invalid: !!invalid });
+    return j({ current, row_rev:await connectionRevision(data,id), stored: Object.hasOwn(data.connections, id), after: normalizeProfile(profile, current.tier), assessment, invalid: !!invalid,
+      ...(overWildcardLimit(profile.full_app)?{invalidReason:APP_PATTERN_ERROR}:{}) });
   }
   if (path === '/admin/manifest-post' && request.method === 'GET') return manifestHandoff();
   if(path==='/admin/api/pc-fallback') {
@@ -1407,6 +1410,7 @@ async function handleAdminLocked(request, env, path, deps) {
       if (parseTokenChoice(p.token_choice) === undefined) return j({ error: "token_choice must be auto, user or reserve" }, 400);
       if (parseTokenAccess(p.token_access) === undefined) return j({ error: "GitHub tokens it may use: default, or a list of main, reserve and extra token names (to block everything, switch the connection off)" }, 400);
       { const tp = tokenAccessProblem(p); if (tp) return j({ error: tp }, 400); }
+      if (overWildcardLimit(p.full_app)) return j({error:APP_PATTERN_ERROR},400);
       if (parseFullAppPolicy(p.full_app) === undefined) return j({ error: "App commands: off, or a risk level 1-5 optionally followed by +pattern (allow) / -pattern (deny), e.g. \"3 +perm:issues -delete-*\"" }, 400);
       data.connections[b.id] = normalizeProfile(p, profileFor(data, b.id, env).tier);
       const idl = data.connections[b.id].oauth_idle_days;
@@ -1469,6 +1473,7 @@ async function handleAdminLocked(request, env, path, deps) {
       return j({ ok: true, cfg: next, note: on ? "applies to the next call (the tool list follows within 60 s)" : "refused for every connection from the next call (the tool list follows within 60 s)", ...(warning ? { warning } : {}) });
     }
     if (b.action === "policy") {
+      if (overWildcardLimit(b.full_app)) return j({error:APP_PATTERN_ERROR},400);
       if (!/^[a-f0-9]{16}$/.test(String(b.id || ""))) return j({ error: "id must be a 16-hex connection id" }, 400);
       const pol = parseFullAppPolicy(b.full_app);
       if (pol === undefined) return j({ error: "App commands: off, or a risk level 1-5 then optional +pattern / -pattern, e.g. \"3 +perm:issues -delete-*\"" }, 400);
@@ -1499,6 +1504,7 @@ async function handleAdminLocked(request, env, path, deps) {
     }
     // second pass (gaAA01 #20): how many commands a policy text allows, by risk (live count next to the chips)
     if (b.action === "count") {
+      if (overWildcardLimit(b.full_app)) return j({error:APP_PATTERN_ERROR},400);
       const pol = parseFullAppPolicy(b.full_app);
       if (pol === undefined) return j({ error: "not a valid App commands setting" }, 400);
       const by = {}; let n = 0;

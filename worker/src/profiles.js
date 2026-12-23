@@ -325,7 +325,7 @@ export function normalizeProfile(p = {}, fallbackTier = DEFAULT_TIER) {
     // the reserve app, extra tokens per extra_tokens) | ["main" | "reserve" | extra token names]; invalid = default.
     token_access: parseTokenAccess(p.token_access) ?? "default",
     // 2026-12-15 full_app (the full-permission App's command tool): "off" (default) | { max_risk 1-5, allow, deny }.
-    full_app: parseFullAppPolicy(p.full_app) ?? "off",
+    full_app: parseFullAppPolicy(p.full_app,true) ?? "off",
     // 2026-12-15 (owner: "nice to have, by default allow"): true = forks, repositories made from a template and fork
     // syncs (they bring in another repository's files, workflow files included, without naming them) need workflow
     // writes ON for this connection, like full_app. Default false = allowed as before.

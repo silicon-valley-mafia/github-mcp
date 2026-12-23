@@ -89,6 +89,8 @@ To switch, first provision `MCP_SIGNING_KEY` as an independent random Worker sec
 
 If the signing root is missing or too short, the separate secret equals the transport key, or the mode is invalid, signing is blocked. Check **Worker signing mode** on the classic admin page for the configuration error. Restore the correct secret rather than falling back to an old key; restoring a former root can make still-valid old credentials usable again.
 
+When signing is blocked, `/mcp`, `/mcp/files/*` and `/oauth/*` return HTTP 503. Admin and the independently authenticated `/runner/tokens` route remain available. Deployment stops before Cloudflare changes if `RUNNER_KEY` has fewer than 16 characters after trimming or has leading or trailing whitespace.
+
 **Authorization code exchange:** if `redirect_uri` was supplied at authorization, repeat that exact
 registered URI at `/oauth/token`. Omitting it or changing it returns `invalid_grant`. Only a client
 that used its sole registered URI implicitly may omit it at exchange too.
