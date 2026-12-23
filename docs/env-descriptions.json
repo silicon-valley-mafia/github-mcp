@@ -180,6 +180,7 @@
     "FULL_APP_TOOL": "Standalone runner: set on with FULL_APP_NAME and no WORKER_URL to enable App commands. Otherwise disabled locally.",
     "FULL_APP_NAME": "Name of the configured App to use for local full_app commands; required for local opt-in.",
     "FULL_APP_MAX_RISK": "Local App command risk ceiling, clamped to 1–5; default 5. Hosted connections use their own policy.",
+    "GH_APP_ACCOUNT": "Optional reserve installation login for rate reporting when the account is not returned. Unset by default.",
     "GH_APP_ID": "Reserve GitHub App identifier.",
     "GH_APP_INSTALLATION_ID": "Pin the reserve App installation instead of selecting it at startup.",
     "GH_APP_PRIVATE_KEY": "Reserve App signing key in PEM format.",
