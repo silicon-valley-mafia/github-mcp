@@ -15,7 +15,7 @@ import path from "node:path";
 import { inspect } from "node:util";
 import { readMemory, memoryPct } from "./memory-guard.mjs";
 import { runtimeId } from "./runtime-id.mjs";
-import { ownSecrets, PATTERNS } from "./redact.mjs";
+import { ownSecrets, PATTERNS, statsError, statsFailure } from "./redact.mjs";
 
 const MB = 1048576;
 const REPO_RE = /^([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})$/;
@@ -313,10 +313,10 @@ export function makeLiveLog({ gh, commit, redact = (s) => s, config = liveLogCon
         if (version) sent = snap;
         return { ok: true, path: p, bytes: Buffer.byteLength(text) };
       } catch (e) {
-        st.failures++; st.last_error = safe ? errorCode(e) : String((e && e.message) || e).slice(0, 160);
+        st.failures++; st.last_error = safe ? errorCode(e) : statsFailure(e);
         try { log(`live log upload failed: ${st.last_error}`); } catch {}
         if (safe) tell("failed", reason, st.last_error);
-        return { ok: false, error: st.last_error };
+        return { ok: false, error: safe ? st.last_error : statsError(e) };
       } finally { busy = null; }
     });
     return busy;

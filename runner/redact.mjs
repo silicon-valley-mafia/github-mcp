@@ -39,6 +39,14 @@ export function statsError(error, limit = 160) {
     .slice(0, limit);
 }
 
+// Keep a bounded category separate from free-form upstream text.
+export function statsFailure(error, limit = 160) {
+  const status=error?.status;
+  const kind=Number.isInteger(status)&&status>=100&&status<=599 ? `HTTP ${status}` :
+    error?.syscall ? 'system' : error?.name==='TimeoutError' ? 'timeout' : '';
+  return kind ? `${kind}: ${statsError(error,limit-kind.length-2)}` : statsError(error,limit);
+}
+
 export function redactMode(env = process.env) {
   const v = String(env.REDACT_PATTERNS ?? "").trim().toLowerCase();
   return REDACT_MODES.includes(v) ? v : "logs";

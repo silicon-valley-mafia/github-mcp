@@ -70,6 +70,22 @@ test("Worker forwards the list as headers; a client's own copies are replaced", 
     assert.equal(forwarded.length, 1);
     assert.equal(forwarded[0].headers["x-mcp-token-access"], acc, JSON.stringify(p));
     assert.equal(forwarded[0].headers["x-mcp-tokens"], ex, JSON.stringify(p));
+    assert.equal(forwarded[0].headers['x-mcp-info-owner'],p.tier==='full'?'1':undefined);
+  }
+});
+
+test('6i: profiles off admits secondary keys without granting owner diagnostics',async()=>{
+  _resetMemory();_resetSettings();
+  const second='secondary-key-0000000000';
+  const env={MCP_KEY:`${MCP_KEY},${second}`,RUNNER_KEY,PROFILES:'off',STATE:kv(),AUDIT:'off'};
+  env.STATE.m.set('runner',JSON.stringify({url:TUNNEL,run_id:'7',at:Date.now()}));
+  for(const key of [MCP_KEY,second])for(const name of ['server_info','list_files']){
+    forwarded=[];
+    await worker.fetch(new Request('https://w.example.workers.dev/mcp',{method:'POST',
+      headers:{authorization:`Bearer ${key}`,'content-type':'application/json','x-mcp-info-owner':'1'},
+      body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name,arguments:{}}})}),env,{waitUntil(){}});
+    assert.equal(forwarded.length,1);
+    assert.equal(forwarded[0].headers['x-mcp-info-owner'],key===MCP_KEY?'1':undefined);
   }
 });
 
@@ -80,16 +96,17 @@ test('server_info: only the Worker selects rate scope and owner visibility',asyn
     const env={MCP_KEY,RUNNER_KEY,GH_REPO:'o/github-mcp',STATE:kv(),AUDIT:'off'};
     env.STATE.m.set('runner',JSON.stringify({url:TUNNEL,run_id:'7',at:Date.now()}));
     env.STATE.m.set('profiles',JSON.stringify({version:1,seeded:'x',connections:{[await keyId(MCP_KEY)]:{
-      tier,repos:['o/one'],token_access:['main'],token_choice:'user'
+      tier,repos:['o/one'],token_access:['main'],token_choice:'user',deny_tools:['patch_text']
     }}}));
     forwarded=[];
     await worker.fetch(new Request('https://w.example.workers.dev/mcp',{method:'POST',
-      headers:{authorization:`Bearer ${MCP_KEY}`,'content-type':'application/json','x-mcp-info-owner':'1','x-mcp-rate-scope':'forged'},
+      headers:{authorization:`Bearer ${MCP_KEY}`,'content-type':'application/json','x-mcp-info-owner':'1','x-mcp-rate-scope':'forged','x-mcp-tool-scope':'forged'},
       body:JSON.stringify({jsonrpc:'2.0',id:10,method:'tools/call',params:{name:'server_info',arguments:{}}})}),env,{waitUntil(){}});
     const h=forwarded[0].headers;
     assert.equal(h['x-mcp-info-owner'],tier==='full'?'1':undefined);
     if(tier==='full')assert.equal(h['x-mcp-rate-scope'],undefined);
     else{
+      assert.deepEqual(JSON.parse(decodeURIComponent(h['x-mcp-tool-scope'])),{rules:[{tier,allow_tools:[],deny_tools:['patch_text']}],fullApp:false});
       assert.deepEqual(JSON.parse(decodeURIComponent(h['x-mcp-rate-scope'])).repos,[['o/one']]);
       assert.equal(h['x-mcp-token-pin'],'user');
       assert.equal(h['x-mcp-token-access'],'main');

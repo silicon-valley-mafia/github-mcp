@@ -68,7 +68,7 @@ test("GET: dropped connection then 200 -> answer; network error every time -> th
   reset();
   const ok = rig([new TypeError("fetch failed"), reply(200, '{"b":2}')]);
   assert.deepEqual((await ok.gh("GET", "/x")).data, { b: 2 });
-  assert.match(ghRetryStats.last.why, /^network: fetch failed/);
+  assert.equal(ghRetryStats.last.why, "network");
   const bad = rig([new TypeError("fetch failed")]);
   await assert.rejects(bad.gh("GET", "/x"), /fetch failed/);
   assert.equal(bad.calls.length, 3);
