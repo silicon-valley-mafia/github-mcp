@@ -26,6 +26,8 @@ export class PolicyBook extends DurableObject {
   reseed(expected,prior) { return this.#book.reseed(expected,prior); }
   writerRead(stop=false) { return this.#book.writerRead(stop); }
   markStop(stamp) { return this.#book.markStop(stamp); }
+  confirmStop(text) { return this.#book.confirmStop(text); }
+  clearStopIntent(expected,prior,stamp) { return this.#book.clearStopIntent(expected,prior,stamp); }
   retry() { return this.#book.retry(); }
   commit(baseDigest, text, kind) { return this.#book.commit(baseDigest, text, kind); }
   async fetch() { return new Response('not found', { status: 404 }); }

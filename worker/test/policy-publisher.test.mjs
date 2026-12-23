@@ -10,6 +10,97 @@ async function fixture(t) {
   const p=publisher(t,kv),seed=await p.book.seed(kv.value);
   return {...p,kv,writes,seed,activate:async()=>assert.equal((await p.book.setMode('book',seed.digest)).ok,true)};
 }
+test('6h: a failed Stop mark leaves only the preparation lease, not a permanent fence',bookOptions,async t=>{
+  const {book,activate,seed,kv,reopen}=await fixture(t);await activate();
+  let now=Date.now(),release,entered;
+  t.mock.method(Date,'now',()=>now);
+  t.mock.timers.enable({apis:['setTimeout']});
+  const started=new Promise(r=>entered=r),put=kv.put.bind(kv);
+  kv.put=(k,v)=>{entered();return new Promise(r=>release=()=>r(put(k,v)))};
+  const saving=book.commit(seed.digest,doc(1),'app');
+  await started;t.mock.timers.tick(10000);
+  const saved=await saving;
+  assert.equal(await book.markStop(new Date(now).toISOString()),false);
+  kv.put=put;release();await new Promise(r=>setImmediate(r));
+  now+=60001;
+  assert.equal((await reopen().commit(saved.digest,doc(2),'app')).published,true);
+});
+
+test('6h: expired unconfirmed stamp unblocks writes; confirmed KV Stop wins past expiry',bookOptions,async t=>{
+  let now=Date.now();
+  t.mock.method(Date,'now',()=>now);
+  for(const completed of [false,true]){
+    const f=await fixture(t);await f.activate();
+    const stamp=new Date(now).toISOString();
+    assert.equal(await f.book.markStop(stamp),true);
+    if(completed)f.kv.value=JSON.stringify({connections:{},updated_at:stamp,paused:{at:stamp,ids:[]},policy_stop:stamp});
+    now+=599999;
+    if(!completed)assert.equal((await f.book.writerRead()).fenced,true);
+    now++;
+    const next=f.reopen(),head=await next.writerRead();
+    if(completed)assert.equal(JSON.parse(head.text).paused.at,stamp);
+    else assert.equal((await next.commit(head.digest,doc(4),'app')).published,true);
+  }
+});
+
+test('6h: owner clear requires fresh intent, both digests and confirmation, never resumes',bookOptions,async t=>{
+  const f=await fixture(t);await f.activate();
+  const env={POLICY_COPY:'on',POLICY_FOLLOW:'on',STATE:f.kv,POLICY_BOOK:{idFromName:n=>n,get:()=>f.book}};
+  const stamp=new Date().toISOString();
+  await f.book.markStop(stamp);
+  const proof=await policyResponse(env,'digests',()=>[]);
+  assert.equal(proof.stop_intent,stamp);
+  const clear=changes=>policyControl(env,'clear-stop',{confirm:'clear-stop',intent:stamp,from:'book',digest:proof.kv_digest,prior:proof.digest,...changes},()=>[]);
+  for(const x of [{confirm:''},{prior:'0'.repeat(64)},{digest:'1'.repeat(64)},{intent:'old'}])
+    assert.equal((await clear(x)).ok,false);
+  assert.equal((await clear()).ok,true);
+  assert.equal((await clear()).ok,false);
+  assert.deepEqual(f.writes,[]);
+  await f.book.markStop(stamp);
+  f.kv.value=JSON.stringify({connections:{},paused:{at:stamp,ids:[]},policy_stop:stamp});
+  const live=await policyResponse(env,'digests',()=>[]);
+  assert.equal((await clear({digest:live.kv_digest})).ok,false);
+  assert.equal(JSON.parse(f.kv.value).paused.at,stamp);
+});
+
+test('6h: Stop bypasses a hung publication in five seconds and repairs its late overwrite',bookOptions,async t=>{
+  const {book,activate,seed,kv,reopen}=await fixture(t);await activate();
+  const get=kv.get.bind(kv),put=kv.put.bind(kv);
+  kv.get=async(k,kind)=>kind==='json'?JSON.parse(kv.value):get(k);
+  t.mock.timers.enable({apis:['setTimeout']});
+  let release,entered;
+  const started=new Promise(r=>entered=r);
+  kv.put=(k,v)=>{kv.put=put;entered();return new Promise(r=>release=()=>r(put(k,v)))};
+  const save=book.commit(seed.digest,doc(1),'app');
+  await started;
+  const env=writerScope({STATE:kv},()=>book);
+  const loading=loadForWrite(env,true);
+  t.mock.timers.tick(5000);
+  const data=await loading;
+  data.paused={at:new Date().toISOString(),ids:[]};
+  data.code_guard={lock:true};
+  assert.equal((await policyTxn(env,'stop',data)).emergency,true);
+  assert.equal(JSON.parse(kv.value).policy_stop,data.paused.at);
+  release();await save;
+  await book.retry();
+  const restored=JSON.parse(kv.value);
+  assert.equal(restored.paused.at,data.paused.at);
+  assert.equal(restored.code_guard.lock,true);
+  assert.equal(restored.n,1);
+  assert.equal(JSON.parse((await reopen().writerRead()).text).paused.at,data.paused.at);
+});
+
+test('6h: emergency KV success is not refused when Book operations are unreachable',bookOptions,async()=>{
+  const unavailable=async()=>{throw Error('offline')};
+  const book={writerRead:unavailable,markStop:unavailable,confirmStop:unavailable};
+  let saved;
+  const env=writerScope({STATE:{get:async()=>JSON.parse(doc(0)),put:async(k,v)=>saved=JSON.parse(v)}},()=>book);
+  const data=await loadForWrite(env,true);
+  data.paused={at:new Date().toISOString(),ids:[]};
+  assert.equal((await policyTxn(env,'stop',data)).emergency,true);
+  assert.equal(saved.policy_stop,data.paused.at);
+});
+
 test('F2 abandoned Stop blocks at 59999 ms and permits a save at 60000 ms across restart',bookOptions,async t=>{
   const {book,activate,seed,reopen,writes}=await fixture(t);await activate();
   let now=1800000000000;

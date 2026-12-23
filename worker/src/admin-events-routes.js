@@ -110,7 +110,7 @@ export function prunePending(s) {
   try {
     if (!s || !Array.isArray(s.pending) || !s.pending.length) return;
     let lost = 0;
-    s.pending = s.pending.filter((e) => { if (!e) return false; if (refused.has(e.id)) { lost += 1; return false; } return !queued.has(e.id); });
+    s.pending = s.pending.filter((e) => { if (!e || !isId(e.id) || refused.has(e.id)) { lost += 1; return false; } return !queued.has(e.id); });
     if (lost) s.pending_dropped = (Number(s.pending_dropped) || 0) + lost;
   } catch {}
 }
@@ -122,7 +122,7 @@ export function prunePending(s) {
 // that copy to the queue once more. It returns at once; the work runs in the background (no KV call, nothing
 // under any lock waits for it). What the queue did not take is told to it as dropped; if the queue cannot be
 // told either, it is only logged.
-const unsettledOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && typeof e.id === "string" && typeof e.at === "string" && !settled(e.id))
+const unsettledOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && isId(e.id) && typeof e.at === "string" && !settled(e.id))
   .map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000), ...(typeof e.arch === "string" ? { arch: e.arch.slice(0, 2000) } : {}) }));
 export function lastOffer(env, s) {
   try {
@@ -159,7 +159,7 @@ const archText = (e) => (typeof e.arch === "string" && e.arch ? e.arch : typeof 
 // The archive record of one receipt: built from these three fields only, whatever else the entry holds.
 const receiptsOf = (s) => (s && Array.isArray(s.pending) ? s.pending
   : (s && Array.isArray(s.log) ? s.log : []).slice().reverse()) // a doc without the list: its log lines, oldest first
-  .filter((e) => e && typeof e.id === "string" && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, text: archText(e) }));
+  .filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, text: archText(e) }));
 const settled = (id) => queued.has(id) || refused.has(id);
 
 // Offer the doc's receipts to the queue, OFFER_CHUNK at a time. A receipt counts as handed over only when the
@@ -240,7 +240,7 @@ const MAIN_ONLY = 'event files: this version writes with the main token only; se
 function depsFor(opts, max = 0) {
   const f = (opts && opts.fetch) || ((...a) => fetch(...a));
   const d = { now: (opts && opts.now) || (() => Date.now()), calls: 0, maxBytes: WEEK_FILE_MAX, bindSha: true, strict: true };
-  d.fetch = (...a) => { if (max && d.calls >= Math.max(0, max)) throw new Error("call budget used up"); d.calls += 1; return f(...a); };
+  d.fetch = (...a) => { if (max && d.calls >= Math.max(0, max)) throw Object.assign(new Error("call budget used up"),{budget:true}); d.calls += 1; return f(...a); };
   return d;
 }
 const identityError = (id) => ({ error: clean(id.error), status: id.policy ? 403 : 502 });
@@ -542,6 +542,10 @@ export async function eventsPost(env, b, opts = {}) {
   if (has(body, "rev") && body.rev !== old.rev) return { status: 400, body: { error: "The saved settings changed since this page loaded them. Nothing was changed. Check what is saved now and save again.", rev: old.rev, changed: true } };
   // the name that was sent is never repeated in the answer
   if (cfg.identity !== "main") return { status: 400, body: { error: 'identity: only "main" (the main token) can be chosen in this version' } };
+  if (cfg.on) {
+    const why = await opts.repoWritable(env,cfg.repo,true);
+    if (why) return {status:400,body:{error:clean(why)}};
+  }
   const same = old.on === cfg.on && old.repo === cfg.repo && old.branch === cfg.branch && old.identity === cfg.identity;
   if (same) return { status: 200, body: { ok: true, unchanged: true, cfg: { ...cfg, rev: old.rev } } }; // nothing to store: no KV write, no log line
   // The queue object takes the change first and gives it its revision (one higher than before). Only then is it

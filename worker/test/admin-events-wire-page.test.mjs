@@ -52,7 +52,7 @@ function github({ repo = REPO, branch = "main" } = {}) {
     if (g.status) return res(g.status, { message: "refused <b>by</b> the test" });
     const p = decodeURIComponent(url.pathname);
     if (p === `/repos/${repo}/branches/${branch}`) return res(200, { name: branch });
-    if (p === `/repos/${repo}`) return res(200, { full_name: repo });
+    if (p === `/repos/${repo}`) return res(200, { full_name: repo, private:true });
     const pre = `/repos/${repo}/contents/`;
     if (!p.startsWith(pre)) return res(404, { message: "Not Found" });
     const path = p.slice(pre.length);
@@ -75,7 +75,7 @@ function github({ repo = REPO, branch = "main" } = {}) {
   return g;
 }
 const realFetch = globalThis.fetch;
-test.beforeEach(() => { globalThis.fetch = async () => new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
+test.beforeEach(() => { globalThis.fetch = async u => [`https://api.github.com/repos/${REPO}`,"https://api.github.com/repos/me/other"].includes(String(u)) ? Response.json({private:true}) : new Response("{}", { status: 404, headers: { "content-type": "application/json" } }); });
 test.after(() => { globalThis.fetch = realFetch; });
 
 // The card's script in a vm: $ gives stand-in elements, api calls the real Worker with the session cookie.
