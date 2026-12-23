@@ -30,7 +30,10 @@ export function cleanEvent(e) {
   if (out.risk && !/^[1-5]$/.test(out.risk)) delete out.risk; // full_app risk level (usage batch 2)
   if (out.trace && !/^[0-9a-f]{32}$/.test(out.trace)) delete out.trace; // F6: a W3C trace id or nothing
   if (!out.tool || !out.decision) return null;
-  if (!out.at || !Number.isFinite(Date.parse(out.at))) out.at = new Date().toISOString();
+  // The local journal preserves offsets, precision and legacy unzoned bytes.
+  // Validate the entire input, not a possibly truncated FIELD prefix.
+  if (typeof e.at !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,9})?)?(?:Z|[+-]\d\d:\d\d)?$/.test(e.at) ||
+      !Number.isFinite(Date.parse(e.at))) out.at = new Date().toISOString();
   return out;
 }
 
