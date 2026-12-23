@@ -92,6 +92,7 @@ import { TASK_HEADER, TASKS_EXT, TASK_STALE_MS, tasksOn, taskEligible, createTas
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader, copyGuardHeader } from "./profiles.js";
 import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos, deploymentOwners, appOwnerProblem } from "./full-app.js";
+import {rateScopeHeader} from './profiles.js';
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
 export async function loadFullAppCfg(env) {
   const cfg = normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null);
@@ -1392,6 +1393,17 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     const connectionId=conn ? String(conn.id) : await keyId(clientKey);
     auditExtra = { ...auditExtra, 'x-mcp-conn': connectionId };
     if (params?.name === 'server_info' && (!conn || conn.profile.tier === 'full')) auditExtra['x-mcp-info-owner'] = '1';
+    if(params?.name==='server_info' && conn?.profile.tier==='full' && conn.profile.repos.length)
+      auditExtra['x-mcp-rate-scope']=rateScopeHeader([conn.profile]);
+    else if(params?.name==='server_info' && conn && conn.profile.tier!=='full'){
+      const p=conn.profile;
+      let fullApp=null;
+      if(p.full_app && p.full_app!=='off' && filterTools(p,[{name:'full_app'}]).length){
+        const cfg=await loadFullAppCfg(env);
+        if(cfg.on && cfg.app)fullApp={name:cfg.app,owners:deploymentOwners(env)};
+      }
+      auditExtra['x-mcp-rate-scope']=rateScopeHeader([p],fullApp);
+    }
     if (env.QUEUE_SHARE_MAX) auditExtra['x-mcp-queue-share'] = String(env.QUEUE_SHARE_MAX);
   }
   if (unwrapped) {
@@ -2015,7 +2027,7 @@ export async function runnerLive(env) {
   const runner = await getRunner(env);
   if (!runner) return null;
   try {
-    const r = await runnerFetch(env, runner, "/status", { headers: { "x-runner-key": env.RUNNER_KEY }, signal: AbortSignal.timeout(5000) });
+    const r = await runnerFetch(env, runner, "/status", { headers: { "x-runner-key": env.RUNNER_KEY, "x-mcp-admin-rate":"1" }, signal: AbortSignal.timeout(5000) });
     if (r.status !== 200) { try { await r.body?.cancel(); } catch {} return { error: `HTTP ${r.status}` }; }
     return await r.json();
   } catch (e) { return { error: scrubEvent((e && e.message) || e).slice(0, 120) }; }

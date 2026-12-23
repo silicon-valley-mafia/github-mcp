@@ -30,7 +30,7 @@ export async function saveConnectStatus(env, b, now = () => new Date()) {
   if (!arr) return { status: 400, error: "installations must be a list" };
   const perms = (p) => {
     const o = {};
-    if (p && typeof p === "object") for (const [k, v] of Object.entries(p).slice(0, 40)) if (/^[a-z_]{1,40}$/.test(k) && (v === "read" || v === "write" || v === "admin")) o[k] = v;
+    if (p && typeof p === "object") for (const [k, v] of Object.entries(p).slice(0, 200)) if (/^[a-z][a-z0-9_]{0,80}$/.test(k) && (v === "read" || v === "write" || v === "admin")) o[k] = v;
     return o;
   };
   const installations = arr.filter(installation).map((x) => ({
@@ -40,10 +40,11 @@ export async function saveConnectStatus(env, b, now = () => new Date()) {
     permissions: perms(x.permissions), suspended: !!x.suspended, created_at: str(x.created_at, 40), reason: x.reason == null ? null : scrubEvent(x.reason).slice(0, 200),
   }));
   const date = now();
-  const gate = await tokenStatusGate(env, JSON.stringify({ installations }), date.getTime(), 'connect');
+  const report={installations,...(/^\d{1,20}$/.test(String(b.app_id))?{app_id:String(b.app_id)}:{})};
+  const gate = await tokenStatusGate(env, JSON.stringify(report), date.getTime(), 'connect');
   if (gate.decision === 'defer') return { ok: true, saved: 0, deferred: true };
   if (gate.decision === 'write') {
-    await env.STATE.put(CONNECT_STATUS_KV, JSON.stringify({ at: date.toISOString(), installations }));
+    await env.STATE.put(CONNECT_STATUS_KV, JSON.stringify({ at: date.toISOString(), ...report }));
     await gate.confirm();
   }
   return { ok: true, saved: installations.length };
@@ -64,7 +65,7 @@ export async function connectView(env) {
     return { ...x, state: a && a.account === x.account ? (x.suspended ? "approved (suspended by them)" : "approved") : "pending", approved_at: a ? a.at : null };
   });
   const gone = Object.entries(d.approved).filter(([id]) => !seen.some((x) => x.id === id)).map(([id, a]) => ({ id, account: a.account, approved_at: a.at, state: "approved, not installed any more" }));
-  return { runner_at: st ? st.at : null, installations: rows, gone };
+  return { runner_at: st ? st.at : null, installations: rows, gone, ...(st?.app_id?{app_id:st.app_id}:{}) };
 }
 
 export async function connectAdmin(env, b, now = () => new Date()) {

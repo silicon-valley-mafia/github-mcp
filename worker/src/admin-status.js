@@ -131,6 +131,36 @@ export function handoverSlot(transport) {
 }
 
 // Status panel data (no secrets: ids, versions, times, counts).
+// An allowlist, not a pass-through of runner status or token records.
+export function rateView(rate,fullApp='') {
+  if(!Array.isArray(rate?.identities))return null;
+  const number=n=>Number.isSafeInteger(n)&&n>=0?n:null;
+  const label=s=>typeof s==='string' && /^[a-z0-9_.:@[\] -]{1,100}$/i.test(s)?s:null;
+  const id=s=>/^\d{1,20}$/.test(String(s))?String(s):null;
+  const counts=x=>({limit:number(x.limit),remaining:number(x.remaining),used_this_hour:number(x.used_this_hour),
+    runner_calls_last_hour:number(x.runner_calls_last_hour)});
+  const identities=[];
+  for(const x of rate.identities){
+    if(!x || !label(x.name) || !['pat','app','extra_app','connect_app_installation','app_user','app_jwt'].includes(x.kind))continue;
+    const permissions=Object.fromEntries(Object.entries(x.permissions||{}).filter(([k,v])=>
+      /^[a-z][a-z0-9_]{0,80}$/.test(k)&&['read','write','admin'].includes(v)));
+    const reset_at=typeof x.reset_at==='string'&&Number.isFinite(Date.parse(x.reset_at))?new Date(x.reset_at).toISOString():null;
+    identities.push({name:x.name,kind:x.kind,account:label(x.account),app_id:id(x.app_id),app_name:label(x.app_name),
+      installation_id:id(x.installation_id),state:label(x.state),permissions,reset_at,
+      full_app:x.kind==='extra_app'&&x.name===fullApp,minutes_to_reset:number(x.minutes_to_reset),...counts(x)});
+  }
+  const totals=counts(rate.totals||{});
+  const fmt=x=>`${x.remaining??'—'} left / ${x.limit??'—'} per hour · ${x.used_this_hour??'—'} used · ${x.runner_calls_last_hour??'—'} runner calls in 60 min`;
+  const labels={pat:'PAT',app:'Reserve App',connect_app_installation:'Connect App',extra_app:'Extra App',app_user:'App user',app_jwt:'App JWT'};
+  const lines=identities.map(x=>[
+    x.full_app?'Full App':labels[x.kind],x.name,x.app_name&&x.app_name!==x.name?x.app_name:null,
+    x.app_id&&`App ID ${x.app_id}`,x.account,x.installation_id&&`installation ${x.installation_id}`,x.state,fmt(x),
+    x.reset_at&&`reset ${x.reset_at} (${x.minutes_to_reset??'—'} min)`,
+    x.app_id&&`permissions: ${Object.entries(x.permissions).map(([k,v])=>k+': '+v).join(', ')||'not reported'}`
+  ].filter(Boolean).join(' · '));
+  return {identities,totals,lines:[`Known totals · ${fmt(totals)}`,...lines]};
+}
+
 export function statusView({ version, health = null, live = null, now = Date.now() } = {}) {
   const h = health || {};
   const since = h.runner_since ? Date.parse(h.runner_since) : NaN;
@@ -140,6 +170,7 @@ export function statusView({ version, health = null, live = null, now = Date.now
     worker_version: version,
     runner: h.runner || "unknown",
     runner_version: live && live.version ? live.version : null,
+    ...(live?.rate ? {rate:rateView(live.rate)} : {}),
     runner_run_id: h.runner_run_id || (live && live.run_id) || null,
     runner_transport: h.runner_transport || null,
     runner_since: h.runner_since || null,

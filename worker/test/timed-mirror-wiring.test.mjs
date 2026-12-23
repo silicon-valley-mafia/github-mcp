@@ -328,7 +328,7 @@ test("3b-3 (2): a live OAuth sign-in WITHOUT a profile row keeps its shadow gran
   assert.equal(s2.log.filter((c) => c.type === "mirror").length, 0);
 });
 
-test("3b-3 (3): reconcile deletes are idempotent per connection - an object that keeps listing the id gets no second delete", async () => {
+test("3b-3 (3): suppress confirmed deletes but retry unconfirmed refusals on every listing", async () => {
   for (const mode of ["sticky", "refused"]) {
     const s = shadow({ sticky: true, refuse: mode === "refused" });
     const env = setup({ TIMED_SHADOW: s.ns, TIMED_SHADOW_MIRROR: "on" });
@@ -339,6 +339,14 @@ test("3b-3 (3): reconcile deletes are idempotent per connection - an object that
     await _timedReconcile(env, t0);
     assert.equal(dels(), 1, mode + ": first run sends the delete");
     const r2 = await _timedReconcile(env, t0 + 300000);
+    if (mode === "refused") {
+      assert.equal(dels(),2);
+      assert.equal(r2.skipped,0);
+      assert.equal(r2.partial,true);
+      await _timedReconcile(env,t0+600000);
+      assert.equal(dels(),3);
+      continue;
+    }
     assert.equal(dels(), 1, mode + ": second run sends no new delete");
     assert.equal(r2.skipped, 1);
     await _timedReconcile(env, t0 + 600000);

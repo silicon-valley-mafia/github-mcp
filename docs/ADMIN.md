@@ -550,6 +550,12 @@ The reserve app has read and write access to actions, actions variables, adminis
 code, commit statuses, issues, pull requests, secrets and workflows on all your repositories (installation settings,
 checked 2026-12-08), so every internal area can run on it.
 
+## GitHub identities and hourly limits
+
+Open **GitHub Apps** in classic or **Keys → Apps** in the new console. The inventory includes the reserve App, selected full App, other configured Apps and Connect installations. App IDs identify Apps; installation IDs identify individual account grants. The reserve is configured through the runner, not an editable extra token. Only the existing approval controls change access.
+
+The inventory uses authenticated runner status without waking a runner or asking GitHub for new samples. When asleep, the last reported installation metadata is shown without a live balance. A dash means not observed. GitHub's core quota window is distinct from this process's rolling 60-minute call count. Totals deduplicate known shared accounts and installation IDs. See [server_info](commands/server_info.md) for counting rules.
+
 ## Other accounts via the App
 
 Shown when the optional connect GitHub App is set up ([OWNER-SETUP.md - Connect App](OWNER-SETUP.md#connect-app-other-accounts-repositories-without-their-pat-optional-187)).

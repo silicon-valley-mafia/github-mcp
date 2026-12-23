@@ -40,6 +40,28 @@ test("connectName is app:<lower-case login>", () => {
   assert.equal(connectName("Alice"), "app:alice");
 });
 
+test('rate: Connect reports each installation separately, including pending and owner installations',async()=>{
+  const accounts=['di-kun','account-xt','silicon-valley-mafia'];
+  const w=world({insts:accounts.map((n,i)=>inst(i+1,n)),approved:[{id:'1',account:accounts[0]}],repos:{1:['di-kun/r']}});
+  const c=mk(w,{appId:'6158491',fetchImpl:async(url,init)=>{
+    const r=await w.fetchImpl(url,init);
+    if(url.includes('/installation/repositories'))r.headers.set('x-ratelimit-remaining','4567');
+    return r;
+  }});
+  await c.init();
+  const e=withConnect({rateRows:()=>[]},c),before=w.calls.length;
+  const rows=e.rateRows();
+  assert.deepEqual(rows.map(x=>x.account),accounts);
+  assert.deepEqual(rows.map(x=>x.installation_id),['1','2','3']);
+  assert.ok(rows.every(x=>x.app_id==='6158491' && x.kind==='connect_app_installation'));
+  assert.equal(rows[0].remaining,4567);
+  assert.equal(rows[1].remaining,null);
+  assert.equal(rows[0].seen,true);
+  assert.equal(rows[2].seen,false);
+  assert.equal(rows[2].permissions.contents,'write');
+  assert.equal(w.calls.length,before);
+});
+
 test("not set up: disabled, resolve null, no GitHub calls", async () => {
   const w = world({ insts: [] });
   const c = makeConnectApp({ fetchImpl: w.fetchImpl });

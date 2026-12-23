@@ -100,6 +100,7 @@ test("observations: only server-derived shapes, bounded per request; content-der
   assert.equal(validObservation({ kind: "stop", stop_at: new Date(now + 5000).toISOString(), observed_at: at }, now), false, "stop after its observation");
   assert.equal(validObservation({ kind: "reset", id: ID, live: true, observed_at: at, profile: {} }, now), false);
   const s1 = mirrorRequestId({ kind: "stop", stop_at: AT, observed_at: at }), s2 = mirrorRequestId({ kind: "stop", stop_at: AT, observed_at: new Date(now + 1).toISOString() });
-  assert.equal(s1, s2, "the same Stop observed twice = one request id");
+  assert.notEqual(s1, s2, "different observation stamps distinguish deliveries of the same Stop");
+  assert.equal(s1,mirrorRequestId({kind:"stop",stop_at:AT,observed_at:at}));
   assert.notEqual(mirrorRequestId({ kind: "resume", stop_at: AT, observed_at: at }), s1);
 });

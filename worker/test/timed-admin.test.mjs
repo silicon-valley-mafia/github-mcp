@@ -44,7 +44,7 @@ function shadow(mode = "ok") {
       if (c.type === "reconcile_note") { st.note = { at: new Date().toISOString(), summary: c.summary }; return { ok: true, shadow_only: true, noted: true }; }
       if (c.type === "status") {
         if (st.mode === "unavailable") return { ok: false, available: false, shadow_only: true, reason: "unavailable", detail: "corrupt_state" };
-        return { ok: true, shadow_only: true, seeded: true, rows: 3, live_grants: 2, connections_with_grant: 1, bulk_rows: 50,
+        return { ok: true, shadow_only: true, seeded: true, rows: 3, live_grants: 2, connections_with_grant: 1, bulk_rows: 50, maintenance_skipped: 7,
           gate: { stop_active: false, stop_epoch: 4, feature_enabled: true, state: "resumed", stop_at: "2026-12-17T10:00:00.000Z", seen: "2026-12-17T10:05:00.000Z", token: "pat-SECRET-token" },
           last_reconcile: st.note, label: "SECRET-LABEL", headers: { authorization: "pat-SECRET-token" } };
       }
@@ -192,7 +192,7 @@ test("3e-1 on: status = mode, sync / lag, counts, gate, the last reconcile (coun
   assert.deepEqual(Object.keys(b0), ["shadow_only", "mode", "shadow", "sync", "last_reconcile", "observations", "lists"]);
   assert.equal(b0.shadow_only, true);
   assert.deepEqual(b0.mode, { mirror: "on", enforcement: "off", feature: "on", reconcile_batch: 50 });
-  assert.deepEqual(b0.shadow, { available: true, seeded: true, rows: 3, live_grants: 2, connections_with_grant: 1, bulk_rows: 50,
+  assert.deepEqual(b0.shadow, { available: true, seeded: true, rows: 3, live_grants: 2, connections_with_grant: 1, bulk_rows: 50, maintenance_skipped: 7,
     gate: { stop_active: false, stop_epoch: 4, feature_enabled: true, state: "resumed", stop_at: "2026-12-17T10:00:00.000Z", seen: "2026-12-17T10:05:00.000Z" } });
   assert.deepEqual(b0.sync, { state: "no_reconcile_seen", last_reconcile_at: null, last_success_at: null, last_attempt_outcome: null, lag_s: null, late: null });
   assert.equal(b0.last_reconcile, null);

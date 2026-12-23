@@ -3,7 +3,7 @@ import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {parseRules,diffRules,RulesError,MAX_BYTES} from './rules-file.mjs';
 import {checkCall,filterTools,rateOk,rateDelay,normalizeProfile,codeGuardOf,parseCodeGuard,readOnlyHeader,
-  tokenAccessHeader,extraTokensHeader,tokenPinHeader,denyPathsHeader,copyGuardHeader} from '../worker/src/profiles.js';
+  tokenAccessHeader,extraTokensHeader,tokenPinHeader,denyPathsHeader,copyGuardHeader,rateScopeHeader} from '../worker/src/profiles.js';
 
 const digest=b=>createHash('sha256').update(b).digest('hex');
 export {read as readRulesBytes};
@@ -53,6 +53,7 @@ export function decide(doc,conn,msg,env={},now=Date.now()) {
   const headers={'x-mcp-conn':id,'x-mcp-code-guard':cg.spec||'off','x-mcp-tokens':extraTokensHeader(p),
     'x-mcp-token-pin':tokenPinHeader(p),'x-mcp-token-access':tokenAccessHeader(p)};
   if(p.tier==='full' && name==='server_info')headers['x-mcp-info-owner']='1';
+  if(name==='server_info'&&(p.tier!=='full'||p.repos.length))headers['x-mcp-rate-scope']=rateScopeHeader([p]);
   if(v.workflows)headers['x-mcp-workflows']='1';
   if(readOnlyHeader(p))headers['x-mcp-read-only']='1';
   const deny=denyPathsHeader(p),copy=copyGuardHeader(p,cg.lock);

@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
-import { withCallContext, infoOwner, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
+import { withCallContext, infoOwner, infoScope, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
 import {logRescue} from './log-rescue.mjs';
 import { groupedLogs, finishLogs } from './grouped-logs.mjs';
@@ -134,6 +134,7 @@ import { sweepUploads, uploadStats } from "./upload-store.mjs";
 import { makeMemoryGuard, withMemoryGuard } from "./memory-guard.mjs";
 import { makeTokenPool, isUserScoped, isRateLimited } from "./token-pool.mjs";
 import { makeExtraTokens } from "./extra-tokens.mjs";
+import {rateSummary,countedFetch} from './rate.mjs';
 import { makeConnectApp, withConnect } from "./connect-app.mjs";
 import { effectOf } from "../worker/src/profiles.js";
 import {createSideTunnel} from './e2e-side.mjs';
@@ -190,13 +191,25 @@ export function withLifecycleWarning(fn, env = process.env, now = () => Date.now
 }
 
 // server_info: lets a client with several GitHub connections confirm that THIS server answered.
+const infoViews = ['summary','rate','apps','tokens','health','logs','usage','tools','full'];
+const infoChoice = {type:'string',enum:infoViews};
+const infoSections = {
+  health: ['memory','queue','uploads','git_sessions','lifecycle','idempotency','strict_args','ref_retry',
+    'gh_read_retry','official_write_guard','workflow_merge_guard','redaction','ifc_labels'],
+  usage: ['github_api','gh_cli','download_folder','fetch_url','full_app','wait_for_checks','read_pull_requests',
+    'repo_overview','upload_release_asset','issue_tools','research_tools','wiki','undo_commit','output_budget','auto_paging','verbosity'],
+  logs: ['audit_log'],
+};
 export const INFO_TOOL = {
   name: "server_info",
   description:
     "Identify this MCP server: returns server = \"custom-github-mcp\", runner version, the commit it runs, when it " +
     "started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same " +
-    "tool names. Costs no GitHub API call.",
-  inputSchema: { type: "object", properties: {}, additionalProperties: false },
+    "tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.",
+  inputSchema: { type: "object", properties: {
+    view: {type:'array',items:infoChoice,minItems:1,
+      description:`Choose one or more views: ${infoViews.join(', ')}. Omit for full plus views. Use summary for a short health and quota check.`}
+  }, additionalProperties: false },
 };
 
 // Adds the extra tool definitions to the list createHandler offers (once; existing names win).
@@ -276,7 +289,10 @@ export function makeCallOfficial(fetchImpl = fetch, pool = null) {
   if (!pool) return once0;
   // #160: one hosted-server call counted per token source as "<source>/mcp" (its own API calls are not visible).
   const once = (gmsUrl, tok, body) => {
-    if (body && body.method === "tools/call") noteRequest(`${(pool.nameOf && pool.nameOf(tok)) || "unknown"}/mcp`);
+    if (body && body.method === "tools/call") {
+      noteRequest(`${(pool.nameOf && pool.nameOf(tok)) || "unknown"}/mcp`);
+      pool.noteDispatch?.(tok);
+    }
     return once0(gmsUrl, tok, body);
   };
   return async (gmsUrl, token, body) => {
@@ -373,7 +389,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   const urlT = makeUrlTools({ gh, liveStorage, hooks: memory });
   Object.assign(tools, urlT.tools);
   // full_app (owner 2026-12-15): any REST command of the full-permission App (admin page -> App commands).
-  const faT = makeFullAppTool({ appTokens, allowedOwners: fullAppOwners || '' });
+  const appFetch=(url,init)=>countedFetch(appTokens?.rateTarget?.(String(new Headers(init.headers).get('authorization')||'').replace(/^Bearer /i,'')),Date.now,fetch,url,init);
+  const faT = makeFullAppTool({ appTokens, allowedOwners: fullAppOwners || '',fetchImpl:appFetch,ghFor:tok=>makeGh(tok,appFetch) });
   Object.assign(tools, faT.tools);
   // wait_for_checks (research #83 items 24-25): server-side CI waiter + failed-job log triage.
   // #164: its polls are internal area "polling" (default: the reserve App), keeping the caller's token limits.
@@ -404,20 +421,21 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // Real git (TODO-6 #94b): private clones on the runner; only git_push changes GitHub.
   // #131: git sessions / gh CLI on a repository an extra token serves use that token.
   const tokenFor = pool && pool.extraFor ? async (owner, repo, write) => { const ex = await pool.extraFor({ owner, repo, write }); return ex ? ex.token : null; } : null;
+  const sourceOf=pool?.nameOf ? tok=>pool.noteDispatch ? pool.noteDispatch(tok) : pool.nameOf(tok) : null;
   const gitS = git || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null,
     // Keep the pool entry name and current secret together; gh CLI still takes a bare token.
-    tokenFor: pool?.extraFor ? (owner, repo, write) => pool.extraFor({ owner, repo, write }) : null, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
+    tokenFor: pool?.extraFor ? (owner, repo, write) => pool.extraFor({ owner, repo, write }) : null, sourceOf });
   Object.assign(tools, gitS.tools);
   // wiki (research #83 item 18): a repository's wiki through its own git sessions on <repo>.wiki.git.
   // TODO 376b step 2: with git as a separate user its sessions live in the shared folder (git-user.mjs)
   const gitUser = gitRunAs();
   const wikiRoot = path.join(gitUser ? gitUser.root : scratchRoot(), "wiki-sessions");
   const wikiG = wikiGit || makeGitSessions({ token, gh, secrets: pool ? () => pool.secrets() : null, root: wikiRoot,
-    remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git`, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null });
+    remoteUrl: (o, r) => `https://github.com/${o}/${r}.wiki.git`, sourceOf });
   const wikiT = makeWikiTools({ git: wikiG, root: wikiRoot, gh });
   Object.assign(tools, wikiT.tools);
   // GitHub CLI (TODO-6 #94c): one allow-listed gh command per call, fixed to owner/repo.
-  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf: pool && pool.nameOf ? (t) => pool.nameOf(t) : null,
+  const ghC = ghcli || makeGhCli({ token, secrets: pool ? () => pool.secrets() : null, tokenFor, sourceOf,
     guard: (call, args) => checkGhWorkflows(gh, call, args) });
   Object.assign(tools, ghC.tools);
   for (const x of extras) if (x && x.enabled && x.tools) Object.assign(tools, x.tools);
@@ -433,20 +451,27 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     // #95: "a" = the only runner or layers 1+2; "b" = layers 3+4 (split layout). Same code and tools either way.
     runner_role: process.env.RUNNER_ROLE === "b" ? "b" : "a",
   });
-  tools.server_info = async () => {
+  const diagnostics = () => {
     // Allowlist public fields before consulting extensible diagnostics providers.
     if (!infoOwner()) {
       const { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused } = uploadStats(UPLOADS_ROOT);
       const { peak_pct, refused: memRefused, restarts } = memory?.stats() || {};
       const http = extras.find(x=>x?.tool?.name==='http')?.stats?.();
-      return { ...identity(), uploads: { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused },
+      const scope=infoScope();
+      return { ...identity(), rate:scope && pool?.visibleRate ? pool.visibleRate(scope) : rateSummary([]),
+        uploads: { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused },
         memory: { peak_pct, refused:memRefused, restarts }, gh_cli:ghC.stats(),
         ...(http ? {http:{enabled:http.enabled}} : {}), own_tools: names };
     }
     return ownerInfo();
   };
+  const ownerRate = (inventory=false) => {
+    const report=pool?.rate?.({inventory})??rateSummary([]);
+    return inventory ? report : {...report,identities:report.identities.map(({permissions,...row})=>row)};
+  };
   const ownerInfo = () => ({
     ...identity(),
+    rate:ownerRate(),
     allowed_owners: String(process.env.ALLOWED_OWNERS || "").split(/[\s,]+/).filter(Boolean),
     audit_log: { ...(audit ? (({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }) => ({ enabled, sink, buffered, written, failures, dropped, last_error, last_flush }))(audit.stats()) : { enabled: false, sink: "off" }),
       ...audit?.groupStats?.(), ...(auditSink().warning ? { warning: auditSink().warning } : {}) },
@@ -485,6 +510,48 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
     ifc_labels: ifcL.stats(),
     own_tools: names, note: "Official GitHub MCP tools are also served (writes run directly, no forms).",
   });
+  tools.server_info = async ({view}) => {
+    if(view===undefined)return {...diagnostics(),views:infoViews};
+    const wanted=new Set(typeof view==='string'?view.split(',').map(v=>v.trim()):Array.isArray(view)?view:[]);
+    if(!wanted.size || [...wanted].some(v=>!infoViews.includes(v)))return {views:infoViews};
+
+    // Project from the existing tier-specific response. Never merge a private
+    // block into a restricted response merely because a section was requested.
+    const data=diagnostics(), out=wanted.has('full')?{...data}:{};
+    const pick=keys=>{for(const key of keys)if(Object.hasOwn(data,key))out[key]=data[key];};
+    for(const [section,keys] of Object.entries(infoSections))if(wanted.has(section))pick(keys);
+    if(wanted.has('usage'))pick(extras.map(x=>x?.tool?.name).filter(Boolean));
+    if(wanted.has('rate'))out.rate=data.rate;
+    if(wanted.has('summary')){
+      const {runner_version,commit,memory:m,queue:q,audit_log:a,rate}=data;
+      const lowest=rate.identities.reduce((low,row)=>Number.isFinite(row.remaining)&&
+        (!low||row.remaining<low.remaining)?row:low,null);
+      Object.assign(out,{runner_version,commit,slot:data.lifecycle?.slot??null,minutes_left:data.lifecycle?.minutes_left??null,
+        health:{audit_failures:a?a.failures??0:null,memory_refused:m?.refused??null,peak_pct:m?.peak_pct??null,
+          queue_waiting:q?.waiting??null,queue_refused:q?.refused_full??null,queue_timeouts:q?.timed_out??null},
+        rate_totals:rate.totals,lowest_remaining:lowest});
+    }
+    if(wanted.has('apps')){
+      // Only trusted owners receive the installation inventory.
+      const rows=infoOwner()?ownerRate(true).identities:data.rate.identities;
+      out.apps=rows.filter(x=>x.kind!=='pat');
+    }
+    if(wanted.has('tokens')){
+      const sources=[],tokens=[];
+      if(data.tokens)out.tokens=data.tokens;
+      else {
+        for(const row of data.rate.identities)
+          (['primary','reserve_pat','app'].includes(row.name)?sources:tokens).push(row);
+        out.tokens={sources,extra:{tokens}};
+      }
+    }
+    if(wanted.has('tools')){
+      out.own_tools=data.own_tools;
+      // Never initiate discovery on a diagnostic read.
+      if(infoOwner())out.official_tools=h.state.officialTools?.map(t=>t.name)??[];
+    }
+    return out;
+  };
   // Output shaping (shaping.mjs): every tool reply fits OUTPUT_MAX_CHARS, trimmed honestly with a note.
   // Auto-paging (pager.mjs) sits INSIDE the budget: it adds whole pages only while they fit, so the shaper rarely cuts.
   // Detail levels (verbosity.mjs) sit outside the pager (slim the merged pages) and inside the budget.
@@ -498,7 +565,8 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
   // version / started_at / max_minutes (#135): the admin page status panel shows them (no secrets).
   const startedAt = new Date().toISOString();
   let watchdog;
-  const extraStatus = () => ({ ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
+  const extraStatus = includeRate => ({ ...(includeRate && pool?.rate ? {rate:pool.rate({inventory:true})} : {}),
+    ...(watchdog ? {official_health:watchdog.stats()} : {}), in_flight: memory ? memory.stats().in_flight : null, run_id: process.env.GITHUB_RUN_ID || null,
     ...(audit?.stats?.().rerouted?{log_rerouted:audit.stats().rerouted}:{}),
     version: SERVER_VERSION, started_at: startedAt, max_minutes: Number(process.env.MAX_MINUTES) || null,
     ...(tally ? { calls: tally.summary() } : {}), ...(logKeeper ? { log_keeper: logKeeper.stats() } : {}), ...(storageWatch ? { storage: storageWatch.stats() } : {}),
@@ -586,7 +654,7 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const gh = makeGh(token, (url, init) => pool.fetch(url, init), { credentialKind: pool.credentialKind });
   // Files GitHub's REST blob API refuses as too large (>= ~30 MB) are pushed with git instead (big-blobs.mjs).
   setBigBlobPusher(makeGitBlobPusher({ token: tokenNow }));
-  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow, sourceName: credential => pool.nameOf(credential) });
+  const remote = process.env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow, sourceName: pool.noteDispatch });
   // The log repo may belong to any account: optional secret AUDIT_LOG_TOKEN (a token of that account with Contents RW
   // on that repo only) is used for the log; without it the server token MCP_GH_PAT is used.
   // #157: without it the log writes are internal area "audit" (INTERNAL_TOKEN), in a clean context (no caller limits).
@@ -623,8 +691,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   if(initialLogs)try{writer.configure(initialLogs)}catch{console.warn('Invalid initial log settings')}
   const audit = sink.mode === "file" ? makeAuditLog({ local: true, appendText: makeFileAppend(sink.dir) }) : writer.audit;
   audit.groupStats=()=>{
-    const {batches,files_per_batch,api_calls_saved,journal_pending,skipped}=writer.metrics();
-    return {batches,files_per_batch,api_calls_saved,journal_pending,skipped,settings:writer.settings()};
+    const {batches,files_per_batch,api_calls_saved,journal_pending,skipped,rerouted=0}=writer.metrics();
+    return {batches,files_per_batch,api_calls_saved,journal_pending,skipped,rerouted,settings:writer.settings()};
   };
   const interval=sink.mode==='file'?auditSettings().flushMs:writer.interval;
   writer.flush();

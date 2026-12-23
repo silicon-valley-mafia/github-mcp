@@ -4,7 +4,7 @@ import crypto from "node:crypto";
 import { makeTokenPool, appJwt, isRateLimited, secondaryRetrySeconds } from "../token-pool.mjs";
 import { makeGh } from "../aggregator.mjs";
 import { makeCallOfficial, storageProofSources } from "../server.mjs";
-import { runInternal } from "../call-context.mjs";
+import { runInternal,runWithContext } from "../call-context.mjs";
 
 // TODO-6 #103: a reserve token with its OWN rate-limit bucket (GitHub App, or a PAT of another account).
 const { privateKey, publicKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -12,6 +12,42 @@ const PEM = privateKey.export({ type: "pkcs1", format: "pem" });
 const J = (status, body, headers = {}) => new Response(body === undefined ? null : JSON.stringify(body), { status, headers });
 
 // Fake GitHub: tokens -> account; per-token remaining; app endpoints.
+test('rate: reserve installations and PATs use observed core quotas without fetching on inspection',async()=>{
+  const g=fakeGitHub({accounts:{P:'alice',B:'bob'},installs:[
+    {id:77,account:{login:'alice'},permissions:{contents:'write'},app_slug:'reserve-fixture'},
+    {id:78,account:{login:'other'},permissions:{contents:'read'}}]});
+  const pool=makeTokenPool({primary:'P',reservePat:'B',appId:'999',appKey:PEM,env:{ALLOWED_OWNERS:'alice'},fetchImpl:g.fetchImpl,mask:()=>{}});
+  await pool.init();
+  await pool.fetch('https://api.github.com/repos/alice/r');
+  const before=g.calls.length;
+  const rate=pool.rate({inventory:true});
+  assert.deepEqual(pool.rate({inventory:true}),rate);
+  assert.equal(pool.rate().identities.length,3);
+  assert.equal(g.calls.length,before);
+  assert.deepEqual(rate.identities.map(x=>x.account),['alice','bob','alice','other']);
+  const [main,reserve,app]=rate.identities;
+  assert.equal(main.remaining,4999);
+  assert.equal(main.used_this_hour,1);
+  assert.equal(main.runner_calls_last_hour,3);
+  assert.equal(reserve.runner_calls_last_hour,2);
+  assert.equal(app.app_id,'999');
+  assert.equal(app.installation_id,'77');
+  assert.equal(app.permissions.contents,'write');
+  assert.equal(rate.identities[3].state,'not selected');
+  const visible=(pin,repo,access={main:true,reserve:true})=>runWithContext({access},()=>pool.visibleRate({pin,repos:[[repo]]}));
+  assert.deepEqual(visible('user','alice/r').identities.map(x=>x.name),['primary']);
+  assert.deepEqual(visible('reserve','alice/r').identities.map(x=>x.name),['reserve_pat','app']);
+  assert.deepEqual(visible('auto','alice/r',{main:false,reserve:false}).identities,[]);
+  assert.equal(visible('auto','alice/r').totals.remaining,14999);
+  assert.ok(!JSON.stringify(visible('auto','alice/r')).includes('installation_id'));
+  assert.equal(g.calls.length,before);
+  assert.equal(app.seen,true);
+  assert.equal(rate.totals.remaining,14999);
+  assert.equal(rate.totals.known_remaining,3);
+  assert.equal(pool.stats().sources[0].remaining,main.remaining);
+  assert.ok(!JSON.stringify(rate).includes('APPTOKEN'));
+});
+
 function fakeGitHub({ accounts = { P: "alice", B: "alice" }, remaining = {}, installs = [{ id: 77, account: { login: "alice" } }] } = {}) {
   const calls = [];
   const fetchImpl = async (url, init = {}) => {

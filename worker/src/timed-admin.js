@@ -63,7 +63,7 @@ async function ask(env, f) {
     return isObj(r) ? { r } : { fail: "bad_answer" };
   } catch { return { fail: "rpc_failed" }; }
 }
-const RECON_COUNTS = ["deleted", "seeded", "skipped", "seed_refused", "stale_grant"];
+const RECON_COUNTS = ["deleted", "seeded", "skipped", "seed_refused", "stale_grant", "unsynchronized"];
 function reconView(v) {
   if (!isObj(v) || !iso(v.at) || !isObj(v.summary)) return null;
   const s = {};
@@ -81,7 +81,7 @@ function gateView(g) {
     state: typeof g.state === "string" ? (GATE_STATES.includes(g.state) ? g.state : "other") : null, stop_at: iso(g.stop_at), seen: iso(g.seen) };
 }
 // 3f-1: the sampled observations (counts + redacted mismatch samples). Every value from a closed list or a number.
-const OBS_COUNTS = ["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped", "baseline_drift", "grant_difference"]; // 3f-5: + the two class totals
+const OBS_COUNTS = ["sampled", "compared", "matched", "mismatched", "uncomparable", "dropped", "baseline_drift", "grant_difference", "damaged"];
 const OBS_CLASSES = ["baseline_drift", "grant_difference"], OBS_FIELDS = ["off_state", "elevated"]; // = the object's lists (pinned by a test)
 const pick = (v, list) => (typeof v === "string" && list.includes(v) ? v : "other");
 function observeView(v) {
@@ -120,7 +120,7 @@ export async function timedStatus(env, now = Date.now()) {
   const r = a.r;
   if (r.ok !== true) { out.shadow = { available: false, reason: code(r.reason, "unavailable"), detail: code(r.detail !== undefined ? r.detail : r.receipt && r.receipt.code) }; return J(out); }
   const gate = gateView(r.gate);
-  out.shadow = { available: true, seeded: bool(r.seeded), rows: count(r.rows), live_grants: count(r.live_grants), connections_with_grant: count(r.connections_with_grant), bulk_rows: count(r.bulk_rows), gate };
+  out.shadow = { available: true, seeded: bool(r.seeded), rows: count(r.rows), live_grants: count(r.live_grants), connections_with_grant: count(r.connections_with_grant), bulk_rows: count(r.bulk_rows), maintenance_skipped: count(r.maintenance_skipped), gate };
   out.mode.feature = gate ? (gate.feature_enabled ? "on" : "off") : "off"; // an unseeded shadow has no gate yet: off
   out.last_reconcile = reconView(r.last_reconcile);
   out.observations = observeView(r.observe);

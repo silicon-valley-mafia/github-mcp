@@ -182,7 +182,7 @@ if (extras) {
 }
 
 setBigBlobPusher(guardToolBlobPusher(makeGitBlobPusher({ token: tokenNow })));
-const remote = env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow });
+const remote = env.REMOTE_MCP_URL === "off" ? null : makeRemote({ token: tokenNow, sourceName:pool.noteDispatch });
 const useGms = !!String(env.GMS_URL || "").trim();
 
 // Audit: same sinks as the runner; with no Worker in front, this process writes one event per tools/call itself.

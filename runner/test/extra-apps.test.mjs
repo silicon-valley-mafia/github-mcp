@@ -1,6 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { makeExtraTokens } from "../extra-tokens.mjs";
+import { makeTokenPool } from "../token-pool.mjs";
+import { buildHandler } from "../server.mjs";
+import { withCallContext } from "../call-context.mjs";
+import { fakeExchange } from "../local-core.mjs";
+import { fullAppHeader } from "../../worker/src/full-app.js";
 
 // 2026-12-13 (owner): extra GitHub Apps from the admin page. Each installation gets its own token; its repositories
 // are chosen like an extra PAT's.
@@ -8,7 +13,7 @@ const J = (status, body) => new Response(body === undefined ? null : JSON.string
 const KEYPEM = "-----BEGIN RSA PRIVATE KEY-----\nFAKE\n-----END RSA PRIVATE KEY-----\n";
 
 // approved: the admin page's approvals sent by the Worker (default: every installation, as the older tests assume).
-function fake({ installs, reach, primaryReach = {}, approved }) {
+function fake({ installs, reach, primaryReach = {}, approved, appId='77', slug='fhelp' }) {
   const appr = () => (approved ? approved() : installs.map((i) => ({ id: String(i.id), account: String(i.account.login).toLowerCase() })));
   let version = 1;
   const calls = [];
@@ -19,9 +24,9 @@ function fake({ installs, reach, primaryReach = {}, approved }) {
     calls.push({ u, method: init.method || "GET", auth });
     if (u === "/runner/tokens" || String(url).startsWith("https://w.example/runner/tokens")) {
       if (init.method === "POST") return J(200, { ok: true });
-      return J(200, { version: approved ? version++ : 1, prefer_default: "mine", tokens: [{ name: "fapp", kind: "app", app_id: "77", key: KEYPEM, prefer: "default", approved: appr() }] });
+      return J(200, { version: approved ? version++ : 1, prefer_default: "mine", tokens: [{ name: "fapp", kind: "app", app_id: appId, key: KEYPEM, prefer: "default", approved: appr() }] });
     }
-    if (u === "/app") return auth.startsWith("JWT:77") ? J(200, { slug: "fhelp" }) : J(401, {});
+    if (u === "/app") return auth.startsWith("JWT:"+appId) ? J(200, { slug }) : J(401, {});
     if (u.startsWith("/app/installations?")) return J(200, installs);
     const m = /^\/app\/installations\/(\d+)\/access_tokens$/.exec(u);
     if (m) { n++; return J(201, { token: `ghs_inst${m[1]}_${n}`, expires_at: new Date(Date.now() + 3600000).toISOString() }); }
@@ -39,6 +44,39 @@ function fake({ installs, reach, primaryReach = {}, approved }) {
 const make = (f) => makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: f.fetchImpl,
   local: true, jwt: (id) => `JWT:${id}`, mask: null });
 
+test('full_app direct calls update only the selected installation; reports never mint or fetch',async t=>{
+  const f=fake({appId:'6220612',slug:'svm-mcp-full',installs:[11,12].map(id=>({id,account:{login:'org'+id},permissions:{contents:'read'}})),reach:{}});
+  const x=make(f);
+  await x.init();
+  const pool=makeTokenPool({primary:'P',extras:x,env:{},fetchImpl:f.fetchImpl});
+  const before=f.calls.length,runnerKey='fixture';
+  const h=buildHandler({runnerKey,token:'P',pool,appTokens:x,fullAppOwners:'org11,org12',remote:null});
+  t.after(()=>h.downloads.close());
+  const sent=[];
+  t.mock.method(globalThis,'fetch',async(url,init)=>{
+    sent.push(url);
+    assert.match(init.headers.authorization,/ghs_inst12_/);
+    return new Response('{}',{headers:{'x-ratelimit-limit':'5000','x-ratelimit-remaining':'4512','x-ratelimit-used':'488'}});
+  });
+  const line=JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'full_app',
+    arguments:{command:'get-a-repository',params:{owner:'org12',repo:'proj'},account:'org12'}}});
+  const exchange=fakeExchange(line,{'x-runner-key':runnerKey,'x-mcp-conn':'local','x-mcp-full-app':
+    fullAppHeader({on:true,app:'fapp'},{max_risk:5,allow:[],deny:[]},false)});
+  await withCallContext(h.http)(exchange.req,exchange.res);
+  const {body}=await exchange.result();
+  assert.equal(sent.length,1,body);
+  const [a,b]=pool.rate().identities.filter(r=>r.kind==='extra_app');
+  assert.equal(b.app_id,'6220612');
+  assert.equal(b.app_name,'svm-mcp-full');
+  assert.equal(b.seen,true);
+  assert.equal(a.seen,false);
+  assert.equal(a.remaining,null);
+  assert.equal(b.remaining,4512);
+  assert.equal(b.used_this_hour,488);
+  assert.equal(b.runner_calls_last_hour,2);
+  assert.equal(f.calls.length,before);
+});
+
 test("an admin-page App: installations, repos, per-installation token; write needs contents:write", async () => {
   const f = fake({ installs: [{ id: 11, account: { login: "Friend" }, permissions: { contents: "write" } },
     { id: 12, account: { login: "ro-org" }, permissions: { contents: "read" } },
@@ -47,6 +85,13 @@ test("an admin-page App: installations, repos, per-installation token; write nee
   const x = make(f);
   await x.init();
   const st = x.stats().tokens[0];
+  const rate=x.rateRows();
+  assert.equal(rate[1].permissions.contents,'read');
+  assert.deepEqual(rate.map(r=>r.installation_id),['11','12','13']);
+  assert.deepEqual(rate.map(r=>r.runner_calls_last_hour),[1,1,0]);
+  assert.equal(rate[1].seen,false);
+  assert.equal(rate[2].state,'suspended');
+  assert.doesNotMatch(JSON.stringify(rate),/ghs_inst|PRIVATE KEY/);
   assert.equal(st.kind, "app"); assert.equal(st.account, "fhelp[bot]"); assert.equal(st.enabled, true); assert.equal(st.reason, null);
   assert.equal(st.repos, 3); assert.deepEqual(st.installations, ["friend", "ro-org"]); assert.equal(st.token_expires_at, "never");
   const w = await x.resolve({ owner: "friend", repo: "PROJ", write: true });

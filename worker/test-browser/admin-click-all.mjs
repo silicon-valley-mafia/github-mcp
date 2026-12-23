@@ -1356,7 +1356,14 @@ try {
   // ---- every admin page ----
   for (const p of PAGES) {
     where = p;
+    if(p==='/admin/apps')await page.route('**/admin/api/rates',r=>r.fulfill({json:{rate:{lines:[
+      'Reserve App · installation 9 · 123 left','Full App · 6220612 · contents: write','Connect App · 6158491 · pending'
+    ]}}}),{times:1});
     const r = await page.goto(base + p);
+    if(p==='/admin/apps')step('Apps: reserve, full and Connect inventory',await until(async()=>{
+      const text=await page.locator('#appRates').textContent();
+      return text.includes('123 left')&&text.includes('6220612')&&text.includes('contents: write')&&text.includes('6158491')&&text.includes('pending');
+    },8000));
     const open = await until(async () => await page.locator("#app").isVisible() && !(await page.locator("#login").isVisible()), 10000);
     const list = open ? await inventoryOf(p) : [];
     step(`${p} opens with the same login and has controls`, !!r && r.status() === 200 && open && list.length > 0, `HTTP ${r ? r.status() : "?"}, ${list.length} controls`);

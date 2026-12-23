@@ -397,15 +397,24 @@ export async function saveRunnerStatus(env, b, now = () => new Date()) {
         .map((x) => ({ id: String(x.id), account: String(x.account).toLowerCase(), type: x.type === "Organization" ? "Organization" : "User",
           repository_selection: x.repository_selection === "all" ? "all" : "selected",
           repos: Number.isFinite(Number(x.repos)) && x.repos !== null ? Math.max(0, Math.round(Number(x.repos))) : null,
+          ...(x.permissions && typeof x.permissions==='object' ? {permissions:Object.fromEntries(Object.entries(x.permissions)
+            .filter(([k,v])=>/^[a-z][a-z0-9_]{0,80}$/.test(k)&&['read','write','admin'].includes(v)).slice(0,200))}:{}),
           approved: !!x.approved, suspended: !!x.suspended })) } : {}),
   }));
   const env_errors = (Array.isArray(b.env_errors) ? b.env_errors : []).slice(0, 20).map((x) => scrubEvent(String(x)).slice(0, 160));
   const date = now();
-  const gate = await tokenStatusGate(env, JSON.stringify({ tokens, env_errors }), date.getTime());
+  const reserve=(Array.isArray(b.reserve)?b.reserve:[]).slice(0,100)
+    .filter(x=>x && /^\d{1,20}$/.test(String(x.app_id)))
+    .map(x=>({name:'app',kind:'app',app_id:String(x.app_id),
+      installation_id:INST_RE.test(String(x.installation_id))?String(x.installation_id):null,
+      account:LOGIN_RE.test(String(x.account||''))?x.account:null,app_name:str(x.app_name,100),
+      permissions:Object.fromEntries(Object.entries(x.permissions||{}).filter(([k,v])=>/^[a-z][a-z0-9_]{0,80}$/.test(k)&&['read','write','admin'].includes(v)).slice(0,200))}));
+  const report={tokens,env_errors,...(reserve.length?{reserve}:{})};
+  const gate = await tokenStatusGate(env, JSON.stringify(report), date.getTime());
   // The runner caches 200/404. A deferred change must be retried on its next poll.
   if (gate.decision === 'defer') return { ok: true, saved: 0, deferred: true };
   if (gate.decision === 'write') {
-    await env.STATE.put(STATUS_KV, JSON.stringify({ at: date.toISOString(), tokens, env_errors }));
+    await env.STATE.put(STATUS_KV, JSON.stringify({ at: date.toISOString(), ...report }));
     await gate.confirm();
   }
   return { ok: true, saved: tokens.length };

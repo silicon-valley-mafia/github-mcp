@@ -372,6 +372,11 @@ async function exercise(browser, width, height, colorScheme) {
           if (!req.postDataBuffer().equals(expected.get(kind))) errors.push('wire mismatch: ' + kind);
           compared.add(kind);
         };
+        await page.route('**/admin/api/rates', r=>r.fulfill({json:{rate:{totals:{remaining:4123,limit:5000},identities:[
+          {kind:'app',name:'reserve',app_id:'77',installation_id:'1',remaining:4123,limit:5000},
+          {kind:'connect_app_installation',name:'publicorg',app_id:'6158491',installation_id:'21',state:'pending',permissions:{issues:'read'}},
+          {kind:'extra_app',name:'full',full_app:true,app_id:'6220612',installation_id:'11',permissions:{contents:'write'}}
+        ]}}}));
         await page.route('**/admin/api/connect', r => {
           compare(r.request());
           return r.fulfill({json:{ok:true,...connectFixture}});
@@ -841,6 +846,9 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Cancel review'));
         await click(button('Apps'));
         await button('Approve publicorg #21').waitFor();
+        await page.locator('article').filter({hasText:'Reserve App'}).getByText(/4123 left/).waitFor();
+        await page.locator('article').filter({hasText:'6158491'}).filter({hasText:'pending'}).getByText(/issues: read/).waitFor();
+        await page.locator('article').filter({hasText:'6220612'}).filter({hasText:'Full App'}).getByText(/contents: write/).waitFor();
         await scan(page);
         await visitFields();
         const saveKey = async label => {
@@ -912,6 +920,7 @@ async function exercise(browser, width, height, colorScheme) {
         assert.equal(expected.size,9);
         assert.deepEqual(compared,new Set(expected.keys()));
         await page.unroute('**/admin/api/connect');
+        await page.unroute('**/admin/api/rates');
         await click(button('Tokens'));
         await checkKeys();
         await page.unroute('**/admin/api/tokens');
