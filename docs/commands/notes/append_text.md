@@ -26,7 +26,7 @@ With `dry_run: true`: the same dry-run shape as [`commit_files`](commit_files.md
 - Refuses binary (non-UTF-8) files - use [`write_binary`](write_binary.md) for those.
 - `expected_blob_sha`: refuses if the file changed since you read it.
 - `dry_run: true` writes nothing and returns a `plan`; the same call with `plan` writes exactly that, or refuses if the branch moved.
-- Re-applied automatically when someone else pushed meanwhile (never lost). A repeat with the same `idempotency_key` returns the first result instead of appending twice.
+- Concurrent branch changes may be retried internally. Use a unique `idempotency_key` on the first write. After a lost reply, inspect the destination tail and commit history before retrying; an expired key cannot prevent duplicate text.
 
 ## Related
 

@@ -67,13 +67,7 @@ export const DEFAULT_CORE = [
 
 export const GITHUB_TOOL = {
   name: "github",
-  description:
-    "The one entry point for everything not listed here: every official GitHub MCP tool (issues, pull requests, " +
-    "actions, releases, search, security, projects, ...), the GitHub REST/GraphQL API, the gh CLI and git sessions. " +
-    "Give exactly ONE of: {tool, arguments} run a tool by name | {api: {...}} REST/GraphQL call (github_api " +
-    "arguments, e.g. {method:\"GET\", path:\"/repos/o/r/releases\"}) | {gh: {owner, repo, args:[...]}} gh CLI " +
-    "(gh_run arguments) | {find: \"words\"} search the tools | {schema: [\"name\"]} their full argument " +
-    "schemas. Same permissions, limits, audit and results as calling the tool itself.",
+  description: "Find or run a tool not listed directly. Choose one: find (keywords), schema (names), tool + arguments, api (github_api), or gh (gh_run). Execution keeps target permissions. Put token and write keys inside target arguments; verify uncertain writes.",
   inputSchema: {
     type: "object",
     properties: {
@@ -92,10 +86,7 @@ export const GITHUB_TOOL = {
 
 export const GITHUB_TOOLS_TOOL = {
   name: "github_tools",
-  description:
-    "Find tools of this server that are not listed directly (compact listing). Give \"query\" (words, e.g. \"release\", " +
-    "\"actions logs\", \"dependabot\") to search names and descriptions, or \"names\" to get the full input schemas. " +
-    "Then run one with github_call {name, arguments}.",
+  description: "Discover permitted tools in compact mode. Search by query or request full schemas by names, then use github_call with name and arguments.",
   inputSchema: {
     type: "object",
     properties: {
@@ -110,9 +101,7 @@ export const GITHUB_TOOLS_TOOL = {
 
 export const GITHUB_CALL_TOOL = {
   name: "github_call",
-  description:
-    "Run any tool of this server by name, including the ones not listed directly (find them and their arguments with " +
-    "github_tools). Same permissions, limits and results as calling the tool itself.",
+  description: "Run a permitted tool by name in compact mode. Discover it with github_tools. Put token and write keys inside arguments when supported. Verify uncertain writes before repeating.",
   inputSchema: {
     type: "object",
     properties: {
@@ -125,6 +114,12 @@ export const GITHUB_CALL_TOOL = {
   annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
 };
 
+// Only advertise examples from the filtered catalogue. Discovery still searches every visible tool.
+function examples(names) {
+  const preferred = ['get_file_contents','get_commit','get_job_logs','list_issues','create_pull_request','delete_repository','github_api','gh_run'];
+  const sample = [...new Set([...preferred.filter(n=>names.includes(n)), ...names])].slice(0,8);
+  return sample.join(', ') + (names.length>sample.length ? ', …' : '');
+}
 const DISPATCHERS = new Set([GITHUB_TOOL.name, GITHUB_TOOLS_TOOL.name, GITHUB_CALL_TOOL.name]);
 
 export function listingMode(env = {}, profile = null) {
@@ -146,7 +141,7 @@ export function compactList(visible, core = DEFAULT_CORE) {
     const rest = visible.filter(t=>!shown.has(t) && !DISPATCHERS.has(t.name)).map(t=>t.name);
     out.push(GITHUB_TOOLS_TOOL, {
       ...GITHUB_CALL_TOOL,
-      description: `${GITHUB_CALL_TOOL.description} Not listed (${rest.length}): ${rest.join(", ")}.`,
+      description: `${GITHUB_CALL_TOOL.description} Not listed (${rest.length}): ${examples(rest)}.`,
     });
   }
   return out;
@@ -158,7 +153,7 @@ export function prefixList(visible, core = PREFIX_CORE) {
   const hidden = visible.filter((t) => !want.has(t.name) && !DISPATCHERS.has(t.name));
   if (!hidden.length) return listed;
   const rest = hidden.map((t) => t.name);
-  return [...listed, { ...GITHUB_TOOL, description: `${GITHUB_TOOL.description} Reachable tools (${rest.length}): ${rest.join(", ")}.` }];
+  return [...listed, { ...GITHUB_TOOL, description: `${GITHUB_TOOL.description} Reachable tools (${rest.length}): ${examples(rest)}.` }];
 }
 
 export function listFor(mode, visible, env = {}) {

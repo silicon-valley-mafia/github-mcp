@@ -14,6 +14,12 @@ tier must be `full`. The PC relay does not attest the Worker tier, so it
 gets limited results. Neither token access nor workflow permission implies
 ownership.
 
+## Views and discovery
+
+Use `server_info {}` for the full **permitted** reply with a `views` hint. Select `{"view":["summary"]}` for a short health and quota check, or combine `rate`, `apps`, `tokens`, `health`, `logs`, `usage`, `tools` and `full`. Unknown selections return valid names. See [examples](commands/server_info.md).
+
+`rate` is based on existing observations. Restricted connections receive eligible identities and totals recomputed for those identities; absent or expired balances are not zero. The restricted `tokens` view groups permitted rate rows, not private pool diagnostics. `own_tools` is an inventory, not the caller's catalogue. Use [tool discovery](TOOL-CHOOSER.md#discovery-and-identity).
+
 ## Provider inventory
 
 All callers allowed to use the tool see server/version/commit, mode, run

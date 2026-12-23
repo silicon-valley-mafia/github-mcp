@@ -33,13 +33,7 @@ const PASS_THROUGH = ["idempotency_key"];
 
 export const GITHUB_API_TOOL = {
   name: "github_api",
-  description:
-    "Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) with this server's token, for " +
-    "things no other tool covers: releases, webhooks, deployments/environments, branch protection, Actions " +
-    "variables, collaborators, milestones, commit statuses, compare, merges... Paths only (e.g. " +
-    "/repos/OWNER/REPO/releases), never full URLs. GET/HEAD and GraphQL queries are reads; POST/PUT/PATCH are " +
-    "writes; DELETE is destructive - this connection's permission level decides. /repos and /orgs paths must " +
-    "belong to an allowed owner. Use all_pages for long GET lists.",
+  description: "Call GitHub REST by method and path (not URL), or GraphQL by document and variables. Prefer a named tool when available. GET auto-paging stops at 20 pages. Check the effect and verify any uncertain mutation before retrying.",
   inputSchema: {
     type: "object",
     properties: {

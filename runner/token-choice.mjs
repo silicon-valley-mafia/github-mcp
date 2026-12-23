@@ -19,7 +19,7 @@ import { TOKEN_CHOICE_HEADER, TOKEN_PIN_HEADER, TOKEN_ACCESS_HEADER, parseTokenA
 export const TOKEN_ARG = "token";
 export const CHOICES = ["auto", "user", "reserve"];
 export const TOKEN_SCHEMA = { type: "string", enum: CHOICES,
-  description: "Which GitHub identity runs this call: auto (default) | user (the owner's own token, shows the owner's name, shared 5,000/h) | reserve (the reserve app / token, its own pool)" };
+  description: "Identity, not permission: auto follows routing (default); user uses the main authenticated account; reserve uses its separate App/token pool. Explicit choices do not silently fall back." };
 // Tools that never call GitHub with the server's token: no `token` argument.
 export const NO_TOKEN_TOOLS = new Set(["server_info", "upload_chunk", "delete_upload", "run_command", "wake_runner"]);
 

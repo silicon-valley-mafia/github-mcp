@@ -50,14 +50,7 @@ const ACCEPT_RE = /^(application\/vnd\.github(\.[a-z0-9-]+)*(\+json)?|applicatio
 
 export const FULL_APP_TOOL = {
   name: "full_app",
-  description:
-    "Run ANY GitHub REST command the full-permission GitHub App can call (about 1240 commands over 112 repository, " +
-    "organization, user and enterprise permissions), with that App's installation token. Find first: " +
-    "{find: \"words\"} (optional permission, kind R/O/U/E, max_risk), {action: \"schema\", command} for its path " +
-    "parameters and docs link, {action: \"accounts\"} for the accounts it is installed on (and the permissions each lacks), {action: \"graphql\", graphql, variables?, account?} for GraphQL (Discussions, Projects ...). Run: {command, params: " +
-    "{owner, repo, ...path params, other fields}, query?, body?, account?, dry_run?}. Path params fill the path; other " +
-    "params go to the query string for GET and to the JSON body otherwise (query: {...} for query values). Each command has a risk 1-5; the owner sets per " +
-    "connection how far it may go, and can switch the tool off for everyone (admin page -> App commands).",
+  description: "Run an allowed GitHub App command. Discover with find, inspect action:schema and action:accounts, then choose command and params or action:graphql. Account access and risk policy apply. Verify uncertain writes first.",
   inputSchema: {
     type: "object",
     properties: {

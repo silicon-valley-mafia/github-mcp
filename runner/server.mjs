@@ -200,10 +200,7 @@ const infoSections = {
 };
 export const INFO_TOOL = {
   name: "server_info",
-  description:
-    "Identify this MCP server: returns server = \"custom-github-mcp\", runner version, the commit it runs, when it " +
-    "started and its own tool names. Call it to confirm which GitHub connection answered when several expose the same " +
-    "tool names. Rate shows GitHub core calls per hour, calls left and reset for permitted identities. Full access includes runner usage. Costs no GitHub API call.",
+  description: "Identify the runner and inspect permitted diagnostics without calling GitHub. Omit view for the full permitted reply or use view:[\"summary\"], [\"rate\"] or [\"apps\"]. Use tools/list for callable tools; own_tools is inventory only.",
   inputSchema: { type: "object", properties: {
     view: {type:'array',items:infoChoice,minItems:1,
       description:`Choose one or more views: ${infoViews.join(', ')}. Omit for full plus views. Use summary for a short health and quota check.`}

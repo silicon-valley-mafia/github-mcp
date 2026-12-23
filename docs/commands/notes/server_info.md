@@ -1,6 +1,8 @@
 ## When to use
 
-To check which server and version answered, the runner's health (uploads, memory, queue, audit log), the token in use and its remaining rate limit, or the list of this server's own tools. Use it first when several GitHub connectors are attached to one client.
+Use this for identity and diagnostics, not discovery. `own_tools` is runner inventory. Use `tools/list` and the visible dispatcher to find callable tools. Missing sections are not zero balances.
+
+**Limited example (abridged):** `{"server":"custom-github-mcp","rate":{"identities":[],"totals":{"seen":false}},"own_tools":["server_info"]}`.
 
 **No arguments returns the full legacy reply plus a `views` hint.** The short `summary` is opt-in. Pass an array such as `{"view":["summary"]}` or `{"view":["rate","health"]}` to merge sections at the top level. Only arrays are advertised in the schema. At runtime a single name or comma-separated string is also accepted. Repeated choices are harmless. An unknown choice, even in a list, returns just `views` with the valid names, not an error.
 
@@ -33,7 +35,7 @@ On an owner/full connection, `rate.identities` lists the primary and reserve PAT
 
 ## Example reply
 
-Abridged (runner 0.59.0, 2026-12-12; numbers are examples):
+Owner/full example (abridged; values are illustrative):
 
 ```json
 {
@@ -61,8 +63,7 @@ Abridged (runner 0.59.0, 2026-12-12; numbers are examples):
               "commit_signing": { "default": "unsigned (signed: true asks GitHub to sign)" },
               "sources": [ { "name": "primary", "kind": "pat", "enabled": true, "remaining": 4967, "limit": 5000, "reset_at": "..." } ],
               "choice": { "argument": "token: auto | user | reserve" } },
-  "own_tools": ["read_file_any_size", "write_binary", "..."],
-  "note": "Official GitHub MCP tools are also served (writes run directly, no forms)."
+  "own_tools": ["read_file_any_size", "write_binary", "..."]
 }
 ```
 

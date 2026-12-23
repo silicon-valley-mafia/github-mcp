@@ -21,11 +21,7 @@ const MAX_FILES_BYTES = 100 * 1048576;
 
 export const GH_RUN_TOOL = {
   name: "gh_run",
-  description:
-    "Run one GitHub CLI (gh) command against owner/repo, e.g. args [\"release\",\"create\",\"v1.0\",\"app.zip\",\"--notes\",\"First\"] " +
-    "with files [{name:\"app.zip\", content_base64:...}], or [\"secret\",\"set\",\"API_KEY\"] with stdin_text = the value. " +
-    "Allowed: " + Object.entries(GH_COMMANDS).map(([g, t]) => `${g} (${Object.keys(t).join("/")})`).join("; ") + ". " +
-    "No shell, no -R/--repo (the repository is always owner/repo), no org/user secrets, no URLs. Returns exit_code, stdout, stderr.",
+  description: "Run one supported GitHub CLI command for owner/repo using args, not a shell or --repo. Use github_api for REST/GraphQL. Inspect exit_code and verify the destination before retrying an uncertain write.",
   inputSchema: {
     type: "object",
     properties: {

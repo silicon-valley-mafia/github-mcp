@@ -383,14 +383,7 @@ Use it when a write might be repeated, above all after a timeout, where you cann
 
 ## Retryable errors
 
-| Text starts with | Meaning | What to do |
-|---|---|---|
-| `RUNNER_STARTING` | the runner is waking up | call `wake_runner` or wait ~60 s, then repeat the same call |
-| `QUEUE_FULL` / `QUEUE_TIMEOUT` | the optional call queue is busy (`QUEUE=on`), or another write to the same branch held it longer than `QUEUE_MAX_WAIT_MS` (branch lock, on by default) | wait a few seconds, repeat |
-| `RATE_LIMITED` | this connection's calls-per-minute limit | wait ~60 s, repeat |
-| `PERMISSION_DENIED` | this connection may not do that | do not repeat; ask the owner to change the setting named in the message |
-
-All of these mean **nothing was read or changed**.
+Use the [retry decision table](TOOL-CHOOSER.md#retry-safety). `retry_after_ms` is a delay in milliseconds. `RATE_LIMITED` may indicate connection admission or an exhausted GitHub identity. Verify uncertain writes first; never assume a fixed wait makes a retry safe.
 
 **Branch moved under an official write (retried automatically).** Even one at a time, GitHub can still serve the old branch head for a moment right after a write. The official `push_files`, `create_or_update_file` and `delete_file` then fail with "not a fast forward" (seen live: 1 of 18 back-to-back writes). A refused ref update changes nothing, so the runner repeats such a call with a fresh read, up to 4 tries in total (waits 0.5 / 1.5 / 3 s; environment variable `REF_RETRY_TRIES`, 1-6, 1 = off); any other error is returned at once. Our own write tools already did this (`"attempts"` in their reply). Counters: `server_info` → `ref_retry`.
 
@@ -402,8 +395,8 @@ All of these mean **nothing was read or changed**.
 | Error starts with | Meaning | What to do |
 |---|---|---|
 | `TIMEOUT (retryable)` | A **read** took longer than ~110 s and was stopped. Nothing changed. | Repeat, or ask for less. |
-| `OUTCOME_UNKNOWN` | A **write** took longer than ~110 s. It MAY have been made. | Check the state first (read the file / branch head). Retry with the same `idempotency_key`, or with `expected_head_sha` / `expected_blob_sha`. |
-| `IDEMPOTENCY_OUTCOME_UNKNOWN` | The first call with this key ended unclearly (timeout, dropped connection, GitHub 5xx), so it is never run again with that key. | Check the state; if the change is missing, retry with a NEW key. |
+| `OUTCOME_UNKNOWN` | A **write** took longer than ~110 s. It MAY have been made. | Check the file, branch history or target resource. Preserve the same key and arguments for reconciliation; never retry blindly. |
+| `IDEMPOTENCY_OUTCOME_UNKNOWN` | The first call with this key ended unclearly (timeout, dropped connection, GitHub 5xx), so it is never run again with that key. | Only after proving the write did not land and cannot still finish, start a new keyed write with an available precondition. |
 | `IDEMPOTENCY_BUSY (retryable)` | Over 500 keyed calls are running at once. | Wait a few seconds, repeat. |
 
 `write_binary` with `url`: the address and every redirect must be `https://` and not a local / private address; downloads are capped at 100 MB while reading.
