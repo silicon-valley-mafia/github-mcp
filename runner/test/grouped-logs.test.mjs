@@ -52,20 +52,24 @@ function fixture(t){
     open:(extra={})=>groupedLogs({root,env,clients,commit:commitChanges,now:()=>time,...extra})};
 }
 
-test('6g: canonical UTC days even for loose dates and timezone offsets',async t=>{
+test('6g: replace loose timestamps with now but preserve ISO journal bytes',async t=>{
   const f=fixture(t),w=f.open();
-  w.audit.add([{...event,at:'(note) 1 Jan 2020 GMT'},{...event,at:'2020-01-02T00:15:00+01:00'}]);
-  assert.deepEqual(w.snapshot().rows[0].events.map(e=>e.at),['2020-01-01T00:00:00.000Z','2020-01-01T23:15:00.000Z']);
+  const before=Date.now(),valid=['2020-01-02T00:15:00+01:00','2020-01-02T00:15:00','2020-01-02T00:15:00.123456789Z'];
+  w.audit.add(['(note) 1 Jan 2020 GMT','2020-13-02T00:15:00Z',...valid].map(at=>({...event,at})));
+  const times=w.snapshot().rows[0].events.map(e=>e.at);
+  for(const at of times.slice(0,2))assert.ok(Date.parse(at)>=before && Date.parse(at)<=Date.now());
+  assert.deepEqual(times.slice(2),valid);
   await w.flush();
-  assert.ok(f.files.has('github-mcp-audit/2020-01/2020-01-01.jsonl'));
+  assert.ok(f.files.has('github-mcp-audit/2020-01/2020-01-02.jsonl'));
 });
 
 test('6g: isolate twice-failed batch after restart; only undeliverable row is quarantined',async t=>{
   const f=fixture(t),alerts=[],attempts=[];
   const opts={quarantine:(n,ids)=>alerts.push([n,ids]),commit:async(gh,args)=>{
+    if(args.message.includes('quarantine'))return commitChanges(gh,args);
     attempts.push(args.message);
     const files=await args.build('a'.repeat(40));
-    if(files.some(x=>x.bytes.toString().includes('bad-row')))throw Error('refused');
+    if(files.some(x=>x.bytes.toString().includes('bad-row')))throw Object.assign(Error('refused'),{status:422});
     return commitChanges(gh,args);
   }};
   let w=f.open(opts);
@@ -75,6 +79,9 @@ test('6g: isolate twice-failed batch after restart; only undeliverable row is qu
   assert.equal(w.metrics().journal_pending,3);
   w=f.open(opts);await w.flush();
   assert.deepEqual(attempts.map(x=>Number(x.match(/\((\d+)\)/)[1])),[3,3,1,1,1]);
+  assert.deepEqual(alerts,[]);
+  await w.flush();
+  assert.equal(JSON.parse(f.files.get(`github-mcp-audit/quarantine/${id}.json`)).events[0].tool,'bad-row');
   assert.deepEqual(alerts,[[1,[id+':0']]]);
   assert.equal(w.metrics().written,2);
   assert.equal(w.metrics().journal_pending,0);
@@ -85,28 +92,70 @@ test('6g: isolate twice-failed batch after restart; only undeliverable row is qu
   const restarted=f.open(opts);
   assert.equal(restarted.metrics().journal_pending,0);
   assert.equal(await restarted.replay([row]),true);
-  assert.equal(attempts.length,5);
+  assert.equal(attempts.length,6);
 });
 
 test('6g: isolated keeper refusal is not confirmed or counted as a successful write',async t=>{
   const f=fixture(t),alerts=[];
-  const w=f.open({quarantine:(n,ids)=>alerts.push([n,ids]),commit:async()=>{
+  const w=f.open({quarantine:(n,ids)=>alerts.push([n,ids]),commit:async(gh,args)=>{
+    if(args.message.includes('quarantine'))return commitChanges(gh,args);
     throw Object.assign(Error('invalid file'),{status:422});
   }});
   const id=w.stage({files:[{path:'runner-logs/2026-12/live/run-1.txt',bytes:Buffer.from('test')}]});
-  await w.flush();await w.flush();
+  await w.flush();
   await assert.rejects(w.confirm(id),/quarantined/);
+  assert.equal(Buffer.from(JSON.parse(f.files.get(`github-mcp-audit/quarantine/${id}.json`)).data,'base64').toString(),'test');
   assert.deepEqual(alerts,[[1,[id]]]);
   assert.equal(w.metrics().written,0);
   assert.equal(w.metrics().journal_pending,0);
 });
 
-test('6g: shared outages do not quarantine the split batch',async t=>{
-  const f=fixture(t),w=f.open();
-  w.audit.add([event]);w.audit.add([event]);f.offline(true);
+test('6g: shared outages recover grouping after one successful probe',async t=>{
+  const f=fixture(t),attempts=[],w=f.open({commit:(gh,args)=>{
+    attempts.push(args.message);return commitChanges(gh,args);
+  }});
+  for(let i=0;i<20;i++)w.audit.add([event]);
+  f.offline(true);
   for(let i=0;i<5;i++)await w.flush();
-  assert.equal(w.metrics().journal_pending,2);
-  f.offline(false);await w.flush();assert.equal(w.metrics().written,2);
+  assert.equal(w.metrics().journal_pending,20);
+  attempts.length=0;
+  f.offline(false);await w.flush();assert.equal(w.metrics().written,20);
+  assert.deepEqual(attempts,['audit: grouped log update (1)','audit: grouped log update (19)']);
+});
+
+test('6g: only consecutive matching solo refusals isolate; failed quarantine survives empty disk via rescue',async t=>{
+  const {logRescue}=await import('../log-rescue.mjs');
+  const {rescue}=await import('../../worker/src/log-rescue.js');
+  const src=fixture(t),dest=fixture(t),alerts=[],kv=new Map();
+  const STATE={put:(k,v)=>kv.set(k,v),get:k=>JSON.parse(kv.get(k)),delete:k=>kv.delete(k),
+    list:()=>({keys:[...kv.keys()].map(name=>({name}))})};
+  const transport=()=>logRescue({WORKER_URL:'https://fixture'},(_,init)=>rescue({STATE},JSON.parse(init.body)));
+  const errors=[500,422,undefined,413,400,429,422,422];
+  const opts={quarantine:(n,ids)=>alerts.push(ids),commit:async(gh,args)=>{
+    if(args.message.includes('quarantine'))throw Error('archive offline');
+    throw Object.assign(Error('refusal'),{status:errors.shift()});
+  }};
+  let w=src.open(opts);
+  w.audit.add([{...event,msg:'recover this payload'}]);
+  const id=w.snapshot().rows[0].id;
+  while(errors.length>1){await w.flush();assert.deepEqual(alerts,[])}
+  w=src.open(opts);await w.flush();
+  assert.deepEqual(alerts,[[id+':0']]);
+  assert.equal(w.snapshot().rows[0].isolated,true);
+  await transport().stop(w,w.close(),1000);
+  assert.equal(kv.size,1);
+  fs.rmSync(src.root,{recursive:true});
+  dest.offline(true);
+  const incoming=dest.open(),receiver=transport();
+  await receiver.recover(incoming);
+  assert.equal(kv.size,1);
+  assert.equal(incoming.metrics().journal_pending,1);
+  dest.offline(false);await receiver.recover(incoming);
+  assert.equal(kv.size,0);
+  assert.equal(incoming.snapshot().rows.length,0);
+  const name=`github-mcp-audit/quarantine/${id}.json`;
+  assert.deepEqual([...dest.files.keys()],[name]);
+  assert.equal(JSON.parse(dest.files.get(name)).events[0].msg,'recover this payload');
 });
 
 test('6g: one bounded overflow event survives outbox and weekly serialization',async()=>{

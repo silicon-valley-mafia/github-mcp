@@ -77,7 +77,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
   }
   function remember(row){
     const n=row.events?.length||0;
-    pending.set(row.id,{id:row.id,role:row.role,n,size:row.size,urgent:row.urgent});
+    pending.set(row.id,{id:row.id,role:row.role,n,size:row.size,urgent:row.urgent,isolated:row.isolated===true});
     count+=n;bytes+=row.size;
   }
   if(enabled || (env.LOG_KEEP_REPO && env.LOG_KEEP_REPO!=='off')){
@@ -220,6 +220,23 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
     if(!env.AUDIT_FLUSH_MS)stats.api_calls_saved+=(slots.size-days.size)*(usage.on?11:8);
     stats.api_calls_saved+=5*Math.max(0,days.size-1)+5*Math.max(0,jobs+sent.size-1)+3*(jobs-indexes.size);
   }
+  // Keep the journal entry active (including for rescue) until this separate
+  // commit succeeds. Neither the path nor the filename comes from keeper data.
+  async function archive(item,row){
+    try{
+      const dest=await target(row.role,row);
+      const [owner,repo]=dest.repo.split('/');
+      const name=`${cfg.dir}/quarantine/${item.id}.json`;
+      const bytes=Buffer.from(JSON.stringify(row)+'\n');
+      await commit(clients[row.role],{owner,repo,branch:dest.branch,
+        message:`${row.role}: quarantine ${item.id}`,skipUnchanged:true,
+        build:async()=>[{path:name,bytes}]});
+      retire(item,true);
+      sync();
+    }catch{
+      stats.failures++;stats.last_error='Quarantine upload failed; journal retained';
+    }
+  }
   async function drain(role){
     if(role==='audit' && count){
       for(const {area,requests} of takeInternalRequests()){
@@ -229,19 +246,28 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
     }
     const queue=[...pending.values()].filter(x=>x.role===role);
     const blocked=new Set(),moved=new Set();
-    // A shared outage is not evidence that an individual record is bad.
-    const delivered=new Set(),suspects=[];
-    const destination=d=>JSON.stringify([d.repo,d.branch,d.id]);
+    const recovered=new Set(),ids=[];
+    let isolated=0;
+    const destination=d=>d && JSON.stringify([d.repo,d.branch,d.id]);
+    // A successful probe releases the rest of an outage backlog for batching.
+    // Keep isolating known validation failures until tested individually.
+    function resetRecovered(row){
+      if(!row.validationFailure && recovered.has(destination(row.target)))row.failures=0;
+    }
     if(queue.some(x=>x.urgent))queue.sort((a,b)=>Number(!!b.urgent)-Number(!!a.urgent));
     let written=0;
     for(let i=0;i<queue.length;){
       const first=load(queue[i].id),pin=first.target;
+      if(first.isolated){await archive(queue[i++],first);continue}
+      resetRecovered(first);
       if(first.path && blocked.has(first.path)){i++;continue}
       const items=[],rows=[],paths=new Set(),policy=reset>now()?{...settings,LOG_BATCH:true}:settings;
       let size=0;
       while(i<queue.length && size<policy.LOG_BATCH_KB*1024 && rows.length<5000){
         const item=queue[i],row=rows.length?load(item.id):first;
-        if(rows.length && (first.failures>=2 || row.failures>=2 || !policy.LOG_BATCH || (!policy.LOG_GROUP_KEEPER && (row.index||first.index))))break;
+        if(row.isolated)break;
+        resetRecovered(row);
+        if(rows.length && (first.soloStatus || row.soloStatus || first.failures>=2 || row.failures>=2 || !policy.LOG_BATCH || (!policy.LOG_GROUP_KEEPER && (row.index||first.index))))break;
         if(row.target && (!pin || row.target.repo!==pin.repo || row.target.branch!==pin.branch || row.target.id!==pin.id))break;
         if(!row.target && first.target && rows.length)break;
         if(row.path && (paths.has(row.path)||blocked.has(row.path)))break;
@@ -265,12 +291,27 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
       catch(e){
         stats.failures++;stats.last_error='Log delivery failed; journal retained';
         if(dest)try{await live?.failed(dest.repo,e)}catch{}
-        for(const row of rows){row.failures=(row.failures||0)+1;persist(row)}
+        const status=e?.status ?? e?.response?.status;
+        const validation=!!dest && !e?.final && [400,413,422].includes(status);
+        const solo=validation && rows.length===1;
+        const repeated=solo && first.soloStatus===status;
+        recovered.delete(destination(pin));
+        recovered.delete(destination(dest));
+        for(const row of rows){
+          row.failures=(row.failures||0)+1;
+          row.validationFailure=validation;
+          if(solo)row.soloStatus=status;
+          else delete row.soloStatus;
+          persist(row);
+        }
         if(live && first.target && first.failures>=2 && !moved.has(first.id)){
           try{
             const next=await target(role,{});
             if(next.repo.toLowerCase()!==first.target.repo.toLowerCase()){
-              for(const row of rows){row.target=next;row.failures=0;persist(row)}
+              for(const row of rows){
+                row.target=next;row.failures=0;
+                delete row.soloStatus;delete row.validationFailure;persist(row);
+              }
               moved.add(first.id);
               stats.rerouted=(stats.rerouted||0)+rows.length;
               await Promise.resolve(alert(role)).catch(()=>{});
@@ -279,28 +320,22 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
             }
           }catch{} // Keep this group pinned; unrelated destinations can progress.
         }
-        // Retain network failures, rate limits and service errors for normal retry/rescue.
-        // A successful neighbour provides evidence for an otherwise unclassified refusal.
-        const status=e?.status ?? e?.response?.status;
-        if(dest && rows.length===1 && first.failures>=3 && !e?.final &&
-          ([400,413,422].includes(status) || (!status && !e?.code && !e?.cause && e?.name==='Error'))){
-          suspects.push({item:items[0],key:destination(dest),refused:!!status});
+        if(repeated){
+          const item=items[0];
+          first.isolated=true;
+          persist(first);
+          item.isolated=true;
+          isolated++;
+          if(!item.n && ids.length<24)ids.push(item.id);
+          for(let j=0;j<item.n && ids.length<24;j++)ids.push(item.id+':'+j);
+          await archive(item,first);
         }
         for(const row of rows)if(row.path)blocked.add(row.path);
         continue;
       }
-      delivered.add(destination(dest));
+      recovered.add(destination(dest));
       for(const item of items){retire(item);written+=item.n}
       sync();stats.last_flush=new Date(now()).toISOString();
-    }
-    const ids=[];
-    let isolated=0;
-    for(const {item,key,refused} of suspects){
-      if(!refused && !delivered.has(key))continue;
-      retire(item,true);
-      isolated++;
-      if(!item.n && ids.length<24)ids.push(item.id);
-      for(let j=0;j<item.n && ids.length<24;j++)ids.push(item.id+':'+j);
     }
     if(isolated){
       sync();stats.quarantined=(stats.quarantined||0)+isolated;
@@ -342,7 +377,7 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
   function snapshot(){
     const rows=[],oldest=[];
     let left=980000,count=0;
-    const queue=[...pending.values()].sort((a,b)=>Number(!!b.urgent)-Number(!!a.urgent)||b.id.localeCompare(a.id));
+    const queue=[...pending.values()].sort((a,b)=>Number(b.isolated)-Number(a.isolated)||Number(!!b.urgent)-Number(!!a.urgent)||b.id.localeCompare(a.id));
     for(const item of queue){
       const row=load(item.id),n=Buffer.byteLength(JSON.stringify(row))+1;
       if(n>left){
@@ -374,7 +409,8 @@ export function groupedLogs({env=process.env,clients,live,commit,rateSample,root
             !x.others.every(name=>typeof name==='string' && name.length<=255 && !/[\r\n]/.test(name)))))throw Error('Invalid log');
       }
       if(row.target && (typeof row.target.repo!=='string'||typeof row.target.branch!=='string'||/[\s~^:?*[\]\\]|\.\./.test(row.target.branch)))delete row.target;
-      delete row.failures; // Never trust a transferred retry counter.
+      if(row.isolated!==true)delete row.isolated;
+      delete row.failures;delete row.soloStatus;delete row.validationFailure;
       row.size=Buffer.byteLength(JSON.stringify(row));
     }
     for(const row of rows){
