@@ -16,6 +16,10 @@ test('direct, bracket, helper, registry, destructured and shell inputs',()=>{
     const get = k => env[k]; get('READ_THROUGH_HELPER');
     env[prefix+'APP_ID'];
     // env.COMMENT
+    /** env.NOT_REAL */
+    /* process.env.FALSE_SETTING
+       limit(env,'COMMENT_ONLY') */
+    map.get('NOT_ENV');
   `);
   assert.deepEqual([...found].sort(),[
     'BATCH_SIZE','BRACKET','DIRECT','FIRST','MCP_AUDIT_UPLOAD_APP_ID','MCP_TAIL_UPLOAD_APP_ID',
@@ -33,6 +37,12 @@ test('operator coverage includes indirect reads and all review settings',()=>{
     MCP_UPLOAD_BATCH_EVENTS MCP_UPLOAD_BATCH_KIB MCP_TAIL_UPLOAD_PRIVATE_KEY_FILE MCP_AUDIT_UPLOAD_AUTH
     STORAGE_DRILL_REPO_OLD`.split(/\s+/)) assert.ok(names.has(name),name);
   assert.ok(names.get('GIT_SEPARATE_USER').has('runner'));
+  assert.ok(names.get('DAY_IN').has('scripts'));
+  assert.ok(names.get('VPC_PORT').has('scripts'));
+  const sections=readFileSync('docs/ENV.md','utf8').split(/^## /m);
+  assert.deepEqual(sections.slice(1).map(s=>s.split('\n')[0]),['Settings','Platform names','Workflow-local names']);
+  for(const [i,name] of [[1,'MCP_KEY'],[2,'GITHUB_ENV'],[3,'DAY_IN']])
+    assert.ok(sections[i].includes(`| \`${name}\` |`));
   assert.ok(jobs.find(j=>j.file==='deploy.yml').secrets.includes('dynamic: steps.inbox_refs.outputs.pat1'));
 });
 
@@ -42,7 +52,7 @@ test('check rejects undocumented additions and stale files without writing',t=>{
   const file=path=>join(root,path);
   const put=(path,text)=>writeFileSync(file(path),text);
   const read=path=>readFileSync(file(path),'utf8');
-  for(const dir of ['worker/src','runner','.github/workflows','docs'])mkdirSync(file(dir),{recursive:true});
+  for(const dir of ['worker/src','runner','scripts','.github/workflows','docs'])mkdirSync(file(dir),{recursive:true});
   put('worker/wrangler.toml','');
   const manifest=JSON.parse(readFileSync(new URL('../docs/env-descriptions.json',import.meta.url)));
   manifest.workflows['fixture.yaml']='Check a scheduled fixture.';
@@ -78,6 +88,7 @@ jobs:
   }
   put('runner/new.mjs',`limit(env,'UNLISTED_NEW_LIMIT',123)`);
   put('worker/src/new.js','env.UNLISTED_NEW_WORKER');
-  put('.github/workflows/new.yml','on: push\njobs: { demo: { env: { TEST: "${{ vars.FUTURE_SETTING }}" } } }');
-  assert.throws(check,e=>['UNLISTED_NEW_LIMIT','UNLISTED_NEW_WORKER','FUTURE_SETTING','new.yml'].every(k=>e.message.includes(k)));
+  put('scripts/new.mjs','process.env.SCRIPT_ONLY');
+  put('.github/workflows/new.yml','on: push\njobs:\n  demo:\n    env: { TEST: "${{ vars.FUTURE_SETTING }}" }');
+  assert.throws(check,e=>['UNLISTED_NEW_LIMIT','UNLISTED_NEW_WORKER','FUTURE_SETTING','SCRIPT_ONLY','new.yml'].every(k=>e.message.includes(k)));
 });

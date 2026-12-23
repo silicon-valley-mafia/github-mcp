@@ -26,7 +26,6 @@ jobs:
           node-version: 22
       - name: Check operator references and documentation coverage
         run: |
-          python3 -m pip install --disable-pip-version-check PyYAML==6.0.3
           node scripts/gen-env-docs.mjs --check
           node --test scripts/gen-env-docs.test.mjs
       - name: Check committed admin assets

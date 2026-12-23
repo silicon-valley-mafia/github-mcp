@@ -619,7 +619,8 @@ full-permission App (owner guides in the config repo: `FULL-PERMISSION-APP.md`, 
   widened, `tokens` added) asks first, in the table and in the side panel; risk 5 or `tokens` gets the big red
   warning. Narrowing saves without a question.
 - **Switch off now** is available even if the chosen App was removed from the GitHub Apps page. This separate
-  KV-backed App switch depends on propagation; verify it independently of the agent Stop.
+  switch is read from KV per call. Allow about 60 seconds for propagation (estimate, not a deadline);
+  verify it independently of the agent Stop. The optional code lock uses the agent Stop's profile timing.
 - **Signed-in users** (GitHub Apps page): commands that act as a user need a user's own sign-in to the App. **Off by
   default** per App (tick **user sign-in on**, confirmed): while off nobody can sign in, and existing sign-ins are kept
   but neither used nor renewed (**Remove** deletes them). Your own account's user commands already work through your
