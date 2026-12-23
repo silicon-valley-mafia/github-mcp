@@ -54,9 +54,7 @@ The `GitHub` OAuth app cannot be used for this: GitHub has no DCR.
 Everywhere: the address is `https://<worker>/mcp`, the approval page needs the master password, the new connection
 is read-only until you raise it on the admin page.
 
-- **Claude (claude.ai, Desktop, phone; Free = 1 custom connector):** Connectors directory (claude.ai → Plugins /
-  Customize → Connectors) → **Add** → **Add custom connector** → name + address → **Continue** → keep the settings
-  marked **Detected** (Authentication "Sign in now") → **Add** → **Connect** → approve.
+- **Claude (Free = 1 custom connector):** use the [web or Desktop instructions for your plan](CONNECT.md#claude-web-and-desktop). Enter the full address, check OAuth, then **Add → Connect** and approve.
   - Dialog as of 2026-12-05: Sign-in method **OAuth** (Detected); OAuth client **Claude's OAuth client (CIMD)**
     (default) or **Automatic registration (DCR)** — both work with this server; not "Your own OAuth client". The `⋯`
     option "Sign in when needed" can stay unticked. If CIMD fails, remove the connector and add it again with DCR.

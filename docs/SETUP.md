@@ -8,6 +8,8 @@ Choose **Fork → Create fork** on GitHub. Open **your fork**, check that `main`
 
 ## 2. Create the five secrets
 
+**Start with one private setup key.** Every initial `MCP_KEY` entry will be seeded as `full` on first profile load. [Choose a read-only client key in step 6](#6-check-access-before-sharing-a-key) before sharing access.
+
 Your repo -> Settings -> Environments -> **New environment** -> name it exactly **`custom-github-mcp`** ->
 Deployment branches: `main` only. Add these secrets to that environment:
 
@@ -50,6 +52,8 @@ the public run logs.
 
 ## 4. Deploy
 
+For the default address, open Cloudflare **Workers & Pages → Your subdomain** and confirm your account's [workers.dev subdomain](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/). If the new account prompts you to register one, do so before deploying.
+
 Actions -> **"ops: test + deploy Worker"** -> Run workflow. It runs the tests, creates the KV
 namespace `custom-github-mcp-state`, deploys the Worker and uploads its secrets. It stops early and names any of the five
 secrets that is missing. It also runs by itself on every push to `main` that changes `worker/`, `runner/`, `scripts/`
@@ -62,9 +66,12 @@ or the deploy workflow itself.
 
 ## 6. Check access before sharing a key
 
-**Start your first client read-only.** `DEFAULT_TIER` defaults to `read-only` for keys without a stored tier. **Check the actual profile first:** one-time initialization can save keys already in `MCP_KEY` as `full` under the label `existing key (seeded)`. Keep the initial key private. Use [Admin → Connections](ADMIN.md#connections) to set it explicitly to `read-only` before sharing, or add a new client key after initialization. Use a separate key per client.
+**On a fresh deployment, every key in `MCP_KEY` when the Worker first loads profiles will be saved as `full`**, labelled `existing key (seeded)`. `DEFAULT_TIER=read-only` does not lower a saved tier. Keep the setup key private and choose one of these paths before connecting an agent:
 
-Follow [Connect a client](CONNECT.md) and call `server_info` and a harmless read. For writes, choose one of these paths:
+- **With admin:** configure [the master password](OWNER-SETUP.md#1-admin-page-master-password--secret-admin_master_password) and [private passcode repository](OWNER-SETUP.md#2-private-repos-for-the-passcode-and-the-audit-log--secrets-audit_log_repo-and-config_repo). Run **ops: test + deploy Worker**, then **admin: turn admin page ON**. Open `admin/PASSCODE.md` in that private repository and sign in. In [Connections](ADMIN.md#connections), set the intended key to `read-only`, restrict its repositories, save and verify the saved profile.
+- **Without admin:** keep `PROFILES=on` and `DEFAULT_TIER=read-only`. Use the setup key yourself in a trusted client to complete an authenticated `server_info` call. Visiting `/health` is not sufficient. **Only then** append a fresh second key to the `MCP_KEY` secret, separated by a comma, and run **ops: test + deploy Worker** again. The new key has no saved profile and inherits `DEFAULT_TIER`. Give the client only this second key, never the setup key or the full list.
+
+Follow [Connect a client](CONNECT.md) with the restricted key and try a harmless read. If that read-only connection later needs writes, choose the appropriate scope:
 
 - **One connection (preferred):** in Admin → Connections, set only that connection to `read-write`, restrict it to the intended repositories and save. This also handles a stored tier or an OAuth sign-in.
 - **Default for all unconfigured keys:** set the repository variable `DEFAULT_TIER` to `read-write` and run **Actions → ops: apply Worker settings → Run workflow** on `main`. This does not replace explicit saved tiers. Set it back to `read-only` and run the same workflow to restore the narrower default.

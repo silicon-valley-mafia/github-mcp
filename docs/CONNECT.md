@@ -36,7 +36,7 @@ For native Copilot configuration, use **MCP: Add Server → Copilot Global** or 
 }
 ```
 
-For the editor-managed **`.vscode/mcp.json`** format, use `servers` and a private prompt instead. Do not mix the two formats.
+The older, deprecated editor-managed **`.vscode/mcp.json`** format uses `servers` and a private prompt instead. Prefer the native configuration above for new Copilot setups. Do not mix the two formats.
 
 ```json
 {
@@ -59,7 +59,12 @@ Start the server connection, approve only the expected host and call `server_inf
 
 **Before adding the connector:** the deployer must set the `ADMIN_MASTER_PASSWORD` secret in `custom-github-mcp` and run **ops: test + deploy Worker** to load it. Set the repository variable `OAUTH=on`, keep profiles enabled and run **ops: apply Worker settings**. The admin page itself need not stay on.
 
-In **Customize → Connectors → Add custom connector**, use:
+Open the **Connectors** page. In a chat, use **+ → Connectors → Manage connectors**. Follow [Claude's custom connector guide](https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp) for your plan:
+
+- **Individual Pro or Max:** choose **+ Add → Add custom connector**.
+- **Team or Enterprise:** an organization owner first opens **Organization settings → Connectors → Add → Custom → Web**. Members then select the added connector and choose **Connect**.
+
+When adding the connector, paste the complete URL, choose **Continue**, check the name and select **OAuth**:
 
 ```text
 Name: My GitHub tools

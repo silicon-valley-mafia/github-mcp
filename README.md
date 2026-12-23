@@ -45,8 +45,8 @@ Follow [Hosted setup](docs/SETUP.md) for the fork, credentials, deployment and f
 
 ## What keeps it safe
 
-- Clients use your own random keys, never the GitHub token. Each key is one **connection** with its own level
-  (`read-only` / `read-write` / `full`), repositories, branches, protected paths and calls-per-minute limit; the [default is read-only](docs/SETUP.md#6-check-access-before-sharing-a-key), but check for seeded profiles. An optional admin page (off by default) edits them.
+- **On a fresh deployment, every key in `MCP_KEY` at the first profile load is saved as `full`.** Keep those keys private. [Lower the seeded profile or add a second key after initialization](docs/SETUP.md#6-check-access-before-sharing-a-key). Only keys without a saved tier inherit `DEFAULT_TIER` (`read-only` by default).
+- Clients use separate random keys, never the GitHub token. Each connection has its own tier, repositories, branches, protected paths and calls-per-minute limit. The optional admin page is off by default.
 - This repo's tools only touch owners listed in `ALLOWED_OWNERS` (default: you) and never write `.git/` or paths with
   `..`. Workflow files (`.github/workflows/`) are off for every connection unless you turn them on for it on the admin
   page (all repositories it may write, or a list) - for our tools and for the official ones called through this server.

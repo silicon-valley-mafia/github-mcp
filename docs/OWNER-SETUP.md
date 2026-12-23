@@ -1,5 +1,7 @@
 # Owner setup — steps only the owner can do
 
+**Every initial `MCP_KEY` entry is seeded as `full` on a fresh deployment's first profile load.** Before sharing, [lower its tier or add a second key after seeding](SETUP.md#6-check-access-before-sharing-a-key). Changing `DEFAULT_TIER` does not narrow seeded profiles.
+
 **What this file is for:** the optional extras after [SETUP.md](SETUP.md): admin page, private repos for the passcode
 and the audit log, every optional secret and variable, connection permissions, extra tokens and the runner tunnel.
 
@@ -18,10 +20,10 @@ so the Worker picks it up.
 - What a change affects: only **new** admin logins and **new** OAuth approvals ask for the new password. Nothing
   else uses it: client keys (`MCP_KEY`), signed-in chat apps (OAuth tokens use the configured signing key), the
   runner and every connection's settings keep working. An admin page already open stays logged in until its session
-  ends (at most 1 hour) or you log out. (What DOES sign every app out: changing the signing key; what cuts one agent
+  ends (default 60 minutes, configurable 5–480, capped by auto-off) or you log out. (What DOES sign every app out: changing the signing key; what cuts one agent
   off: removing its key from `MCP_KEY`.)
 
-The [new admin preview](ADMIN.md#new-admin-page-adminnext-in-progress) shares the classic login and needs no additional settings.
+To enable admin, configure the private repository in section 2, run **ops: test + deploy Worker**, then follow [section 4](#4-turning-the-admin-page-on-and-off) to run **admin: turn admin page ON** and sign in. The [new admin preview](ADMIN.md#new-admin-page-adminnext-in-progress) shares the classic login.
 
 ## 2. Private repos for the passcode and the audit log — secrets `AUDIT_LOG_REPO` and `CONFIG_REPO`
 - Value: `owner/repo` of a **private** repository. The name is never written in any file or log, so you can switch
@@ -179,7 +181,7 @@ Everything on the page (each section, status panel, hand-over, emergency stop, c
 ## 5. Connection permissions
 - Each client key in `MCP_KEY` is one **connection**, shown by a 16-character id (first 16 hex characters of the
   SHA-256 of the key; compute it yourself with `printf %s "<key>" | sha256sum | cut -c1-16`). The key itself is never shown.
-- Keys present at initial profile seeding can receive **full** once. **Keys added later without a saved tier use `DEFAULT_TIER` (read-only by default).** [Check access before sharing a key](SETUP.md#6-check-access-before-sharing-a-key).
+- On a fresh deployment, keys present at initial profile seeding are saved as **full**. Keys added later without a saved tier use `DEFAULT_TIER` (`read-only` by default). [Check access before sharing a key](SETUP.md#6-check-access-before-sharing-a-key).
 - Per connection: level (`read-only` / `read-write` / `full` — full adds delete, merge and other destructive actions),
   on/off, calls per minute, repositories (`owner/repo`, `*` wildcards), write branches, protected paths, allowed tools,
   denied tools, expiry date, label, workflow writes (`off` default / `on` / include `owner/repo` and exclude `!owner/repo` - see
