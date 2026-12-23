@@ -50,7 +50,7 @@ Off = every OAuth address answers 404 and existing sign-ins are refused when the
 5. the app gets an access token (1 hour) and a refresh token that ends after the connection's **idle limit**
    (default **30 days** without use, renewed on use; see below).
 
-**When the sign-in guard is unavailable:** code exchange, refresh and revocation return HTTP 503 (`temporarily_unavailable`) instead of using KV alone. Retry when the service recovers; a failed revoke does not confirm sign-out. Deployments without a guard binding still use KV. Changing admin requests that cannot obtain the state lock return HTTP 503; retry the save. Confirmed Emergency Stop waits only for the remainder of its 5-second budget before proceeding without the lock. Resume still requires the lock when configured.
+**When the sign-in guard is unavailable:** code exchange, refresh and revocation return HTTP 503 (`temporarily_unavailable`) instead of using KV alone. Retry when the service recovers; a failed revoke does not confirm sign-out. Deployments without a guard binding still use KV. Changing admin requests that cannot obtain the state lock return HTTP 503; retry the save. Confirmed Emergency Stop waits only for the remainder of its 5-second budget before proceeding without the lock. Logging out, logging out everywhere and disabling the admin page with the runner key can also proceed without a lock token. The usual authentication checks still apply. Resume, session renewal and enabling the page still require the lock when configured.
 
 **Idle limit (per connection).** Admin page → the `OAuth: <app>` row → *sign-in idle limit*: empty = **30 days**
 (default), a number of days **1–3650**, or **off** (the sign-in never ends for inactivity; it still ends on revoke,

@@ -38,6 +38,40 @@ async function login(env, passcode, password) {
   return { status: r.status, d, cookie: sc.split(";")[0] };
 }
 
+async function guardOutage() {
+  const env = setup();
+  await enable(env);
+  const first = await login(env, PASSCODE, MASTER);
+  const second = await login(env, PASSCODE, MASTER);
+  assert.equal(first.status, 200);
+  assert.equal(second.status, 200);
+  env.AUTH_GUARD = { idFromName: name => name, get: () => ({ fetch: async () => { throw Error('offline'); } }) };
+  return { env, cookie:first.cookie, other:second.cookie };
+}
+for (const everywhere of [false, true]) {
+  test(`S6n-02: logout${everywhere ? ' everywhere' : ''} ends the intended sessions with guard down`, async () => {
+    const { env, cookie, other } = await guardOutage();
+    const session = '/admin/api/session';
+    const status = async c => (await call(env, session, { method:'GET', cookie:c })).r.status;
+    assert.equal((await call(env, session, { cookie, body:{action:'stay'} })).r.status, 503);
+    const { r } = await call(env, everywhere ? session : '/admin/logout', { cookie, body:everywhere ? {action:'everywhere'} : {} });
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get('set-cookie'), /Max-Age=0/i);
+    assert.equal(await status(cookie), 401);
+    assert.equal(await status(other), everywhere ? 401 : 200);
+  });
+}
+test('S6n-02: runner disable succeeds with guard down but enable cannot run unlocked', async () => {
+  const { env, cookie } = await guardOutage();
+  const disable = key => call(env, '/admin/control', { body:{action:'disable'}, headers:{'x-runner-key':key} });
+  assert.notEqual((await disable('incorrect')).r.status, 200);
+  assert.ok(await env.STATE.get('admin'));
+  assert.equal((await disable(RUNNER_KEY)).r.status, 200);
+  assert.equal(await env.STATE.get('admin'), null);
+  assert.equal((await enable(env)).r.status, 503);
+  assert.equal((await call(env, '/admin/api/state', { method:'GET', cookie })).r.status, 404);
+});
+
 test("admin is off by default: every admin route is a plain 404", async () => {
   const env = setup();
   for (const p of ["/admin", "/admin/login", "/admin/api/state"]) {

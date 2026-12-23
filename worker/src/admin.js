@@ -890,6 +890,16 @@ async function adminAttempt(request, env, path, deps) {
     deps = {...deps, verifiedToken:prepared.verified};
   }
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
+  // Still attempt the lock and use the fresh document view. Only these reductions
+  // can proceed without a token. The handlers retain all normal authorization checks.
+  if (env.AUTH_GUARD && request.method === 'POST' && !foreignAdminWrite(request)) {
+    if (path === '/admin/logout' ||
+        (path === '/admin/api/session' && (await readBody(request.clone())).action === 'everywhere') ||
+        (path === '/admin/control' && await deps.runnerKeyOk(request, env) &&
+          (await readBody(request.clone())).action === 'disable')) {
+      e2.__adminWrite = false;
+    }
+  }
   const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
   return res;
