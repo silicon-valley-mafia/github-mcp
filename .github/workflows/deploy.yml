@@ -113,6 +113,19 @@ jobs:
           [ "$HAS_PAT" = "true" ] || miss="$miss MCP_GH_PAT"
           if [ -n "$miss" ]; then echo "Missing in environment custom-github-mcp:$miss (see docs/SETUP.md)"; exit 1; fi
           echo "All 5 secrets present."
+      - name: "Validate RUNNER_KEY before any deployment changes"
+        env:
+          RUNNER_KEY: ${{ secrets.RUNNER_KEY }}
+        run: |
+          node <<'NODE'
+          const value = process.env.RUNNER_KEY || '';
+          const trimmed = value.trim();
+          const padded = value !== trimmed;
+          if (trimmed.length < 16 || padded) {
+            console.error(`::error::RUNNER_KEY requires at least 16 characters and no leading or trailing whitespace (trimmed length=${trimmed.length}, surrounding whitespace=${padded}). Deployment stopped.`);
+            process.exit(1);
+          }
+          NODE
       - name: "Cloudflare token check"
         run: |
           r=$(curl -sS "https://api.cloudflare.com/client/v4/accounts/$CLOUDFLARE_ACCOUNT_ID/tokens/verify" --oauth2-bearer "$CLOUDFLARE_API_TOKEN")

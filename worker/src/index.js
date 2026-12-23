@@ -91,7 +91,7 @@ import { withIcons, promptsWithIcons, serverInfoWithIcons, iconResponse } from "
 import { TASK_HEADER, TASKS_EXT, TASK_STALE_MS, tasksOn, taskEligible, createTask, createResult, taskMethod, finishTask, storeCall } from "./tasks.js";
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader, copyGuardHeader } from "./profiles.js";
-import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos, deploymentOwners, appOwnerProblem } from "./full-app.js";
+import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos, deploymentOwners, appOwnerProblem, catalog as appCatalog, effectiveCommand, toRequest as appRequest, publicTarget } from "./full-app.js";
 import {rateScopeHeader,toolScopeHeader} from './profiles.js';
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
 export async function loadFullAppCfg(env) {
@@ -1154,10 +1154,21 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     const cg = conn.codeGuard || codeGuardOf(null, env);
     const prof = cg.lock ? { ...conn.profile, workflow_writes: "off" } : conn.profile;
     const callAt = Date.now(); // the clock this call is decided at (3f-2: the tap gets the same one)
-    const verdict = checkCall(prof, String(name || ""), (params && params.arguments) || {}, callAt, {
+    const args=params?.arguments||{};
+    const policyOptions = {
       // Only our own object, never an equivalent caller-supplied tools/call.
       completionList: !!completion && params === LIST_CALL, codeGuard: parseCodeGuard(cg.spec), codeLocked: cg.lock,
-      fullApp: name === "full_app" ? (appConfig = await loadFullAppCfg(env)) : null });
+      fullApp: name === "full_app" ? (appConfig = await loadFullAppCfg(env)) : null };
+    let verdict=checkCall(prof,String(name||""),args,callAt,policyOptions);
+    // Test the lower-risk policy first, without trusting any caller visibility hint.
+    if(!verdict.ok && name==='full_app' && args.command==='update-a-repository' && !appOwnerProblem(deploymentOwners(env),args)){
+      const cmd=appCatalog().get(args.command);
+      if(effectiveCommand(cmd,args).risk===5 && effectiveCommand(cmd,args,true).risk===3){
+        const lower=checkCall(prof,name,args,callAt,{...policyOptions,publicRepo:true});
+        // A failed authenticated check must never retry anonymously.
+        if(lower.ok && await publicTarget(fetch,appRequest(cmd,args).path,env.MCP_GH_PAT?.trim()))verdict=lower;
+      }
+    }
     workflowsOk = !!(verdict.ok && verdict.workflows) && !isTest;
     const refuse = (code) => {
       if (pc) return record?.(code,code === 'rate_limited' ? 'rate' : 'deny',params,conn.id);
@@ -1384,7 +1395,11 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   if (method === "tools/call" && params && params.name === "full_app") {
     const fa = appConfig ?? await loadFullAppCfg(env);
     const allowed = appOwners;
-    const h = fullAppHeader(fa, conn ? conn.profile.full_app : FULL_ALL, !!(conn && conn.profile.tier === "read-only"), conn ? ownersOfRepos(conn.profile.repos) : null, allowed);
+    let policy=conn ? conn.profile.full_app : FULL_ALL;
+    // A non-full tier must never gain destructive access between the two checks.
+    if(conn && conn.profile.tier!=='full' && policy?.max_risk===5 && params.arguments?.command==='update-a-repository')
+      policy={...policy,max_risk:4};
+    const h = fullAppHeader(fa, policy, !!(conn && conn.profile.tier === "read-only"), conn ? ownersOfRepos(conn.profile.repos) : null, allowed);
     if (h) auditExtra = { ...auditExtra, "x-mcp-full-app": h };
   }
   // Trusted identity for Git sessions and idempotency, including wrapped

@@ -585,7 +585,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
         url = new URL(path, API);
       } catch { return invalid; }
       if (url.origin !== API || !/^\/app(?:\/|$)/.test(url.pathname)) return invalid;
-      const init = { method, headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
+      const init = { method, signal:AbortSignal.timeout(30000), redirect:method==="GET"?"follow":"manual", headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
       stats.used[name] = (stats.used[name] || 0) + 1;
       if (typeof onDispatch === "function") onDispatch();
       r.jwtUsed=true;

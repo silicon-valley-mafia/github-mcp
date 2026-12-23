@@ -122,6 +122,7 @@ export function keysPage() {
         } else if (path === keysPath) data = { ...result, runner: data.runner };
         draw();
         notice.replaceChildren(reverse ? undoToast('Saved.', () => review('Undo ' + title, 'Restore prior settings.', reverse)) : element('p', 'Saved.'));
+        if (result.warning) notice.append(element('p', result.warning, 'banner'));
       } catch (error) {
         if (body.action === 'replace' && error.reason) {
           notice.textContent = 'Refused, nothing changed. ' + String(error.reason.error || '').replaceAll(body.token, '[hidden]');
@@ -311,7 +312,7 @@ export function keysPage() {
         review(name, on ? 'Stop user sign-in.' : 'App commands may act as signed-in users.', keyBody('user_signin',{name,on:!on}))));
       if (on) box.append(action('Sign in a user', () => pair(name)));
       for (const user of app.users || []) {
-        box.append(element('p',[user.login,user.at,'Expires: ' + (user.expires || 'never'),user.refreshable ? 'renews' : ''].filter(Boolean).join(' · ')),
+        box.append(element('p',[user.login,user.at,'Expires: ' + (user.expires || 'never'),user.refresh_failed ? 'Refresh failed; sign in again before expiry.' : user.refreshable ? 'renews' : ''].filter(Boolean).join(' · ')),
           action('Remove ' + user.login, () => review(name,'Stop acting as ' + user.login + ' until next sign-in.',keyBody('user_remove',{name,login:user.login}))));
       }
       box.append(element('p',app.client_secret ? 'Client secret set. Leave blank to remove.' : 'Without a client secret, expiring sign-ins end after 8 hours.'));

@@ -74,7 +74,7 @@ async function agentSubmit(body,done,owner,status,stale){
       return;
     }
     if(result.invalid||!agentDelta(result.current,result.after).length){
-      status.textContent=result.invalid?"Check workflows, token names, App commands and idle days.":"No changes to save.";
+      status.textContent=result.invalid?(result.invalidReason||"Check workflows, token names, App commands and idle days."):"No changes to save.";
       return;
     }
     if(!["none","info"].includes(result.assessment.level)){
@@ -129,7 +129,7 @@ export async function agentReview(bodies,done,bulk=false,fresh=false,stale,check
         }
         throw new Error("Settings changed. Reload before reviewing again.");
       }
-      if(result.invalid)throw new Error("Check workflows, token names, App commands and idle days.");
+      if(result.invalid)throw new Error(result.invalidReason||"Check workflows, token names, App commands and idle days.");
       const keys=agentDelta(current,after);
       if(policyOnly && keys.some(key=>key!=="full_app"))throw new Error("Unrelated settings changed. Reload first.");
       if(policyOnly && Number(after.full_app?.max_risk)>=4)danger=true;

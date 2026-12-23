@@ -76,6 +76,7 @@ function policyEditor(host,row,policy,reload) {
     [0,1,2,3,4,5].map(n=>[String(n),n ? String(n) : '0 · Off']));
   level.value = policy === 'off' ? '0' : policy.split(' ')[0];
   const rules = field(host,'rules-'+row.id,'Exceptions: +allow or -deny patterns');
+  host.append(element('p','Use up to four * wildcards. With perm: or cat: denies, explicitly allow +graphql-query or +graphql-mutation by name.'));
   rules.value = policy.split(' ').slice(1).join(' ');
   const value = () => level.value === '0' ? 'off' : (level.value+' '+rules.value).trim();
   const live = element('p');

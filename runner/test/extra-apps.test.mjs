@@ -44,6 +44,20 @@ function fake({ installs, reach, primaryReach = {}, approved, appId='77', slug='
 const make = (f) => makeExtraTokens({ primary: "P", workerUrl: "https://w.example", runnerKey: "k".repeat(20), fetchImpl: f.fetchImpl,
   local: true, jwt: (id) => `JWT:${id}`, mask: null });
 
+test('App JWT requests carry a timeout and never follow a write redirect',async()=>{
+  const f=fake({installs:[{id:11,account:{login:'me'}}],reach:{}});
+  const original=f.fetchImpl,seen=[];
+  f.fetchImpl=async(url,init)=>{
+    if(String(url).endsWith('/app/hook/config'))seen.push(init);
+    return original(url,init);
+  };
+  const app=make(f);
+  await app.init();
+  for(const method of ['GET','PATCH'])await app.fullAppJwtFetch({name:'fapp',method,path:'/app/hook/config'});
+  assert.deepEqual(seen.map(i=>i.redirect),['follow','manual']);
+  assert.ok(seen.every(i=>i.signal instanceof AbortSignal));
+});
+
 test('full_app direct calls update only the selected installation; reports never mint or fetch',async t=>{
   const f=fake({appId:'6220612',slug:'svm-mcp-full',installs:[11,12].map(id=>({id,account:{login:'org'+id},permissions:{contents:'read'}})),reach:{}});
   const x=make(f);

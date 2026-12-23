@@ -1,5 +1,13 @@
 # Changelog
 
+## Deployment and rollback — extra credentials (#607)
+
+Existing credentials remain readable and are not re-sealed during unrelated saves.
+Only newly stored or replaced secrets (including renewed user tokens) use AES-GCM
+entry and field binding. Workers older than #607 cannot open these new values:
+roll forward with a compatible reader or re-enter affected credentials after rollback.
+A later release may migrate legacy values after the rollback window closes.
+
 ## Newcomer documentation
 
 Hosted setup now lives in [SETUP](docs/SETUP.md). [CONNECT](docs/CONNECT.md) covers client configuration. The [glossary](docs/GLOSSARY.md) and [costs and limits](docs/COSTS.md) explain the deployment choices.
