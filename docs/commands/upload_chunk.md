@@ -2,7 +2,7 @@
 
 # `upload_chunk`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Send a big file in small pieces (e.g. 3,600 base64 characters each) when one tool argument can't hold it. Call with seq 0 and no upload_id to start; pass the returned upload_id with seq 1, 2, ... Then call write_binary, commit_files or upload_release_asset with that upload_id. Pieces are kept only while this runner is up (it stops after 15 idle minutes) and an upload not used for 60 minutes is deleted (owner-adjustable, UPLOAD_IDLE_MS); the runner also caps how many uploads and bytes it keeps (server_info shows the numbers). An upload you abandon can be removed at once with delete_upload.
+Stage a file up to 100 MiB when one input cannot fit. Start at seq 0 without upload_id, then reuse the ID with increasing seq. Finish with write_binary, commit_files or upload_release_asset. Runner-local, not a commit: lost on shutdown (15 min idle by default); unused uploads expire after 60 min by default (UPLOAD_IDLE_MS).
 
 ## Arguments
 
@@ -25,7 +25,7 @@ Send a big file in small pieces (e.g. 3,600 base64 characters each) when one too
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
 
 ## When to use
 

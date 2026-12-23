@@ -121,12 +121,7 @@ export const FILE_TOOLS = [
   },
   {
     name: "read_file_padded",
-    description:
-      "Read a file (up to 100 MB) as base64 in big slices (up to 16 MiB per call) inside a result padded to at least " +
-      "min_output_bytes (default 65536), for clients that save big tool results to disk. Decode content_base64 only " +
-      "(ignore padding; gunzip it first when compression is gzip); check size and sha256 of the slice, then file_sha256 " +
-      "of the joined file. A bigger file comes back in parts: use next_call with blob_sha and next_offset until next_offset is null. " +
-      "Give path (+ ref) or blob_sha.",
+    description: "Bulk base64 transfer for clients that save large replies, not ordinary reads. Up to 16 MiB per slice, 100 MiB per file. Follow next_call by blob_sha until next_offset is null. Decode content_base64 only, then gunzip if requested. Verify slice and joined file SHA-256.",
     inputSchema: S({
       owner: OWNER, repo: REPO, path: str("File path (or use blob_sha)"), ref: str("Branch, tag or commit (default: default branch)"),
       blob_sha: str("Full 40-character blob sha instead of path"),

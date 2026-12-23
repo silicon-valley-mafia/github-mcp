@@ -2,6 +2,8 @@
 
 What this file is for: a ready-made block of rules to paste into an AI agent that uses this server.
 
+[Tool chooser and retry safety](TOOL-CHOOSER.md)
+
 Paste the block below into an agent's instructions (Copilot Studio "Instructions", a system prompt, a Claude project,
 a ChatGPT GPT). It is written for the default settings. Tool details: [TOOLS.md](TOOLS.md); one page per command with examples: [commands/](commands/README.md).
 
@@ -16,8 +18,8 @@ STARTING
 - At the start of a task you may call wake_runner once to warm it up.
 
 FINDING TOOLS
-- Only about 20-25 tools are listed directly (22 on the live server on 2026-12-12). Everything else - every official GitHub MCP tool (issues, pull requests,
-  actions, releases, search, ...), the raw API, the gh CLI and git sessions - goes through the tool `github`:
+- Use tools/list, not server_info.own_tools, for discovery. Direct if listed. In full mode use the listed names;
+  in compact mode use github_tools (query or names) then github_call (name and arguments). In prefix mode use github:
     {"tool": "<name>", "arguments": {...}}        run any tool by name
     {"find": "words"}                              search tool names and descriptions
     {"schema": ["<name>"]}                         get a tool's exact arguments
@@ -26,9 +28,11 @@ FINDING TOOLS
 - Look up a tool's schema before the first call if you are not sure of its arguments.
 
 CHOOSING THE TOOL
+- server_info {"view":["summary"]} checks runner health; use {"view":["rate"]} for permitted quotas.
 - Normal reads and writes: the official tools (get_file_contents, create_or_update_file, push_files,
   create_pull_request, ...) through `github`.
 - Use this server's own tools when the job needs them:
+    bulk binary transfer to disk                 read_file_padded (16 MiB/slice; follow next_call by blob SHA)
     exact bytes / binary / file > 1 MiB          read_file_any_size, write_binary (+ upload_chunk for big files)
     several files in one commit                  commit_files (atomic; give expected_head_sha to refuse races)
     change part of a big file                    patch_text (exact old -> new), append_text (add at the end)
@@ -51,12 +55,16 @@ CHOOSING THE TOOL
   branch or repository) may first show the user a yes / no form, if your client supports MCP forms.
 
 SAFE WRITES
-- For any write that might be repeated (above all after a timeout), pass an idempotency_key (a new UUID per distinct
-  write). Repeating with the same key and arguments returns the first result instead of writing twice.
-- OUTCOME_UNKNOWN means the write MAY have happened: read the current state first, then retry with the same
-  idempotency_key or with expected_head_sha / expected_blob_sha.
-- TIMEOUT (a read) and QUEUE_FULL / QUEUE_TIMEOUT: nothing changed, repeat (ask for less if it timed out).
-- PERMISSION_DENIED: do not retry; tell the user which setting the message names. RATE_LIMITED: wait ~60 s.
+- Use one unique idempotency_key on the first supported write (1-200 printable ASCII characters, no spaces).
+  Preserve the same tool, arguments and identity. Keys are optional, time-limited and do not guarantee result bytes.
+- Repeat reads and known pre-dispatch refusals (RUNNER_STARTING, QUEUE_FULL, QUEUE_TIMEOUT, admission RATE_LIMITED)
+  after result._meta.retry_after_ms or error.data._meta.retry_after_ms in milliseconds. Otherwise honor Retry-After,
+  retry_after_s or the credential reset. Reduce a timed-out read. Do not retry PERMISSION_DENIED without a fix.
+- Lost write reply, OUTCOME_UNKNOWN or IDEMPOTENCY_IN_PROGRESS: inspect destination history, file SHA, PR or comment
+  first. If still uncertain, stop. For IDEMPOTENCY_OUTCOME_UNKNOWN only start a new keyed write once non-application
+  is established and the original cannot finish. Use a branch or blob precondition where supported.
+- token:auto follows routing. user selects the main authenticated account; reserve selects the reserve pool.
+  Neither grants access. Put token inside the target arguments when supported. Never switch identity to force a retry.
 - Writes to owners outside the allowed list are refused by design. Writes to .github/workflows/ are refused unless the
   owner turned workflow writes on for this connection (PERMISSION_DENIED workflow_not_allowed: tell the user).
 - To check a change first: commit_files / patch_text / append_text with dry_run:true write nothing and show a diff per
@@ -64,10 +72,12 @@ SAFE WRITES
   run dry_run again. A read-only connection may run dry runs (through `github` {tool, arguments}).
 
 BIG DATA
-- Replies over the reply budget are trimmed with a note saying how to page; follow next_offset / next_page.
-- Lists: pass all_pages + max_items to get several pages in one call, fields to keep only some keys, and
-  verbosity "lean" to drop link noise.
-- download_folder / read_file_any_size slices: base64-decode EACH slice, join the bytes, compare the sha256 given.
+- Keep filters and immutable refs. Follow the tool's own cursor, offset, next_call or _auto_paging.next.
+  For github_api, _auto_paging.next_page identifies the page; merge _auto_paging.next into query to retain partial-page offsets.
+  For list_files use next_offset; narrow if github_tree_truncated. For download_folder use next_file_offset in files
+  mode and next_offset in ZIP mode. Only use fields, verbosity or all_pages when the schema supports them.
+- Decode only base64 data, not UTF-8 text or padding. Gunzip compressed slices after decoding. Join in offset order
+  and verify the whole-file SHA-256. A truncated page is not proof of completion.
 ```
 
 ---

@@ -2,17 +2,17 @@
 
 # `commit_files`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
 | Source | this server - runner 0.59.0 |
 | How to call | listed directly (core) |
-| Permission class | write (with `dry_run: true`: read) (with `dry_run: true`: read) |
+| Permission class | write (with `dry_run: true`: read) |
 
 ## What it does
 
-One atomic commit with many files (text, base64 binary, uploads, deletions). Retries by itself if someone else pushed in between, unless expected_head_sha is given (then it refuses instead). Never forced. dry_run:true writes nothing and shows what would change (diff per file) plus a plan token; the same call with plan:<token> then writes exactly that, or refuses if the branch moved (run dry_run again).
+Commit up to 200 paths atomically: text, content_base64, upload_id or deletion. Pin expected_head_sha to refuse a race. Preview with dry_run:true; apply with plan and a unique idempotency_key. Verify the branch after a lost reply.
 
 ## Arguments
 
@@ -29,8 +29,8 @@ One atomic commit with many files (text, base64 binary, uploads, deletions). Ret
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 

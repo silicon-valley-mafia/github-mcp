@@ -5,7 +5,7 @@
 Key facts for an agent:
 - An error starting with RUNNER_STARTING is not a failure: call wake_runner (or wait ~60 s) and repeat the same call.
 - In the default "prefix" listing only the 17 core tools + `github` + a few owner-chosen extras are listed; everything else (all official tools, github_api, gh_run, git sessions) is called through the one tool `github` with {tool, arguments}, {api: {...}}, {gh: {...}}, {find: "words"} or {schema: [names]}.
-- PERMISSION_DENIED, RATE_LIMITED, TIMEOUT, QUEUE_* errors mean nothing was changed; OUTCOME_UNKNOWN means check state before retrying (use idempotency_key).
+- [Choose a tool and retry safely](docs/TOOL-CHOOSER.md). Repeat reads and confirmed non-admissions after the hint. Verify uncertain writes at the destination before any retry. Do not bypass a permission refusal.
 
 ## Docs
 

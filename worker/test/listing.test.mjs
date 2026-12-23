@@ -14,6 +14,20 @@ const TOOLS = [...CORE_NAMES, ...EXTRA, "get_job_logs"]
     inputSchema: { type: "object", properties: { x: { type: "string" } } } }));
 const ALL = TOOLS.length + 1; // + wake_runner (added by the Worker)
 
+test("dispatchers name every unlisted visible tool, including compact overflow, without prose", () => {
+  const visible = TOOLS.filter(t => t.name !== EXTRA[7]);
+  for (const [list, name, core] of [[prefixList, "github", PREFIX_CORE],
+      [compactList, "github_call", DEFAULT_CORE], [compactList, "github_call", EXTRA]]) {
+    const out = list(visible, core);
+    const shown = new Set(out.map(t => t.name));
+    const expected = visible.map(t => t.name).filter(n => !shown.has(n));
+    assert.ok(expected.length > 8);
+    const text = out.find(t => t.name === name).description;
+    assert.ok(text.endsWith(`(${expected.length}): ${expected.join(", ")}.`));
+    assert.ok(!text.includes(EXTRA[7]));
+  }
+});
+
 function kv(init = {}) {
   const m = new Map(Object.entries(init).map(([k, v]) => [k, JSON.stringify(v)]));
   return { m, async get(k, t) { const v = m.get(k); return v === undefined ? null : (t === "json" ? JSON.parse(v) : v); }, async put(k, v) { m.set(k, v); }, async delete(k) { m.delete(k); } };

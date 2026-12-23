@@ -1,6 +1,6 @@
 ## When to use
 
-For clients that show small tool results inline but save big ones to a file (some chat apps): padding the reply above that size makes the client store it as a file you can then decode. It is also the fastest way to pull a big binary (up to 100 MB) into such a client: up to 16 MiB per call, optionally gzip-compressed. Everyone else should use `read_file_any_size`.
+For clients that can save large tool results to disk. Padding is not a delivery guarantee. For routine text, checksums or an image use [read_file_any_size](read_file_any_size.md).
 
 ## Example call
 
@@ -19,11 +19,11 @@ For clients that show small tool results inline but save big ones to a file (som
   "padding": "......(dots up to min_output_bytes)" }
 ```
 
-Decode `content_base64` only and check `size` / `sha256`; ignore `padding`. `how_to_use` spells out the next step: with `compression: "gzip"` it starts `base64-decode content_base64, then gunzip; `; when more slices follow it ends `; then call again with offset <next_offset> (same path/ref or blob_sha) and check file_sha256 of the joined bytes at the end`; on the last slice of a sliced file it ends `; join all slices in offset order and check file_sha256`. A read by `blob_sha` shows `blob_sha` instead of `path` / `ref`. A file over 16 MiB (or over `length`) comes back in slices: `next_offset` is the `offset` for the next call (null = last slice); join the slices in order and check `file_sha256`. With `compression: "gzip"` the base64 holds the gzip-compressed slice (`compressed_size`, `compressed_sha256`); `size` / `sha256` are those of the slice after gunzip.
+Ignore padding. Base64-decode `content_base64`, then gunzip each compressed slice. Verify its uncompressed `size` and `sha256`. Use the returned `next_call` with `blob_sha` instead of a moving path/ref; preserve any explicit `token` yourself. Stop at `next_offset:null`, join in offset order and verify `file_sha256`.
 
 ## Limits and refusals
 
-- Files up to 100 MB (104,857,600 bytes; bigger: `file is N bytes; read_file_padded takes files up to 100 MB`). Up to 16 MiB (16,777,216 bytes) per call: `length` default and max (a bigger `length` is quietly cut to 16 MiB).
+- Files up to 100 MiB (104,857,600 bytes; bigger: `file is N bytes; read_file_padded takes files up to 100 MB`). Up to 16 MiB (16,777,216 bytes) per call: `length` default and max (a bigger `length` is quietly cut to 16 MiB).
 - `offset`: default 0; must be a whole number 0 or more (`offset must be a whole number, 0 or more`); past the end: `offset N is past the end of the file (M bytes)`.
 - `length` below 1 or not a whole number: `length must be a whole number, 1 or more`.
 - `compression` none (default) or gzip (anything else: `compression must be none or gzip (got ...)`). `min_output_bytes` default 65536, max 2097152 (bigger values are cut to the max).

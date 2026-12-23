@@ -2,17 +2,17 @@
 
 # `append_text`
 
-[All commands](README.md) · Files and content
+[All commands](README.md) · Files and content · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
 | Source | this server - runner 0.59.0 |
 | How to call | listed directly (core) |
-| Permission class | write (with `dry_run: true`: read) (with `dry_run: true`: read) |
+| Permission class | write (with `dry_run: true`: read) |
 
 ## What it does
 
-Append text to the end of a file on the server side (the old content never passes through you). Creates the file if missing. Adds a newline first if the file does not end with one. In a file whose line breaks are all CRLF the text's line breaks are written as CRLF too. Refuses a binary (non-UTF-8) file. Safe with parallel writers (re-applied on retry). dry_run:true writes nothing and shows what would change (diff per file) plus a plan token; the same call with plan:<token> then writes exactly that, or refuses if the branch moved (run dry_run again).
+Append UTF-8 text or create a missing file. Prefer patch_text for edits within a file. Preview with dry_run:true, apply with plan and an idempotency_key. Check the tail before retrying an uncertain append.
 
 ## Arguments
 
@@ -30,8 +30,8 @@ Append text to the end of a file on the server side (the old content never passe
 
 ## Extra arguments added by this server
 
-- `idempotency_key` - any unique string for this exact write; reuse with identical arguments only while retained in the same runner process (defaults: 24 hours, 2,000 entries). After handover, restart, expiry or eviction check the destination before retrying
-- `token` - `auto` (default) | `user` (the owner's own token: shows the owner's name, uses the owner's shared 5,000 calls/hour) | `reserve` (the reserve app / token: its own pool; not for calls that need the signed-in user)
+- `idempotency_key` - optional unique key for one exact write. Preserve arguments and identity. Hosted: 3-minute claim, 15-minute success receipt or unknown-outcome hold. [Verify uncertain writes first](../TOOL-CHOOSER.md#retry-safety).
+- `token` - `auto` (default routing), `user` (main authenticated account) or `reserve` (separate pool). Identity does not grant access. [Routing and pins](../TOOL-CHOOSER.md#discovery-and-identity).
 
 ## When to use
 
@@ -61,7 +61,7 @@ With `dry_run: true`: the same dry-run shape as [`commit_files`](commit_files.md
 - Refuses binary (non-UTF-8) files - use [`write_binary`](write_binary.md) for those.
 - `expected_blob_sha`: refuses if the file changed since you read it.
 - `dry_run: true` writes nothing and returns a `plan`; the same call with `plan` writes exactly that, or refuses if the branch moved.
-- Re-applied automatically when someone else pushed meanwhile (never lost). A repeat with the same `idempotency_key` returns the first result instead of appending twice.
+- Concurrent branch changes may be retried internally. Use a unique `idempotency_key` on the first write. After a lost reply, inspect the destination tail and commit history before retrying; an expired key cannot prevent duplicate text.
 
 ## Related
 

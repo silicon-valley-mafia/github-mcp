@@ -2,7 +2,7 @@
 
 # `github_tools`
 
-[All commands](README.md) · Server and connection
+[All commands](README.md) · Server and connection · [Retry safety](../TOOL-CHOOSER.md#retry-safety) · [Paging](../TOOL-CHOOSER.md#paging-and-byte-integrity)
 
 | | |
 |---|---|
@@ -12,7 +12,7 @@
 
 ## What it does
 
-Find tools of this server that are not listed directly (compact listing). Give "query" (words, e.g. "release", "actions logs", "dependabot") to search names and descriptions, or "names" to get the full input schemas. Then run one with github_call {name, arguments}.
+Discover permitted tools in compact mode. Search by query or request full schemas by names, then use github_call with name and arguments.
 
 ## Arguments
 

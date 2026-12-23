@@ -173,15 +173,7 @@ const strList = (description) => ({ type: "array", items: { type: "string" }, ma
 export const FOLDER_TOOLS = [
   {
     name: "download_folder",
-    description:
-      "Download a whole folder (all sub-folders and files) of a repository in ONE call: the runner fetches the repository " +
-      "archive once and keeps only that folder (in a repository over 150 MB it reads just that folder's files instead, at most " +
-      "2,000). format \"zip\" (default): returns the zip's size, SHA-256, a file manifest " +
-      "(path, bytes, mode, git_blob_sha) and a base64 slice of the zip - call again with offset = next_offset and " +
-      "ref = the returned commit until next_offset is null, then decode each slice, join the bytes and check sha256. With save_to the zip " +
-      "is committed to a repository instead (for chats that can't take big replies). format \"files\": the manifest plus " +
-      "the content of small files (bigger ones list read_calls pinned to the commit), paged with file_offset. path \"\" = whole repository. Limits: folder <= 200 MB, " +
-      "<= 20,000 files; Git LFS files come back as pointer files.",
+    description: "Get a folder as ZIP slices or paged files (200 MiB, 20000 files). Pin the returned commit. Use next_offset for ZIP or next_file_offset for files. save_to writes a ZIP; verify its destination before retrying.",
     inputSchema: S({
       owner: str("Repository owner (user or organization)"), repo: str("Repository name"),
       path: str("Folder path, e.g. docs/specs (\"\" = whole repository)"),

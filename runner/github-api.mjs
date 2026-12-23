@@ -33,17 +33,11 @@ const PASS_THROUGH = ["idempotency_key"];
 
 export const GITHUB_API_TOOL = {
   name: "github_api",
-  description:
-    "Call any GitHub REST endpoint (method + path) or GraphQL (graphql + variables) with this server's token, for " +
-    "things no other tool covers: releases, webhooks, deployments/environments, branch protection, Actions " +
-    "variables, collaborators, milestones, commit statuses, compare, merges... Paths only (e.g. " +
-    "/repos/OWNER/REPO/releases), never full URLs. GET/HEAD and GraphQL queries are reads; POST/PUT/PATCH are " +
-    "writes; DELETE is destructive - this connection's permission level decides. /repos and /orgs paths must " +
-    "belong to an allowed owner. Use all_pages for long GET lists.",
+  description: "Call GitHub REST by method and path (not URL), or GraphQL by document and variables. Prefer a named tool when available. GET auto-paging stops at 20 pages. Check the effect and verify any uncertain mutation before retrying.",
   inputSchema: {
     type: "object",
     properties: {
-      method: { type: "string", enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], description: "HTTP method (default GET)" },
+      method: { type: "string", enum: ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE"], description: "GET (default)/HEAD: read; POST/PUT/PATCH: write; DELETE, repository transfers and PR merges: destructive. Repo/org paths require an allowed owner, even for reads." },
       path: { type: "string", description: "REST path starting with /, e.g. /repos/OWNER/REPO/releases" },
       query: { type: "object", description: "Query parameters (string / number / boolean values), e.g. {\"per_page\": 100, \"state\": \"open\"}" },
       body: { type: "object", description: "JSON request body for POST / PUT / PATCH / DELETE" },
