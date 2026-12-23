@@ -16,7 +16,9 @@ import http from "node:http";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { uploadDir as uploadRoot, ensureUploads } from "./paths.mjs";
+import { getSystemErrorMap } from 'node:util';
+import { statsError, makeRedactor } from './redact.mjs';
+import { uploadDir as uploadRoot, ensureUploads, scratchRoot } from "./paths.mjs";
 import { pathToFileURL } from "node:url";
 import { checkUploadPiece, touchUpload, markSpent, sweepUploads, deleteUploads, uploadStats, generation, advanceGeneration, uploadConfig } from './upload-store.mjs';
 import { replacePiece, publishRef } from './file-integrity.mjs';
@@ -190,7 +192,7 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       } catch (e) {
         if (opts.signal?.aborted) throw e;
         if (i + 1 >= tries) { if (i) ghRetryStats.gave_up++; throw e; }
-        why = `network: ${String((e && e.message) || e).slice(0, 80)}`;
+        why = "network";
         res = undefined;
       }
       if (!why) {
@@ -201,7 +203,8 @@ export function makeGh(token, fetchImpl = fetch, { sleep = realSleep, retries = 
       const ra = res && res.headers && typeof res.headers.get === "function" ? res.headers.get("retry-after") : null;
       if (res && typeof res.arrayBuffer === "function") await res.arrayBuffer().catch(() => {}); // free the connection
       ghRetryStats.retried++;
-      ghRetryStats.last = { at: new Date().toISOString(), method, path: String(url).replace(/^https?:\/\/[^/]+/, "").split("?")[0].slice(0, 120), why };
+      const route=String(url).replace(/^https?:\/\/[^/]+/, "").split(/[?#]/)[0];
+      ghRetryStats.last = { at: new Date().toISOString(), method, path: logRedactor.redact(hideRoots(route),'route').slice(0,120), why: statsError(why,32) };
       await sleep(transientWaitMs(i, ra));
     }
     // Live 2026-12-10 (GitHub answered 503s for minutes): the error said only "GitHub API 503: no healthy upstream".
@@ -272,7 +275,7 @@ export function permissionHint(status, headers, msg = "") {
   const want = permHeader(headers, "x-accepted-oauth-scopes");
   if (want) {
     // x-oauth-scopes may be present but EMPTY (a classic token with no scopes) - that is the most useful case to say.
-    const raw = headers.get("x-oauth-scopes");
+    const raw = infoOwner() ? headers.get("x-oauth-scopes") : null;
     const have = typeof raw === "string" && (raw.trim() === "" || PERM_VALUE.test(raw.trim())) ? raw.trim() : null;
     return ` (${lead} the classic token scope ${want.split(",").map((s) => s.trim()).filter(Boolean).join(" or ")}${have !== null ? `; the token has: ${have || "no scopes"}` : ""})`;
   }
@@ -370,10 +373,33 @@ export async function explainBadTree(gh, owner, repo, branch, paths, ref, err) {
 // One call writing both "p" and "p/x": a path can't be a file and a folder at once (GitHub: bare "422
 // GitRPC::BadObjectState", live 2026-12-10 for commit_files #287 AND the official push_files). Paths that are deleted in
 // the same call are not passed in (deleting "p" while writing "p/x" turns a file into a folder).
-// Bug hunt 2026-12-10 (live): many tools start their own errors with "<tool>: " (git_* tools, fields.mjs), so the reply
-// read "git_session_write failed: git_session_write: refused path ...". The wrapper now names the tool once.
+const systemCodes = new Set([...getSystemErrorMap().values()].map(([code])=>code));
+const rootMarkers = [[UPLOAD_DIR,'<uploads>'],[scratchRoot(),'<scratch>']]
+  .flatMap(([root,label])=>[...new Set([root,path.resolve(root)].flatMap(p=>
+    [p,p.replaceAll('\\','/'),p.replaceAll('\\','\\\\'),encodeURI(p)]))]
+    .map(p=>[p.replace(/[\\/]+$/,''),label]))
+  .filter(([root])=>root.length>1).sort(([a],[b])=>b.length-a.length);
+function hideRoots(value){
+  let text=String(value??'');
+  for(const [root,label] of rootMarkers)if(text.includes(root))text=text.replaceAll(root,label);
+  return text;
+}
+const logRedactor=makeRedactor({env:{...process.env,REDACT_PATTERNS:'on'}});
+function failureMessage(e) {
+  const code=[e?.code,e?.cause?.code].find(c=>typeof c==='string' &&
+    (systemCodes.has(c)||/^ERR_(?:CHILD_PROCESS|FS|SYSTEM|STREAM|SOCKET|WORKER|OS|BUFFER|FILE|DIR)[A-Z_]*$/.test(c)));
+  if(code || e?.syscall || e?.cause?.syscall || (e?.cmd && Number.isInteger(e.code))){
+    const reason=code || (Number.isSafeInteger(e?.code) ? `EXIT_${e.code}` : 'SYSTEM_ERROR');
+    // Keep detail in the runner log, not the RPC response. Never print raw
+    // environment credentials or known secret shapes, even in local mode.
+    try {console.error(logRedactor.redact(String(e?.stack||e), 'system'))}catch{}
+    return `System operation failed (${reason})`;
+  }
+  return hideRoots(e?.message??e);
+}
+// Keep actionable refusals and avoid naming the tool twice.
 export function failText(name, m) {
-  const s = String(m ?? "");
+  const s = hideRoots(m);
   return `${name} failed: ${s.startsWith(`${name}: `) ? s.slice(String(name).length + 2) : s}`;
 }
 
@@ -1279,7 +1305,7 @@ async function callOfficial(gmsUrl, token, body) {
 // One MCP reply from a fetch Response (shared with the Worker).
 import { readRpc } from '../worker/src/rpc-reader.js';
 import { discovery } from './discovery.mjs';
-import { noteRequest, internalGh } from './call-context.mjs';
+import { noteRequest, internalGh, infoOwner } from './call-context.mjs';
 
 // GitHub's hosted MCP server (api.githubcopilot.com). It is built from the same code plus GitHub-internal parts, so
 // it has tools the open-source binary cannot have (create_pull_request_with_copilot, Copilot Spaces, support docs
@@ -1502,7 +1528,20 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
         // name taken) answered isError: false, so a client that only checks the flag saw success. Tools mark such
         // replies refused: true; the body stays the same, only the flag changes. Real no-ops (dry runs, nothing to undo)
         // are not refusals.
-        const result = { content: [{ type: "text", text: JSON.stringify(out, null, 1) }], isError };
+        // A subprocess can return stderr without throwing. Do not edit fields
+        // of a successful GitHub response merely because they share a name.
+        let payload=out;
+        if(out && typeof out==='object' && !Array.isArray(out)){
+          const fields=['error','errors','last_error'];
+          if(['git_run','gh_run','run_command'].includes(params.name))fields.push('stderr','stdout');
+          for(const k of fields){
+            const v=out[k];
+            if(typeof v!=='string' && !Array.isArray(v))continue;
+            if(payload===out)payload={...out};
+            payload[k]=Array.isArray(v)?v.map(s=>typeof s==='string'?hideRoots(s):s):hideRoots(v);
+          }
+        }
+        const result = { content: [{ type: "text", text: JSON.stringify(payload, null, 1) }], isError };
         if (uncertain) result._meta = { outcome_unknown:true };
         // #83 P2 resources: links a tool hands out also travel as MCP resource_link items (Copilot Studio reads those
         // with resources/read; the Worker serves github:// uris). The JSON copy stays for text-only clients.
@@ -1512,18 +1551,18 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
         // read_file_any_size as=image: the picture itself (MCP ImageContent), after the facts.
         if (out && out[IMAGE_ITEM]) result.content.push(out[IMAGE_ITEM]);
         // A tool that declares an outputSchema (search / fetch) also returns the value as structuredContent (MCP spec).
-        if (custom.get(params.name).outputSchema && out && typeof out === "object") result.structuredContent = out;
+        if (custom.get(params.name).outputSchema && payload && typeof payload === "object") result.structuredContent = payload;
         // #83 item 33: information-flow label (runner/ifc.mjs), same schema as the official server's ifc_labels.
         if (ifcLabel) { try { const l = await ifcLabel(params.name, params.arguments || {}, out); if (l) result._meta = { ...result._meta, ifc: l }; } catch {} }
         return { jsonrpc: "2.0", id, result };
       } catch (e0) {
         if(e0?.code==='QUEUE_TIMEOUT' && Number.isSafeInteger(e0.retry_after_s))
-          return {jsonrpc:'2.0',id,result:{isError:true,...retryMeta(e0.retry_after_s,{retry_after_s:e0.retry_after_s}),content:[{type:'text',text:e0.message}]}};
-        if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:e0.message}]}};
+          return {jsonrpc:'2.0',id,result:{isError:true,...retryMeta(e0.retry_after_s,{retry_after_s:e0.retry_after_s}),content:[{type:'text',text:hideRoots(e0.message)}]}};
+        if (e0?.outcome_unknown) return {jsonrpc:'2.0',id,result:{isError:true,_meta:{outcome_unknown:true,commit:e0.commit},content:[{type:'text',text:hideRoots(e0.message)}]}};
         let e = e0;
         // 404, or GitHub's 422 "No commit found for SHA: x" (wait_for_checks / commit reads on a missing branch)
         if (explainNotFound && /^GitHub API (404\b|422: No commit found)/.test(String(e && e.message))) { try { e = (await explainNotFound(params.arguments || {})) || e0; } catch {} }
-        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, e.message)}` }], isError: true } };
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, failureMessage(e))}` }], isError: true } };
       }
     }
     let routeHosted = false;
@@ -1572,7 +1611,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
       try {
         return await remote.call(msg);
       } catch (e) {
-        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, e.message)}` }], isError: true } };
+        return { jsonrpc: "2.0", id, result: { content: [{ type: "text", text: `${failText(params.name, failureMessage(e))}` }], isError: true } };
       }
     }
     // #111: a ref-moving official write refused because GitHub served a stale branch head is repeated (ref-retry.mjs).
@@ -1591,7 +1630,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
           issue_number: a.issue_number ?? a.issueNumber ?? a.pullNumber ?? a.pull_number };
         try {
           const e = await explainNotFound(ea);
-          if (e) c.text = `${failText(params.name, e.message)} (GitHub: ${text.slice(0, 300)})`;
+          if (e) c.text = `${failText(params.name, failureMessage(e))} (GitHub: ${text.slice(0, 300)})`;
         } catch { /* keep GitHub's text */ }
       }
     }
@@ -1635,7 +1674,14 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
         const retry=obj?.result?.isError && obj.result._meta?.retry_after_s;
         res.writeHead(status, { "content-type": "application/json", "cache-control": "no-store",
           ...(Number.isSafeInteger(retry)&&retry>0?{'retry-after':String(retry)}:{}) });
-        res.end(obj === undefined ? "" : JSON.stringify(obj));
+        // Includes returned (not thrown) official/hosted failures and nested
+        // partial-write diagnostics. Never rewrite a successful file payload.
+        const failed=obj?.result?.isError || obj?.error;
+        function scrub(key,value){
+          if(this===obj && key==='id')return value;
+          return typeof value==='string'?hideRoots(value):value;
+        }
+        res.end(obj === undefined ? '' : JSON.stringify(obj,failed?scrub:null));
       };
       if (!keyEqual(req.headers["x-runner-key"] || "", runnerKey)) return send(401, { error: "unauthorized" });
       const url = (req.url || "/").split("?")[0].replace(/\/+$/, "") || "/";
@@ -1678,7 +1724,7 @@ export function createHandler({ runnerKey, token, gmsUrl, tools, invalidateReads
         state.last = Date.now();
         return send(200, out);
       } catch (e) {
-        return send(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: String(e.message || e).slice(0, 300) } });
+        return send(200, { jsonrpc: "2.0", id: msg.id, error: { code: -32603, message: failureMessage(e).slice(0, 300) } });
       }
     },
   };

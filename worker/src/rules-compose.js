@@ -1,5 +1,5 @@
 import {TIERS,normalizeProfile,checkCall,filterTools,readOnlyHeader,denyPathsHeader,copyGuardHeader,rateDelay,
-  tokenAccessHeader,extraTokensHeader,tokenPinHeader,codeGuardOf,parseCodeGuard,rateScopeHeader} from './profiles.js';
+  tokenAccessHeader,extraTokensHeader,tokenPinHeader,codeGuardOf,parseCodeGuard,rateScopeHeader,toolScopeHeader} from './profiles.js';
 
 // Owner policy switches. No live grant is sourced from a rules document.
 export const DEFAULT_FOLLOW='page';
@@ -124,7 +124,8 @@ export function localDecision(sources,id,msg,env,now,rate,options) {
     source:view.rows.find(r=>r.profile.calls_per_minute===view.calls_per_minute)?.name};
   const headers={'x-mcp-conn':id,'x-mcp-code-guard':cg.spec||'off','x-mcp-tokens':view.extra_tokens,
     'x-mcp-token-pin':view.token_choice,'x-mcp-token-access':view.token_access};
-  if(view.tier==='full' && msg.params.name==='server_info')headers['x-mcp-info-owner']='1';
+  if(view.tier==='full')headers['x-mcp-info-owner']='1';
+  if(name==='server_info')headers['x-mcp-tool-scope']=toolScopeHeader(view.rows.map(r=>r.profile));
   if(name==='server_info'&&(view.tier!=='full'||view.rows.some(r=>r.profile.repos.length)))
     headers['x-mcp-rate-scope']=rateScopeHeader(view.rows.map(r=>r.profile));
   if(v.workflows)headers['x-mcp-workflows']='1';

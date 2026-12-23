@@ -9,7 +9,7 @@ import { pathToFileURL } from "node:url";
 import { withUnwrap } from "./unwrap.mjs";
 import { withTasks } from "./tasks.mjs";
 import { withFiles } from "./files.mjs";
-import { withCallContext, infoOwner, infoScope, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
+import { withCallContext, infoOwner, infoScope, visibleOwnTools, noteExtraTokenUsed, internalGh, runInternal, noteRequest } from "./call-context.mjs";
 import { makeLogKeeper, logKeepConfig } from "./log-keeper.mjs";
 import {logRescue} from './log-rescue.mjs';
 import { groupedLogs, finishLogs } from './grouped-logs.mjs';
@@ -458,7 +458,7 @@ export function buildHandler({ runnerKey, token, gmsUrl, remote, gh = makeGh(tok
       return { ...identity(), rate:scope && pool?.visibleRate ? pool.visibleRate(scope) : rateSummary([]),
         uploads: { idle_minutes, max_open, max_total_mb, min_free_mb, open, bytes, refused },
         memory: { peak_pct, refused:memRefused, restarts }, gh_cli:ghC.stats(),
-        ...(http ? {http:{enabled:http.enabled}} : {}), own_tools: names };
+        ...(http ? {http:{enabled:http.enabled}} : {}), own_tools: visibleOwnTools(names.filter(name=>typeof tools[name]==='function')) };
     }
     return ownerInfo();
   };

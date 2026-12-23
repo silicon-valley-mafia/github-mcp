@@ -102,8 +102,8 @@ export function makeLineHandler({ serve, write, runnerKey, audit = false, now = 
     if(msg.method==='tools/call') {
       headers['x-mcp-conn'] ??= conn;
       // The PC relay carries no authenticated Worker tier.
-      if(conn.startsWith('pc:')) {delete headers['x-mcp-info-owner'];delete headers['x-mcp-rate-scope'];}
-      else if(!serve.localRules && msg.params?.name==='server_info') headers['x-mcp-info-owner']='1';
+      if(conn.startsWith('pc:')) {delete headers['x-mcp-info-owner'];delete headers['x-mcp-rate-scope'];delete headers['x-mcp-tool-scope'];}
+      else if(!serve.localRules) headers['x-mcp-info-owner']='1';
     }
     if (ev) headers["x-audit"] = Buffer.from(JSON.stringify([ev]), "utf8").toString("base64url");
     const x = fakeExchange(JSON.stringify(msg), headers);

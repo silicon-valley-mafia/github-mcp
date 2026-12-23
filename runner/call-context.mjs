@@ -14,6 +14,7 @@
 //   x-mcp-copy-guard: 1 -> forks / template copies / fork syncs refused (2026-12-15, copy_needs_workflows option).
 //   x-mcp-read-only: 1 -> a read-only connection (2026-12-15): extra tokens are used for reads only and extra Apps
 //     mint read-only installation tokens (second layer behind the Worker's own read-only check).
+import { TIERS,toolVisible } from '../worker/src/profiles.js';
 import { AsyncLocalStorage } from "node:async_hooks";
 import { parseFullAppHeader } from "../worker/src/full-app.js";
 import { DENY_PATHS_HEADER, parseDenyPaths, deniedBy, deniedText } from "./deny-paths.mjs";
@@ -43,6 +44,24 @@ function rateScope(headers){
     return {repos,pin,fullApp};
   }catch{return null;}
 }
+function toolScope(raw) {
+  if(typeof raw!=='string'||raw.length>8192)return null;
+  try {
+    const {rules,fullApp}=JSON.parse(decodeURIComponent(raw));
+    const patterns=v=>Array.isArray(v)&&v.every(s=>typeof s==='string');
+    if(!Array.isArray(rules)||!rules.length||!rules.every(p=>TIERS.includes(p.tier)&&
+      patterns(p.allow_tools)&&patterns(p.deny_tools))||typeof fullApp!=='boolean')return null;
+    return {rules,fullApp};
+  } catch {return null}
+}
+export function visibleOwnTools(names){
+  const ctx=als.getStore();
+  if(ctx?.infoOwner)return names;
+  if(!ctx?.toolScopes?.length)return [];
+  return names.filter(name=>ctx.toolScopes.every(scope=>scope &&
+    (name!=='full_app'||scope.fullApp) && scope.rules.every(p=>toolVisible(p,name))));
+}
+
 export function contextFromHeaders(headers = {}) {
   const id=headers['x-mcp-conn'];
   const connectionId=typeof id==='string' && /^[A-Za-z0-9_.:-]{1,100}$/.test(id) ? id : null;
@@ -56,6 +75,10 @@ export function contextFromHeaders(headers = {}) {
   const cg = headers[CODE_GUARD_HEADER];
   return { workflows: String(headers["x-mcp-workflows"] || "") === "1", ...(typeof cg === "string" ? { codeGuard: parseCodeGuard(cg) } : {}), tokens, tokenChoice: c === "user" || c === "reserve" ? c : "auto",
     connectionId, infoOwner: !!connectionId && headers['x-mcp-info-owner'] === '1',
+    ...(connectionId && headers['x-mcp-tool-scope'] ? {toolScopes:[
+      toolScope(headers['x-mcp-tool-scope']),
+      ...(headers['x-mcp-machine-scope']===undefined?[]:[toolScope(headers['x-mcp-machine-scope'])])
+    ]}:{}),
     ...(connectionId && headers['x-mcp-rate-scope']?{rateScope:rateScope(headers)}:{}),
     ...(headers['x-mcp-branch-limited'] !== undefined ? { branchLimited:true } : {}),
     access: parseTokenAccess(headers[TOKEN_ACCESS_HEADER]), denyPaths: parseDenyPaths(headers[DENY_PATHS_HEADER]),

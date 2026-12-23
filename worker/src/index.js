@@ -92,7 +92,7 @@ import { TASK_HEADER, TASKS_EXT, TASK_STALE_MS, tasksOn, taskEligible, createTas
 import { FILES_EXT, FILE_TOOLS, filesOn, serverSettings, clientFiles, withFileArgs, fileGate, confirmedByFileState, handleUpload, downloadMeta, handleDownload } from "./files.js";
 import { keyId, loadProfiles, loadProfilesForCall, profileFor, seedExistingKeys, filterTools, checkCall, rateOk, effectOf, extraTokensHeader, tokenPinHeader, tokenAccessHeader, codeGuardOf, parseCodeGuard, denyPathsHeader, readOnlyHeader, copyGuardHeader } from "./profiles.js";
 import { FULL_APP_CFG_KEY, normFullAppCfg, fullAppHeader, ownersOfRepos, deploymentOwners, appOwnerProblem, catalog as appCatalog, effectiveCommand, toRequest as appRequest, publicTarget } from "./full-app.js";
-import {rateScopeHeader} from './profiles.js';
+import {rateScopeHeader,toolScopeHeader} from './profiles.js';
 // 2026-12-15 full_app: the server-wide switch + which App (admin page -> App commands); read on every use, so Off is instant.
 export async function loadFullAppCfg(env) {
   const cfg = normFullAppCfg(env.STATE ? await env.STATE.get(FULL_APP_CFG_KEY, "json").catch(() => null) : null);
@@ -1407,7 +1407,8 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
   if (method === 'tools/call') {
     const connectionId=conn ? String(conn.id) : await keyId(clientKey);
     auditExtra = { ...auditExtra, 'x-mcp-conn': connectionId };
-    if (params?.name === 'server_info' && (!conn || conn.profile.tier === 'full')) auditExtra['x-mcp-info-owner'] = '1';
+    // Profiles-off also admits secondary keys. Only the primary static key is the owner fallback.
+    if (conn ? conn.profile.tier==='full' : await safeEqual(clientKey,clientKeys(env)[0])) auditExtra['x-mcp-info-owner']='1';
     // Full tier receives owner diagnostics even with repository filters. Only restricted tiers need rate scope.
     else if(params?.name==='server_info' && conn && conn.profile.tier!=='full'){
       const p=conn.profile;
@@ -1417,6 +1418,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
         if(cfg.on && cfg.app)fullApp={name:cfg.app,owners:deploymentOwners(env)};
       }
       auditExtra['x-mcp-rate-scope']=rateScopeHeader([p],fullApp);
+      auditExtra['x-mcp-tool-scope']=toolScopeHeader([p],!!fullApp);
     }
     if (env.QUEUE_SHARE_MAX) auditExtra['x-mcp-queue-share'] = String(env.QUEUE_SHARE_MAX);
   }
