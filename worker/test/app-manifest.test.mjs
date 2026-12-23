@@ -111,6 +111,12 @@ test("approve_install / revoke_install: only installations the runner reported; 
   await saveRunnerStatus(env, { tokens: [{ name: "full", source: "admin", kind: "app", installs: 0, installations: [
     { id: "55", account: "Friend", type: "User", repository_selection: "all", repos: null, approved: false },
     { id: "bad", account: "x" }, { id: "56", account: "-bad-" }] }] });
+  env.ALLOWED_OWNERS='elsewhere';
+  const refusal=await extraAdmin(env,{action:'approve_install',name:'full',id:'55'},o);
+  assert.equal(refusal.status,403);
+  assert.match(refusal.error,/ALLOWED_OWNERS/);
+  assert.deepEqual((await runnerTokens(env)).tokens[0].approved,[]);
+  env.ALLOWED_OWNERS='FRIEND';
   const a = await extraAdmin(env, { action: "approve_install", name: "full", id: "55", account: "someone-else" }, o);
   assert.equal(a.ok, true, JSON.stringify(a));
   assert.deepEqual(a.approved, { name: "full", id: "55", account: "friend" });

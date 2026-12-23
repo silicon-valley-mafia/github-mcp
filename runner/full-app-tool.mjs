@@ -14,22 +14,65 @@ import { checkApiWorkflows } from "./workflow-guard.mjs";
 import { hideTokens, TOKEN_HIDDEN } from "./github-api.mjs";
 // credentials some commands return (runner registration tokens, scoped / installation tokens, the leaked value in a
 // secret-scanning alert - gaOA01 #1 -, App client secrets / keys): hidden by default too
-const CRED_KEYS = new Set(["token", "encoded_jit_config", "secret", "client_secret", "private_key", "pem", "webhook_secret"]);
+const CRED_KEYS = new Set(["token", "access_token", "refresh_token", "password", "encoded_jit_config", "secret", "client_secret", "private_key", "pem", "webhook_secret"]);
 function hideCreds(v, c, depth = 0) {
   if (v === null || typeof v !== "object" || depth > 40) return v;
   if (Array.isArray(v)) return v.map((x) => hideCreds(x, c, depth + 1));
   const o = {};
   for (const [k, x] of Object.entries(v)) {
-    if (CRED_KEYS.has(k) && typeof x === "string" && x && !/^\*+$/.test(x)) { o[k] = TOKEN_HIDDEN; c.n++; }
+    if (CRED_KEYS.has(k.toLowerCase()) && typeof x === "string" && x && !/^\*+$/.test(x)) { o[k] = TOKEN_HIDDEN; c.n++; }
     else o[k] = hideCreds(x, c, depth + 1);
   }
   return o;
 }
+import {scrubEvent} from '../worker/src/admin-events.js';
+import {statsError} from './redact.mjs';
 import { makeGh } from "./aggregator.mjs";
 
 const API = "https://api.github.com";
 const MAX_PAGES = 20;
 const MAX_TEXT = 8_000_000;
+const requestOptions=method=>({signal:AbortSignal.timeout(30000),redirect:method==='GET'?'follow':'manual'});
+const cleanError=value=>statsError(scrubEvent(String(value)),300);
+function graphqlErrors(errors){
+  // Keep the GraphQL path, locations and extension codes, even for partial success.
+  const hidden=hideCreds(errors,{n:0});
+  return JSON.parse(JSON.stringify(hidden,(_,v)=>typeof v==='string'?cleanError(v):v));
+}
+function redirectCheck(r,method){
+  if(method==='GET'||r.status<300||r.status>=400)return;
+  void r.body?.cancel?.().catch(()=>{});
+  let where='(location unavailable)';
+  const location=r.headers?.get?.('location');
+  if(location)try{
+    const url=new URL(location,API);
+    if(url.protocol==='https:')where=scrubEvent(url.origin+url.pathname);
+  }catch{}
+  throw Error(`full_app: GitHub redirected ${method} (HTTP ${r.status}) to ${where}. Not followed; verify the destination and retry there.`);
+}
+async function readReply(r,binary=false){
+  const length=r.headers?.get?.('content-length');
+  const declared=/^\d+$/.test(length??'')?Number(length):null;
+  const large=size=>Error(`full_app: GitHub reply too large (${size} bytes; limit ${MAX_TEXT} bytes)`);
+  if(declared>MAX_TEXT || (binary && declared!==null)){
+    void r.body?.cancel?.().catch(()=>{});
+    if(declared>MAX_TEXT)throw large(declared);
+    return declared;
+  }
+  if(!r.body)return binary?0:'';
+  const reader=r.body.getReader(),decoder=new TextDecoder();
+  let bytes=0,text='';
+  try{
+    for(;;){
+      const {done,value}=await reader.read();
+      if(done)break;
+      bytes+=value.byteLength;
+      if(bytes>MAX_TEXT){void reader.cancel().catch(()=>{});throw large(`at least ${bytes}`)}
+      if(!binary)text+=decoder.decode(value,{stream:true});
+    }
+    return binary?bytes:text+decoder.decode();
+  }finally{reader.releaseLock()}
+}
 // the list in a reply: the array itself, or the one array field of an object page ({total_count, items: [...]})
 function listKey(d) {
   if (!d || typeof d !== "object" || Array.isArray(d)) return null;
@@ -150,11 +193,13 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     if (t.problem) fail('no approved installation available for the requested account');
     checkTarget(ctx,t.account);
     stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; noteRisk(c.risk); stats.last = { command: c.name, account: t.account, at: new Date().toISOString() };
-    const r = await fetchImpl(API + "/graphql", { method: "POST", headers: { authorization: `Bearer ${t.token}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "custom-github-mcp" },
+    const r = await fetchImpl(API + "/graphql", { ...requestOptions("POST"), method: "POST", headers: { authorization: `Bearer ${t.token}`, accept: "application/vnd.github+json", "content-type": "application/json", "user-agent": "custom-github-mcp" },
       body: JSON.stringify({ query: args.graphql, ...(args.variables ? { variables: args.variables } : {}) }) });
-    const text = (await r.text()).slice(0, MAX_TEXT);
+    redirectCheck(r,'POST');
+    const text=await readReply(r);
     let data = text; try { data = JSON.parse(text); } catch {}
-    if (r.status >= 400) throw new Error(`full_app: GitHub answered ${r.status} for ${c.name} on ${t.account}: ${data && data.message ? data.message : String(text).slice(0, 300)}`);
+    if (r.status >= 400) throw new Error(`full_app: GitHub answered ${r.status} for ${c.name} on ${t.account}: ${cleanError(data?.message || text)}`);
+    if(Array.isArray(data?.errors))data.errors=graphqlErrors(data.errors);
     const hidden = { n: 0 };
     const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
     const out = showTokens ? data : hideCreds(hideTokens(data, hidden), hidden);
@@ -176,9 +221,20 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const o = await appTokens.fullAppJwtFetch({ name: ctx.app, method: req.method, path: req.path + qs, body: req.body, onDispatch: () => noteRisk(c.risk) });
     if (o.problem) fail(o.problem);
     stats.runs++; stats.by_risk[c.risk] = (stats.by_risk[c.risk] || 0) + 1; stats.last = { command: c.name, account: "(App)", at: new Date().toISOString() };
-    const text = (await o.response.text()).slice(0, MAX_TEXT);
+    redirectCheck(o.response,req.method);
+    const text=await readReply(o.response);
     let data = text; try { data = text ? JSON.parse(text) : null; } catch {}
-    if (o.response.status >= 400) throw new Error(`full_app: GitHub answered ${o.response.status} for ${c.name} (${req.method} ${req.path}): ${data && data.message ? data.message : String(text).slice(0, 300)}`);
+    if (o.response.status >= 400) throw new Error(`full_app: GitHub answered ${o.response.status} for ${c.name} (${req.method} ${req.path}): ${cleanError(data?.message || text)}`);
+    if(req.path==='/app/installation-requests' || req.path==='/app/hook/deliveries'){
+      if(!Array.isArray(data))fail('invalid App list');
+      data=data.filter(x=>approved.some(a=>{
+        const id=x?.installation_id??x?.installation?.id;
+        const login=x?.account?.login??x?.repository?.owner?.login;
+        if(id!=null && String(a.installation)!==String(id))return false;
+        if(login && String(a.account).toLowerCase()!==String(login).toLowerCase())return false;
+        return req.path==='/app/hook/deliveries'?id!=null:!!login;
+      }));
+    }
     if (req.path === '/app/installations') {
       if (!Array.isArray(data)) fail('invalid installation list');
       data = data.filter(x=>approved.some(a=>String(a.installation)===String(x.id) && String(a.account).toLowerCase()===String(x.account?.login).toLowerCase()));
@@ -273,22 +329,20 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const maxItems = Number(req.max_items) > 0 ? Number(req.max_items) : Infinity;
     const paging = req.all_pages === true && req.method === "GET";
     for (let n = 0; n < (paging ? MAX_PAGES : 1); n++) {
-      const r = await fetchImpl(url, { method: req.method, headers, ...(req.body !== undefined ? { body: JSON.stringify(req.body) } : {}) });
+      const r = await fetchImpl(url, { ...requestOptions(req.method), method: req.method, headers, ...(req.body !== undefined ? { body: JSON.stringify(req.body) } : {}) });
+      redirectCheck(r,req.method);
       status = r.status;
       const hget = (k) => (r.headers && r.headers.get && r.headers.get(k)) || "";
       // gaAA01 #7: archives, artifacts, logs and other binary replies are not text - report size and type only
       const ctype = hget("content-type");
       if (status < 400 && ctype && !/json|^text\/|xml|diff|patch/i.test(ctype)) {
-        const buf = r.arrayBuffer ? Buffer.from(await r.arrayBuffer()) : Buffer.from(await r.text());
-        binary = { content_type: ctype, bytes: buf.length, note: "binary reply not returned as text; save it with fetch_url (link from the redirect) or a github_api download" };
+        const bytes=await readReply(r,true);
+        binary = { content_type: ctype, bytes, note: "binary reply not returned as text; save it with fetch_url (link from the redirect) or a github_api download" };
         break;
       }
-      let text = await r.text();
-      let cut = false;
-      if (text.length > MAX_TEXT) { text = text.slice(0, MAX_TEXT); cut = true; }
-      let data = text;
-      try { data = text ? JSON.parse(text) : null; } catch {}
-      if (cut) data = { truncated_text: text, note: `reply cut at ${MAX_TEXT} characters` };
+      const text=await readReply(r);
+      let data=text;
+      try { data=text?JSON.parse(text):null; } catch {}
       last = data;
       if (status >= 400) break;
       pages.push(data);
@@ -303,7 +357,7 @@ export function makeFullAppTool({ appTokens = null, fetchImpl = fetch, env = pro
     const showTokens = args.show_tokens === true && ctx.policy.tokens === true;
     if (args.show_tokens === true && !showTokens) hidden.refused = true;
     const hide = (d) => (showTokens ? d : hideCreds(hideTokens(d, hidden), hidden));
-    const errMsg = () => (last && typeof last === "object" && last.message ? last.message : String(last && typeof last === "object" ? JSON.stringify(last) : last || "").slice(0, 300));
+    const errMsg = () => cleanError(last?.message || (typeof last==='object'?JSON.stringify(last):last));
     if (status >= 400 && !pages.length) {
       const miss = (status === 403 || status === 404) ? missingPerms(c, t.perms) : [];
       throw new Error(`full_app: GitHub answered ${status} for ${c.name} (${req.method} ${req.path}) on ${t.account}: ${errMsg()}` +

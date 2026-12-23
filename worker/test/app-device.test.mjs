@@ -165,3 +165,82 @@ test("round 11: the Worker reads the chosen App's user sign-in switch per call (
   env.STATE.m.set("full_app_cfg", JSON.stringify({ on: true, app: "other" }));
   assert.equal((await loadFullAppCfg(env)).user_signin, false, "unknown App = off");
 });
+
+test('slow validation saves only the add; concurrent installation revoke and class survive',async()=>{
+  const env=await setup({approved:{'8':{account:'me'}}});
+  const fetchImpl=async()=>{
+    assert.ok((await extraAdmin(env,{action:'revoke_install',name:'full',id:'8'})).ok);
+    assert.ok((await extraAdmin(env,{action:'class',name:'full',use:'read',confirm:true})).ok);
+    return Response.json({login:'friend'});
+  };
+  assert.ok((await extraAdmin(env,{action:'add',name:'second',token:'a'.repeat(30)},{fetchImpl})).ok);
+  const d=await runnerTokens(env);
+  assert.equal(d.version,4);
+  assert.equal(d.tokens.length,2);
+  assert.equal(d.tokens[0].use,'read');
+  assert.deepEqual(d.tokens[0].approved,[]);
+});
+
+async function signedIn(){
+  const env=await setup({approved:{'8':{account:'me'}}});
+  const {storeUserToken}=await import('../src/app-device.js');
+  const d=await loadExtra(env),t=d.tokens[0];
+  t.client_secret=await sealToken(RUNNER_KEY,'synthetic');
+  await storeUserToken(env,t,'me',{access_token:'example',refresh_token:'refresh',expires_in:60});
+  env.STATE.m.set('extra_tokens',JSON.stringify(d));
+  await extraAdmin(env,{action:'default',prefer:'this'});
+  return env;
+}
+test('concurrent installation revoke during refresh survives in KV and in runner response',async t=>{
+  const env=await signedIn();
+  const mock=t.mock.method(globalThis,'fetch',async()=>{
+    await extraAdmin(env,{action:'revoke_install',name:'full',id:'8'});
+    return Response.json({access_token:'renewed',expires_in:3600});
+  });
+  const r=await runnerTokens(env);
+  assert.equal(mock.mock.callCount(),1);
+  assert.equal(r.tokens[0].users.me.token,'renewed');
+  assert.deepEqual(r.tokens[0].approved,[]);
+  assert.deepEqual((await loadExtra(env)).tokens[0].approved,{});
+});
+test('refresh cannot restore removed user or App; GitHub revocation is best effort after local save',async t=>{
+  for(const action of ['user_remove','remove']){
+    const env=await signedIn(),calls=[];
+    const fetchImpl=async(url,init)=>{
+      calls.push([url,init.method,init.redirect,JSON.parse(init.body).access_token,
+        !!(await loadExtra(env)).tokens[0]?.user_tokens?.me]);
+      throw Error('unavailable');
+    };
+    const mock=t.mock.method(globalThis,'fetch',async()=>{
+      await extraAdmin(env,{action,name:'full',login:'me'},{fetchImpl});
+      return Response.json({access_token:'discarded'});
+    });
+    const r=await runnerTokens(env);
+    mock.mock.restore();
+    assert.deepEqual(calls,[['https://api.github.com/applications/Iv23abc/token','DELETE','manual','example',false]]);
+    assert.equal(r.tokens[0]?.users?.me,undefined);
+    assert.equal((await loadExtra(env)).tokens[0]?.user_tokens?.me,undefined);
+    assert.equal(r.tokens.length,action==='remove'?0:1);
+  }
+});
+test('reserved logins cannot be added or removed',async()=>{
+  const env=await setup(),{storeUserToken}=await import('../src/app-device.js');
+  for(const login of ['__proto__','Constructor','prototype']){
+    assert.equal((await extraAdmin(env,{action:'user_remove',login,name:'full'})).status,400);
+    await assert.rejects(storeUserToken(env,(await loadExtra(env)).tokens[0],login,{}),/Invalid/);
+  }
+});
+test('legacy App records open, migrate on write and cannot move between entries or fields',async()=>{
+  const env=await setup({client_secret:await sealToken(RUNNER_KEY,'client'),
+    user_tokens:{me:{access:await sealToken(RUNNER_KEY,'access'),refresh:await sealToken(RUNNER_KEY,'refresh')}}});
+  assert.equal((await runnerTokens(env)).tokens[0].users.me.token,'access');
+  await extraAdmin(env,{action:'default',prefer:'this'});
+  const row=(await loadExtra(env)).tokens[0],{openToken}=await import('../src/extra-tokens.js');
+  for(const [rec,field] of [[row,'key'],[row.client_secret,'client'],[row.user_tokens.me.access,'access:me'],[row.user_tokens.me.refresh,'refresh:me']]){
+    assert.equal(rec.bound,1);
+    assert.ok(await openToken(RUNNER_KEY,rec,row,field));
+    await assert.rejects(openToken(RUNNER_KEY,rec,{...row,name:'different'},field));
+    await assert.rejects(openToken(RUNNER_KEY,rec,row,'other'));
+    await assert.rejects(openToken(RUNNER_KEY,{...rec,bound:undefined},row,field));
+  }
+});

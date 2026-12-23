@@ -399,3 +399,61 @@ test("round 13: sync-a-fork (merge-upstream) is refused unless workflow writes a
   assert.equal(calls.filter(([m, p]) => /merge-upstream/.test(String(p))).length, 0, "nothing sent");
   await as({ ...hdr(ALL), "x-mcp-workflows": "1" }, async () => { await run(args).catch((e) => assert.doesNotMatch(String(e.message), /workflow writes ON/)); });
 });
+
+const request={command:'get-a-repository',params:{owner:'me',repo:'proj'}};
+const query={action:'graphql',graphql:'{viewer{login}}',account:'me'};
+const appRead={command:'get-the-authenticated-app'};
+function isolated(fetchImpl){
+  const appTokens={...fakeTokens(),async fullAppJwtFetch({path,method}){
+    return {response:await fetchImpl(path,{method})};
+  }};
+  return makeFullAppTool({appTokens,allowedOwners:'me',fetchImpl,env:{WORKER_URL:'https://w'}}).tools.full_app;
+}
+test('App lists intersect deployment and approval, dropping unknown and mismatched rows',()=>as(hdr(ALL),async()=>{
+  const run=isolated(async path=>J(200,path.endsWith('deliveries')?
+    [{installation_id:1},{installation_id:2},{installation_id:3},{installation_id:1,account:{login:'friend'}},{}]:
+    [{account:{login:'Me'}},{account:{login:'friend'}},{account:{login:'other'}},{}]));
+  assert.deepEqual((await run({command:'list-deliveries-for-an-app-webhook'})).data,[{installation_id:1}]);
+  assert.deepEqual((await run({command:'list-installation-requests-for-the-authenticated-app'})).data,[{account:{login:'Me'}}]);
+}));
+test('advertised and actual byte caps cancel streams across REST, GraphQL and JWT',()=>as(hdr(ALL),async()=>{
+  for(const args of [request,query,appRead]){
+    for(const declared of ['8000001','1',null]){
+      let cancelled=false;
+      const run=isolated(async()=>new Response(new ReadableStream({
+        pull(c){c.enqueue(new Uint8Array(1000000).fill(97))},cancel(){cancelled=true}
+      }),{headers:declared?{'content-length':declared}:{}}));
+      await assert.rejects(run(args),declared==='8000001'?/too large.*8000001.*8000000/:/too large.*9000000.*8000000/);
+      assert.equal(cancelled,true);
+    }
+  }
+  const binary=isolated(async()=>new Response(null,{headers:{'content-type':'application/zip','content-length':'8888888'}}));
+  await assert.rejects(binary(request),/too large.*8888888/);
+  const exact=isolated(async()=>new Response('é'.repeat(4000000)));
+  assert.equal((await exact(request)).data.length,4000000);
+}));
+test('REST and GraphQL writes use manual redirects, identify destination once without query secrets',()=>as(hdr(ALL),async()=>{
+  const calls=[];
+  const run=isolated(async(url,init)=>{
+    calls.push(init);
+    return J(307,{}, {location:'https://api.github.com/repos/me/new?token=private'});
+  });
+  for(const args of [query,{command:'create-an-issue',params:{owner:'me',repo:'proj',title:'a'}},
+    {command:'suspend-an-app-installation',params:{installation_id:1}}])
+    await assert.rejects(run(args),e=>/307.*repos\/me\/new.*retry/.test(e.message)&&!e.message.includes('private'));
+  assert.equal(calls.length,3);
+  for(const c of calls.slice(0,2)){assert.equal(c.redirect,'manual');assert.ok(c.signal instanceof AbortSignal)}
+}));
+test('additional response credentials and GitHub error text are redacted',()=>as(hdr(ALL),async()=>{
+  const marker='ghp_'+'a'.repeat(36);
+  const ok=isolated(async()=>J(200,{nested:[{access_token:'secret1',refresh_token:'secret2',password:'secret3'}]}));
+  assert.doesNotMatch(JSON.stringify((await ok(request)).data),/secret[123]/);
+  const bad=isolated(async()=>J(400,{message:`denied ${marker}`}));
+  for(const args of [request,appRead,query])await assert.rejects(bad(args),e=>e.message.includes('denied')&&!e.message.includes(marker));
+  const partial=isolated(async()=>J(200,{data:{ok:true},errors:[{message:marker,path:['viewer'],extensions:{code:'DENIED',password:'secret1'}}]}));
+  const result=(await partial(query)).data;
+  assert.equal(result.data.ok,true);
+  assert.deepEqual(result.errors[0].path,['viewer']);
+  assert.equal(result.errors[0].extensions.code,'DENIED');
+  assert.doesNotMatch(JSON.stringify(result),/ghp_|secret1/);
+}));

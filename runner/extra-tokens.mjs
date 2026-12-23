@@ -569,7 +569,7 @@ export function makeExtraTokens({ primary = "", envText = "", env = process.env,
       if (!r || r.kind !== "app") return { problem: `no extra GitHub App named "${name}" on this server (admin page -> GitHub Apps)` };
       if (!r.enabled) return { problem: `App "${name}" is not working (${r.reason || "not checked yet"})` };
       if (!/^\/app(\/|$)/.test(String(path))) return { problem: "App-key calls are limited to /app paths" };
-      const init = { method, headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
+      const init = { method, signal:AbortSignal.timeout(30000), redirect:method==="GET"?"follow":"manual", headers: { ...jh(r), ...(body !== undefined ? { "content-type": "application/json" } : {}) }, ...(body !== undefined ? { body: JSON.stringify(body) } : {}) };
       stats.used[name] = (stats.used[name] || 0) + 1;
       if (typeof onDispatch === "function") onDispatch();
       r.jwtUsed=true;
