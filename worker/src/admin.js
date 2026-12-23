@@ -648,6 +648,7 @@ async function control(request, env, runnerKeyOk, clientKeys, onSettings, checkE
     await env.STATE.delete("admin_cleanup"); // this IS the clean-up run (or a manual one): nothing left to start
     return j({ ok: true, enabled: false });
   }
+  if (env.__reduceOnly) throw new GuardUnavailable();
   if (b.action === "enable") {
     if (!/^[a-f0-9]{64}$/.test(String(b.pass_hash || "")) || !/^[a-f0-9]{16,}$/.test(String(b.salt || ""))) return j({ error: "pass_hash (sha256 hex) and salt (hex) required" }, 400);
     const old = await env.STATE.get("admin", "json");
@@ -890,17 +891,20 @@ async function adminAttempt(request, env, path, deps) {
     deps = {...deps, verifiedToken:prepared.verified};
   }
   const e2 = Object.create(env); e2.__afterLock = []; // work queued to run after the lock (S4: snapshot start)
-  // Still attempt the lock and use the fresh document view. Only these reductions
-  // can proceed without a token. The handlers retain all normal authorization checks.
-  if (env.AUTH_GUARD && request.method === 'POST' && !foreignAdminWrite(request)) {
-    if (path === '/admin/logout' ||
-        (path === '/admin/api/session' && (await readBody(request.clone())).action === 'everywhere') ||
-        (path === '/admin/control' && await deps.runnerKeyOk(request, env) &&
-          (await readBody(request.clone())).action === 'disable')) {
-      e2.__adminWrite = false;
-    }
+  // Only a failed acquisition can enter reduction-only mode. Never replay a handler.
+  let entered = false, res;
+  try {
+    res = await withStateLock(e2, e => {
+      entered = true;
+      return handleAdminLocked(request, e, path, deps);
+    });
+  } catch (error) {
+    if (entered || !(error instanceof GuardUnavailable) || request.method !== 'POST' ||
+        !['/admin/logout', '/admin/api/session', '/admin/control'].includes(path)) throw error;
+    // Keep Origin, session, runner key and capped body checks in their original handlers.
+    e2.__reduceOnly = true;
+    res = await handleAdminLocked(request, e2, path, deps);
   }
-  const res = await withStateLock(e2, (e) => handleAdminLocked(request, e, path, deps));
   for (const f of e2.__afterLock) { try { await f(env); } catch {} }
   return res;
 }
@@ -1074,6 +1078,7 @@ async function handleAdminLocked(request, env, path, deps) {
     const end = Date.parse(s.expires_at) || Infinity;
     const info = () => ({minutes, now, exp:Math.min(current.exp,end)});
     if (request.method === 'GET') return j(info());
+    if (env.__reduceOnly && postBody.action !== 'everywhere') throw new GuardUnavailable();
     if (postBody.action === 'stay') {
       if (current.exp <= now || end <= now) return j({error:'login required'},401);
       current.exp = Math.min(end,now + minutes * 60000);
