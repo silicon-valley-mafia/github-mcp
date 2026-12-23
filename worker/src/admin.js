@@ -13,7 +13,7 @@ import {overWildcardLimit,APP_PATTERN_ERROR} from './full-app.js';
 //   Weakening to "either" on the page needs both, once.
 // - Auto-off timer set on the page; default none (stays on until admin-disable.yml runs).
 // - The Worker keeps only a salted hash of the passcode. Nothing here returns a key, secret or runner address.
-import { guard, clientIp, withStateLock, withNamedLock, profileNotice } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, GuardUnavailable, clientIp, withStateLock, withNamedLock, profileNotice } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, replayPolicy, publishing, bookBase } from './policy-writer.js';
 import { policyOn, followOn, policyPath, policyResponse, policyArchive, policyControl, policyRevision, policyPanel, writerControls, policyScript } from './policy-copy.js';
 import { rulesPreview, panel as rulesPanel, script as rulesScript } from './rules-preview.js';
@@ -800,6 +800,7 @@ export async function handleAdmin(request, env, path, deps) {
   try {
     const notice={};
     const scope=Object.create(env);
+    scope.__adminWrite = request.method !== 'GET' && request.method !== 'HEAD';
     scope[profileNotice]=notice;
     let closeFailed=false,priorWarning;
     const response=await dispatchAdmin(request,scope,path,{...deps,async checkE2eSave(...args){
@@ -827,14 +828,20 @@ export async function handleAdmin(request, env, path, deps) {
     return new Response(JSON.stringify(body),{status:response.status,headers});
   }
   catch (error) {
+    if (error instanceof GuardUnavailable) return j({error:'State lock unavailable. Please retry.', retryable:true},503);
     if (!(error instanceof AdminBodyError)) throw error;
     return error.message === 'too large' ? j({error:'admin body exceeds 2000000 bytes'},413) : j({error:'invalid JSON object'},400);
   }
 }
 async function dispatchAdmin(request, env, path, deps) {
+  // Stop and Resume share a route. Only a confirmed Stop may run without a token.
+  // Start one budget before reading the bounded body, including on KV-only policy deployments.
+  if (path === '/admin/api/stop' && request.method === 'POST') {
+    const deadline = Date.now() + 5000;
+    const body = await readBody(request.clone());
+    if (body.action === 'stop' && body.confirm === 'stop') env = Object.assign(Object.create(env), {__stopDeadline:deadline});
+  }
   if (!hasWriter(env)) return adminAttempt(request,env,path,deps);
-  // One deadline for this request, inherited by all retry and lock scopes.
-  if(path==='/admin/api/stop')env=Object.assign(Object.create(env),{__stopDeadline:Date.now()+5000});
   // Each attempt gets its own request body, admin document and after-lock list.
   // Only an explicit pre-commit CAS refusal can trigger a replay.
   try {

@@ -9,7 +9,7 @@ import {scrubEvent} from './admin-events.js';
 //     (RFC 8414); a 401 from /mcp names the resource metadata in WWW-Authenticate, which is how clients start.
 //   * clients: Dynamic Client Registration (RFC 7591, /oauth/register) AND Client ID Metadata Documents (client_id is
 //     an https URL). A registered client_id is SIGNED, not stored: registrations cost no KV writes (free plan: 1,000/day).
-//   * /oauth/authorize: consent page; approving needs the owner's master password (secret ADMIN_MASTER_PASSWORD).
+//   * /oauth/authorize: consent page; approve with the master password or the current admin passcode.
 //     PKCE S256 is required. 5 wrong passwords lock approval for 15 minutes.
 //   * /oauth/token: authorization_code (+ PKCE) and refresh_token (rotated, old one valid 2 more minutes for retries).
 //     Access tokens are signed and live 1 hour; refresh tokens are random and kept only as a hash (KV, 30 days, renewed
@@ -19,7 +19,7 @@ import {scrubEvent} from './admin-events.js';
 // Nothing here ever waits for the runner, so the clients' 10 s limits for discovery / registration / tokens are met.
 // The API-key header keeps working unchanged (Copilot Studio, Le Chat, xAI API, local clients).
 import {signingRoot, signingStatus} from './signing-key.js';
-import { guard, clientIp, withStateLock, safeEqual, LOCK_WAIT_MS } from "./auth-guard.js"; // G9-G12 step 1
+import { guard, GuardUnavailable, approvalAdmin, clientIp, withStateLock, safeEqual, LOCK_WAIT_MS } from "./auth-guard.js"; // G9-G12 step 1
 import { PolicyError, hasWriter, bookBase, replayPolicy, pendingPrefix, queueRegistration } from './policy-writer.js';
 import { keyId, loadProfiles, loadForWrite, policyTxn, profileFor, normalizeProfile, OAUTH_IDLE_DAYS_DEFAULT } from "./profiles.js";
 
@@ -328,7 +328,7 @@ function consentPage(q, req, o, error) {
     `The owner can widen, narrow or switch it off on the admin page, where it shows as "OAuth: ${esc(q.n)}".</p>` +
     (error ? `<p class="err">${esc(error)}</p>` : "") +
     `<form method="post" action="/oauth/authorize"><input type="hidden" name="req" value="${esc(req)}">` +
-    `<label>Owner's master password<input type="password" name="password" autocomplete="current-password" autofocus></label>` +
+    `<label>Owner's master password or active admin passcode<input type="password" name="password" autocomplete="current-password" autofocus></label>` +
     `<button type="submit" name="decision" value="approve">Approve</button><button type="submit" name="decision" value="deny">Deny</button>` +
     `</form><p class="muted">Only approve apps you started the connection from yourself.</p></div>`, error ? 401 : 200);
 }
@@ -363,22 +363,30 @@ async function authorizePost(request, env) {
   const q = await verify(env, "gmq", f.req);
   if (!q) return htmlPage("Cannot connect", `<p class="err">This approval page expired. Start the connection again from the app.</p>`, 400);
   if (f.decision !== 'approve') return htmlPage('Access denied', '<p>access_denied: No connection was authorized. You can close this page.</p>', 403);
-  if (!env.ADMIN_MASTER_PASSWORD) {
-    return htmlPage("Cannot connect", `<p class="err">Approving needs the owner's master password, and the secret ADMIN_MASTER_PASSWORD is not set (docs/OWNER-SETUP.md).</p>`, 503);
-  }
   // G11: lockout per address (+ a high all-addresses limit) in the AuthGuard object - a stranger's wrong passwords
   // no longer lock the owner out
   const ip = clientIp(request);
   const lock = await guard.check(env, "oauth", ip);
   if (lock.locked && (!lock.all || !lock.trusted)) {
-    return htmlPage("Try again later", `<p class="err">Too many wrong passwords. Approval is locked for about ${Math.max(1, Math.ceil(lock.retry_ms / 60000))} minutes.</p>`, 429);
+    return htmlPage("Try again later", `<p class="err">Too many failed approvals. Approval is locked for about ${Math.max(1, Math.ceil(lock.retry_ms / 60000))} minutes.</p>`, 429);
   }
-  const pw = String(f.password || "");
-  const ok = await safeEqual(pw, String(env.ADMIN_MASTER_PASSWORD));
+  const admin = await approvalAdmin(env).catch(() => null);
+  const active = admin?.enabled === true && admin.salt && admin.pass_hash &&
+    (!admin.expires_at || Date.parse(admin.expires_at) > Date.now());
+  if (!env.ADMIN_MASTER_PASSWORD && !active) {
+    return htmlPage('Cannot connect', '<p class="err">Approval is unavailable. Check the owner setup.</p>', 503);
+  }
+  // One field, two fixed-size comparisons, one shared failure counter. Admin login mode is separate.
+  const pw = String(f.password || '');
+  const [masterMatch, codeMatch] = await Promise.all([
+    safeEqual(pw || '-', String(env.ADMIN_MASTER_PASSWORD || '-')),
+    safeEqual(await sha256hex((admin?.salt || '') + pw), admin?.pass_hash || '0'.repeat(64)),
+  ]);
+  const ok = pw && ((env.ADMIN_MASTER_PASSWORD && masterMatch) || (active && codeMatch));
   if (!ok) {
     const r = await guard.fail(env, "oauth", ip);
     if (lock.all) return htmlPage('Try again later', '<p>Too many failed approvals. Try again later.</p>', 429);
-    return consentPage(q, f.req, o, `Wrong password (${r.left} tries left before a 15-minute lock).`);
+    return consentPage(q, f.req, o, `Wrong password or passcode (${r.left} tries left before a 15-minute lock).`);
   }
   if (lock.left < FAIL_MAX) await guard.success(env, 'oauth', ip); // a right password clears earlier misses
   // q.c comes from the signed approval request. Never promote a document on GET.
@@ -803,7 +811,12 @@ export async function handleOAuth(request, env, path) {
   if (path === "/oauth/register" && m === "POST") return register(request, env);
   if (path === "/oauth/authorize" && m === "GET") return authorizeGet(request, env);
   if (path === "/oauth/authorize" && m === "POST") return authorizePost(request, env);
-  if (path === "/oauth/token" && m === "POST") return token(request, env);
-  if (path === "/oauth/revoke" && m === "POST") return revoke(request, env);
+  try {
+    if (path === '/oauth/token' && m === 'POST') return await token(request, env);
+    if (path === '/oauth/revoke' && m === 'POST') return await revoke(request, env);
+  } catch (error) {
+    if (!(error instanceof GuardUnavailable)) throw error;
+    return oauthError('temporarily_unavailable', 'Sign-in service unavailable. Please retry.', 503);
+  }
   return new Response("Method Not Allowed", { status: 405, headers: CORS });
 }
