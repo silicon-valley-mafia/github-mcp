@@ -1,7 +1,5 @@
 # Instructions for AI agents using this server
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: a ready-made block of rules to paste into an AI agent that uses this server.
 
 Paste the block below into an agent's instructions (Copilot Studio "Instructions", a system prompt, a Claude project,

@@ -1,6 +1,6 @@
 # custom GitHub MCP
 
-> An MCP server for GitHub: every tool of GitHub's official MCP server plus 43 own tools (2026-12-12) (exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder download, real git incl. moving branches between repos, raw REST/GraphQL API, gh CLI). Runs on demand as a GitHub Actions job behind a free Cloudflare Worker with one fixed address. Clients authenticate with a header `Authorization: Bearer <key>`; each key has its own permission profile.
+> An MCP server for GitHub: every tool of GitHub's official MCP server plus [additional tools](docs/TOOLS.md) (exact binary files, files over 1 MiB, atomic multi-file commits, in-place edits, whole-folder download, real git incl. moving branches between repos, raw REST/GraphQL API, gh CLI). Runs on demand as a GitHub Actions job behind a Cloudflare Worker with one fixed address. Clients authenticate with a header `Authorization: Bearer <key>`; each key has its own permission profile.
 
 Key facts for an agent:
 - An error starting with RUNNER_STARTING is not a failure: call wake_runner (or wait ~60 s) and repeat the same call.
@@ -8,6 +8,8 @@ Key facts for an agent:
 - PERMISSION_DENIED, RATE_LIMITED, TIMEOUT, QUEUE_* errors mean nothing was changed; OUTCOME_UNKNOWN means check state before retrying (use idempotency_key).
 
 ## Docs
+
+- [Hosted setup](docs/SETUP.md) · [Client examples](docs/CONNECT.md) · [Glossary](docs/GLOSSARY.md) · [Costs and limits](docs/COSTS.md)
 
 - [README](README.md): what it is, start here, safety, limits, repo map
 - [Quick start](docs/QUICKSTART.md): clone, set up and run - three ways (local stdio, self-hosted HTTP, hosted) and three levels (just run it, recommended extras, full customisation)

@@ -2,8 +2,6 @@
 
 **Active incident? Start with [the first 5 minutes](INCIDENT.md), then use the [operator runbooks](runbooks/README.md).**
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: a symptom -> cause -> fix list for the hosted server (Worker + Actions runner) and local mode.
 Find the symptom, check the cause, apply the fix. First check is always the health page:
 `https://github-mcp.<your-cloudflare-subdomain>.workers.dev/health` (no key needed) shows `runner`: `up` /

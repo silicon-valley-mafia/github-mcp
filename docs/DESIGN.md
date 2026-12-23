@@ -1,11 +1,5 @@
 # custom GitHub MCP: design
 
-## Worker admin UI build
-
-From `worker/`, run `npm install --no-package-lock` then `npm run build:admin-ui` (esbuild 0.28.2). Edit modules and CSS in `admin-ui/src/`, commit `src/admin-next/assets.gen.js` with them. CI rebuilds and checks the diff. Run `node --test test/admin-next.test.mjs` for client and byte budgets. With Playwright and Chromium installed, `node test-browser/admin-next.mjs` uses local fixtures only. The first Home request uses `/admin/next-data/quota` behind the standard session check, never the full status fan-out.
-
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: how the server is built (Worker, runner, tunnel), how it wakes up, and what each workflow does.
 
 An MCP server for GitHub that any agent or platform can use, made of:
@@ -13,7 +7,7 @@ An MCP server for GitHub that any agent or platform can use, made of:
 - **everything the official GitHub MCP server does** (all toolsets of `github/github-mcp-server`, plus the tools only
   GitHub's hosted server has, bridged with the same token), and
 - **its own tools** for what the official one lacks: exact binary and large files, atomic commits, in-place edits,
-  real git, the raw API and the `gh` CLI (43 tools on 2026-12-12, runner 0.59.0; list: [TOOLS.md](TOOLS.md)).
+  real git, the raw API and the `gh` CLI ([generated catalogue](TOOLS.md)).
 
 It runs only when used (a GitHub Actions job reached through a Cloudflare Tunnel) and has one fixed address (a free
 Cloudflare Worker). No server to rent, no domain needed. Set-up: [SETUP.md](SETUP.md). Clients: [USAGE.md](USAGE.md).
@@ -105,31 +99,11 @@ fresh hostname with DNS over HTTPS; pass `--http-host-header 127.0.0.1:<port>` o
 
 ## Workflows
 
-The Actions list sorts by name, so the prefix groups them. **admin** and **ops** are what you use; **dev** is only
-needed while changing the server. Connections can't write `.github/workflows` unless the owner turns workflow writes
-on for them (admin page; [PERMISSIONS.md](PERMISSIONS.md)). Names below are the real `name:` lines of the files
-(checked 2026-12-12).
+See [the generated workflow reference](WORKFLOWS.md) for triggers, schedules, timeouts, secrets and purposes. Workflow file writes require explicit [connection permission](PERMISSIONS.md).
 
-| Name | File | When it runs |
-|---|---|---|
-| admin-browser | `admin-browser.yml` | PRs + push to `main` (worker/), by hand: real-browser test of the admin page as deployed |
-| admin: turn admin page ON | `admin-enable.yml` | by hand |
-| admin: turn admin page OFF | `admin-disable.yml` | by hand; by the Worker when the page's auto-off timer ends |
-| ops: runner (started by the Worker) | `runner.yml` | by the Worker on the first call; by a runner near its time limit (hand-over); ends after 15 idle min |
-| ops: test + deploy Worker | `deploy.yml` | push to `main` (worker/, runner/, scripts/), by hand; PRs run the tests only |
-| ops: apply Worker settings | `worker-settings.yml` | by hand after changing a Worker variable (admin-page changes apply at once and also write the variable) |
-| ops: profiles snapshot | `profiles-snapshot.yml` | by the Worker after every admin-page save |
-| ops: profiles backups | `profiles-backups.yml` | by the admin page (section "Backups": save / delete / restore / list), by hand |
-| ops: usage rollup rebuild | `usage-rebuild.yml` | by hand: rebuilds one past day's usage rollup from the raw audit log |
-| ops: Actions housekeeping | `housekeeping.yml` | weekly (Sundays 02:30 UTC) + by hand |
-| ops: token expiry reminder | `token-expiry.yml` | Mondays 03:30 UTC + by hand |
-| setup: private repo pointers (one-time) | `repo-pointers.yml` | once, by hand |
-| dev: test - end-to-end / tool matrix / protocol / write safety / OAuth sign-in / git sessions / gh CLI / upload load / runner layout | `e2e*.yml` | by hand, from `main` only (live, through the deployed Worker); the admin page can start end-to-end, tool matrix, protocol and write safety |
-| dev: test - local mode (Linux / macOS / Windows) | `local-mode.yml` | PRs + push (runner/, worker/), by hand |
-| dev: test - platform e2e (#149) | `platform-e2e.yml` | weekly (Mondays 02:17 UTC), PRs (its own files), by hand: local mode end to end on every platform GitHub hosts, plus RHEL-family containers (#149 = that platform test) |
-| dev: test - container image | `container.yml` | PRs + push (Dockerfile, runner/, worker/src/), by hand |
-| dev: regenerate docs | `docs-regen.yml` | by hand, on a feature branch (never `main`): rewrites `docs/TOOLS.md` and `docs/commands/` |
-| dev: probe - named tunnel feasibility / Workers VPC end to end | `tunnel-probe.yml`, `vpc-probe.yml` | by hand (one-off checks, kept for diagnosis) |
+## Worker admin UI build
+
+From `worker/`, run `npm install --no-package-lock` then `npm run build:admin-ui` (esbuild 0.28.2). Edit modules and CSS in `admin-ui/src/`, commit `src/admin-next/assets.gen.js` with them. CI rebuilds and checks the diff. Run `node --test test/admin-next.test.mjs` for client and byte budgets. With Playwright and Chromium installed, `node test-browser/admin-next.mjs` uses local fixtures only. The first Home request uses `/admin/next-data/quota` behind the standard session check, never the full status fan-out.
 
 ## Known limits
 

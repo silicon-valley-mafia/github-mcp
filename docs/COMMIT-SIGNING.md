@@ -1,7 +1,5 @@
 # Bot commits and the "Verified" badge
 
-> Last reviewed: 2026-12-12 (full re-check against the live system).
-
 What this file is for: why commits made by this server are unsigned by default, and how to ask for a signed
 ("Verified") commit when you want one.
 
@@ -10,7 +8,8 @@ through the API without naming an author or committer (GitHub docs: *Signature v
 runner 0.57.0 every commit this server made with the reserve app (the `...[bot]` account) therefore looked verified,
 which reads like a deliberate, checked signature even though nobody asked for one.
 
-## What happens now (runner 0.57.0+)
+<a id="what-happens-now-runner-0570"></a>
+## What happens now
 
 Which token a write uses is decided per call, in the same order everywhere (0.57.1 made the official write tools follow it too): **a repository rule** (admin page -> Token rules per repository, e.g. `my-repo = reserve`) -> **an extra token** for that repository -> the normal choice (your token until it runs low, then the reserve app; or the call's own `token` argument). Only when that answer is the reserve app is the commit made unsigned by this server; your own token and extra tokens never produce a signed commit in the first place. Inside one write every GitHub request still picks its token freshly, so if the app runs out of calls half-way the rest of the write continues with your token - no error, no badge.
 
