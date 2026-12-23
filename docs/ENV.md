@@ -76,6 +76,7 @@ To update both references, run `node scripts/gen-env-docs.mjs` from the reposito
 | `FULL_APP_MAX_RISK` | runner | Local App command risk ceiling, clamped to 1–5; default 5. Hosted connections use their own policy. |
 | `FULL_APP_NAME` | runner | Name of the configured App to use for local full_app commands; required for local opt-in. |
 | `FULL_APP_TOOL` | runner | Standalone runner: set on with FULL_APP_NAME and no WORKER_URL to enable App commands. Otherwise disabled locally. |
+| `GH_APP_ACCOUNT` | job, runner, vars | Optional reserve installation login for rate reporting when the account is not returned. Unset by default. |
 | `GH_APP_ID` | job, runner, scripts, secrets, vars, worker | Reserve GitHub App identifier. |
 | `GH_APP_INSTALLATION_ID` | job, runner, scripts, vars | Pin the reserve App installation instead of selecting it at startup. |
 | `GH_APP_PRIVATE_KEY` | job, runner, scripts, secrets, worker | Reserve App signing key in PEM format. |
