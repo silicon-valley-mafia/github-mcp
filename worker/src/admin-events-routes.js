@@ -15,7 +15,7 @@
 // every other run that is off / waiting / empty reads nothing (one call to the object, which stores its clock on
 // those 96 runs). A flush: 0 KV reads (the settings come from the object), 0 writes. A settings save: 1 write.
 // Nothing here may break an admin save: noteEvent / queueEvents never throw and are never awaited by the save.
-import { parseWeek, weekList, validateEventsSettings, scrubEvent, isId, isoWeek, PARSE_LIMIT, EV_PERMIT_USE_MS } from "./admin-events.js";
+import { parseWeek, weekList, validateEventsSettings, scrubEvent, eventLimit, isId, isoWeek, PARSE_LIMIT, EV_PERMIT_USE_MS } from "./admin-events.js";
 import { resolveIdentity, listWeeks, readWeek, flushOutbox } from "./admin-events-io.js";
 import { evCall, _resetEvMemory } from "./auth-guard.js";
 
@@ -94,8 +94,8 @@ export function notePending(s, entry) {
     if (!s || !entry || !isId(entry.id)) return;
     prunePending(s); // confirmed receipts go first, so the limit below only ever cuts receipts that are really still waiting
     // a doc from before this list existed: start it from the log lines that carry an id (the new line is among them)
-    const list = Array.isArray(s.pending) ? s.pending.concat([{ id: entry.id, at: entry.at, what: String(entry.what || "").slice(0, 2000), ...(typeof entry.arch === "string" ? { arch: entry.arch.slice(0, 2000) } : {}) }])
-      : (Array.isArray(s.log) ? s.log : []).filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000) })).reverse();
+    const list = Array.isArray(s.pending) ? s.pending.concat([{ id: entry.id, at: entry.at, what: String(entry.what || "").slice(0, eventLimit(entry.what)), ...(typeof entry.arch === "string" ? { arch: entry.arch.slice(0, 2000) } : {}) }])
+      : (Array.isArray(s.log) ? s.log : []).filter((e) => e && isId(e.id) && typeof e.at === "string").map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, eventLimit(e.what)) })).reverse();
     let chars = 0;
     for (const e of list) chars += e.what.length;
     let cut = 0;
@@ -123,7 +123,7 @@ export function prunePending(s) {
 // under any lock waits for it). What the queue did not take is told to it as dropped; if the queue cannot be
 // told either, it is only logged.
 const unsettledOf = (s) => (s && Array.isArray(s.pending) ? s.pending : []).filter((e) => e && typeof e.id === "string" && typeof e.at === "string" && !settled(e.id))
-  .map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, 2000), ...(typeof e.arch === "string" ? { arch: e.arch.slice(0, 2000) } : {}) }));
+  .map((e) => ({ id: e.id, at: e.at, what: String(e.what || "").slice(0, eventLimit(e.what)), ...(typeof e.arch === "string" ? { arch: e.arch.slice(0, 2000) } : {}) }));
 export function lastOffer(env, s) {
   try {
     if (!env || !env.STATE || !s) return;

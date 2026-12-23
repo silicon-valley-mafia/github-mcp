@@ -30,7 +30,8 @@ export function cleanEvent(e) {
   if (out.risk && !/^[1-5]$/.test(out.risk)) delete out.risk; // full_app risk level (usage batch 2)
   if (out.trace && !/^[0-9a-f]{32}$/.test(out.trace)) delete out.trace; // F6: a W3C trace id or nothing
   if (!out.tool || !out.decision) return null;
-  if (!out.at || !Number.isFinite(Date.parse(out.at))) out.at = new Date().toISOString();
+  const at = Date.parse(out.at);
+  out.at = new Date(Number.isFinite(at) ? at : Date.now()).toISOString();
   return out;
 }
 

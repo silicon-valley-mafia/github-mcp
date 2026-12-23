@@ -26,6 +26,7 @@ export function logWrites(root,{element,action,request}){
   }
   request(path).then(d=>{
     show(d);
+    if(d.reset)status.textContent="Saved values were invalid; defaults shown. Review and save to repair.";
     for(const [key,[title,def,help,lo,hi]] of Object.entries(d.fields)){
       const flag=typeof def==='boolean',label=element('label','',flag?'tick':''),i=element('input');
       i.name=key;i.id='lw-'+key;inputs[key]=i;

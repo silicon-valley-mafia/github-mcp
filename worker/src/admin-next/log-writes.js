@@ -58,6 +58,7 @@ export const cardScript=String.raw`
     }
     try{
       const d=await request();show(d);
+      if(d.reset)message.textContent='Saved values were invalid; defaults shown. Review and save to repair.';
       for(const [key,[label,def,help,lo,hi]] of Object.entries(d.fields)){
         const row=el('p'),l=el('label',label+' '),input=el('input');
         input.name=key;input.id='lw-'+key;inputs[key]=input;

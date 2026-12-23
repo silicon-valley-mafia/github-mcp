@@ -41,6 +41,12 @@ function toIso(v) {
 
 function isSeq(n) { return Number.isSafeInteger(n) && n >= 0; }
 
+// Keep ordinary event limits. Only a bounded, typed rescue report may carry 240 IDs.
+export function eventLimit(text) {
+  return typeof text==='string' && text.length>TEXT_MAX && text.length<=15000 &&
+    /^Log writes overflow: \d{1,16} oldest dropped; log_ids: \d{16}-[a-f0-9-]{36}(?::\d{1,6})?(?:, \d{16}-[a-f0-9-]{36}(?::\d{1,6})?){0,239}$/.test(text)
+    ? text.length : TEXT_MAX;
+}
 // Cut at `max` characters without splitting a surrogate pair (an emoji is never cut in half).
 function cutText(text, max) {
   if (text.length <= max) return text;
@@ -214,7 +220,7 @@ export function outboxAdd(outbox, event, opts = {}) {
   const raw = ev.text !== undefined && ev.text !== null ? ev.text : ev.what;
   let text = "";
   try { text = raw === undefined || raw === null ? "" : String(raw); } catch { text = ""; }
-  const textMax = Number.isInteger(o.textMax) && o.textMax > 0 ? o.textMax : TEXT_MAX;
+  const textMax = Number.isInteger(o.textMax) && o.textMax > 0 ? o.textMax : eventLimit(text);
   const max = Number.isInteger(o.max) && o.max > 0 ? o.max : OUTBOX_MAX;
   out.seq += 1;
   out.items.push({ at, text: cutText(scrubEvent(text), textMax), seq: out.seq });
@@ -270,7 +276,7 @@ export function planFlush(outbox, existingByPath) {
       have.add(key);
       // the text is scrubbed HERE, right before it becomes a line of the file: an event that was queued by an
       // older version (with fewer rules) is written with today's rules. Files already written are never rewritten.
-      const text = cutText(scrubEvent(e.text), TEXT_MAX);
+      const text = cutText(scrubEvent(e.text), eventLimit(e.text));
       append.push(JSON.stringify(e.id ? { at: e.at, text, seq: e.seq, id: e.id } : { at: e.at, text, seq: e.seq }));
     }
     plan.push({ path, append, ackSeqs: [...acked] });

@@ -45,19 +45,21 @@ export async function rescue(env,b,event){
       }
     }
     if(Number.isSafeInteger(b.count) && b.count>0){
-      const ids=Array.isArray(b.oldest)?b.oldest.filter(x=>/^\d{16}-[a-f0-9-]{36}(:\d+)?$/.test(x)):[];
-      for(let i=0;i<Math.max(1,ids.length);i+=24){
-        const what=`Log writes overflow: ${b.count} oldest dropped; log_ids: ${ids.slice(i,i+24).join(', ')}`;
-        if(guard)queueEvents(env,{log:[{id:newEventId(),at:new Date().toISOString(),what}]});
-        else await event(what);
+      const ids=[];
+      for(const id of Array.isArray(b.oldest)?b.oldest:[]){
+        if(typeof id==='string' && /^\d{16}-[a-f0-9-]{36}(:\d{1,6})?$/.test(id))ids.push(id);
+        if(ids.length===240)break;
       }
+      const what=`Log writes overflow: ${b.count} oldest dropped; log_ids: ${ids.join(', ')}`;
+      if(guard)queueEvents(env,{log:[{id:newEventId(),at:new Date().toISOString(),what}]});
+      else await event(what);
       if(guard)await eventsIdle();
     }
     return Response.json({ok:true});
   }
   if(['rejected','quarantine'].includes(b.op) && Number.isSafeInteger(b.count)){
     const ids=Array.isArray(b.ids)?b.ids.filter(x=>typeof x==='string' && /^\d{16}-[a-f0-9-]{36}(:\d{1,6})?$/.test(x)).slice(0,24):[];
-    const what=b.op==='quarantine'?`Log journal quarantined ${b.count} unreadable records`:`Log rescue skipped ${b.count} invalid or disabled rows`;
+    const what=b.op==='quarantine'?`Log journal quarantined ${b.count} unreadable or undeliverable records`:`Log rescue skipped ${b.count} invalid or disabled rows`;
     await event(`${what}; log_ids: ${ids.join(', ')||'unavailable'}`);
     return Response.json({ok:true});
   }

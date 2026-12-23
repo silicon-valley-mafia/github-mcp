@@ -1393,8 +1393,7 @@ async function authenticatedMcp(request,env,ctx,clientKey,member) {
     const connectionId=conn ? String(conn.id) : await keyId(clientKey);
     auditExtra = { ...auditExtra, 'x-mcp-conn': connectionId };
     if (params?.name === 'server_info' && (!conn || conn.profile.tier === 'full')) auditExtra['x-mcp-info-owner'] = '1';
-    if(params?.name==='server_info' && conn?.profile.tier==='full' && conn.profile.repos.length)
-      auditExtra['x-mcp-rate-scope']=rateScopeHeader([conn.profile]);
+    // Full tier receives owner diagnostics even with repository filters. Only restricted tiers need rate scope.
     else if(params?.name==='server_info' && conn && conn.profile.tier!=='full'){
       const p=conn.profile;
       let fullApp=null;

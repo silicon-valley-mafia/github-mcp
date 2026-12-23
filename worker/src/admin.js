@@ -90,7 +90,7 @@ export function retirementDue(env, now=Date.now()) {
 import { BACKSTOPS } from "./schedule-backstop.js";
 import { backupsView, backupsAdmin, storeCatalog, restoreState, applyProfileRows, BACKUP_WORKFLOW, validSaveName, presetNameError, checkedPreset } from "./backups.js";
 import { queueEvents, eventsGet, eventsPost, newEventId, notePending, prunePending, lastOffer, carryReceipts } from "./admin-events-routes.js";
-import { scrubEvent } from "./admin-events.js"; // weekly admin-event files (wiring)
+import { scrubEvent, eventLimit } from "./admin-events.js"; // weekly admin-event files (wiring)
 import {inboxOn} from './pc-inbox-client.js';
 import {blocked,runnerBlocked,fallbackAdmin,fallbackPanel,fallbackScript} from './pc-fallback.js';
 import {inboxAdmin,inboxPanel,inboxScript,inboxStyle} from './pc-inbox-admin.js';
@@ -783,7 +783,15 @@ export async function tunnelEvent(env,run,counts){
 export async function logLocked(env, text) {
   await withStateLock(env, async (e) => {
     const s2 = await e.STATE.get("admin", "json");
-    if (s2 && s2.enabled) { logEvent(s2, text); await saveState(e, s2); }
+    if (s2 && s2.enabled) {
+      // Only a validated overflow report may exceed the normal admin text limit.
+      if(eventLimit(text)>2000){
+        const entry={at:new Date().toISOString(),what:scrubEvent(text),id:newEventId()};
+        s2.log=[entry,...(s2.log||[])].slice(0,LOG_MAX);
+        notePending(s2,entry);
+      }else logEvent(s2,text);
+      await saveState(e, s2);
+    }
   });
 }
 export async function handleAdmin(request, env, path, deps) {
@@ -971,8 +979,11 @@ async function handleAdminLocked(request, env, path, deps) {
   }
   if(path==='/admin/api/log-writes'){
     if(request.method==='GET'){
-      const saved=await env.STATE.get(logKey,'json');
-      return j({values:logConfig(saved??{}),fields:logFields,live:await deps.logRunners(env,false)});
+      const saved=await env.STATE.get(logKey);
+      let values,reset=false;
+      try{values=logConfig(saved==null?{}:JSON.parse(saved))}
+      catch{values=logConfig();reset=true}
+      return j({values,...(reset?{reset:true}:{}),fields:logFields,live:await deps.logRunners(env,false)});
     }
     if(request.method!=='POST')return notFound();
     if(deps.lockFree && postBody?.action==='flush'){
