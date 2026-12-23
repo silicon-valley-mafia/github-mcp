@@ -53,7 +53,7 @@ import { createRequire } from "node:module";
 import { mkdirSync, writeFileSync, readdirSync, readFileSync, rmSync, statSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startAdmin, CANARY } from "./click-all-server.mjs";
+import { startAdmin, CANARY, commandsFixture } from "./click-all-server.mjs";
 // 3d: nothing this script prints or writes may hold a canary (stdout is teed into the artifact): every console.log is scrubbed.
 const scrub = (s) => { let t = String(s ?? ""); for (const v of Object.values(CANARY)) t = t.split(v).join("[redacted]"); return t; };
 { const log = console.log.bind(console); console.log = (...a) => log(...a.map((x) => scrub(x))); }
@@ -1048,6 +1048,42 @@ try {
     }
   }
 
+  if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin/commands') || CLICK_PAGES.includes('/admin/all'))) {
+    const endpoint='**/admin/api/fullapp', savedMode=dialogMode, calls=[];
+    await page.route(endpoint,route=>{
+      const body=route.request().method()==='POST'?route.request().postDataJSON():null;
+      if(['run','graphql'].includes(body?.action)){
+        calls.push(body);
+        return route.fulfill({json:{text:'{"status":200}'}});
+      }
+      return route.fulfill({json:commandsFixture(body)});
+    });
+    try {
+      await openLogged('/admin/commands');
+      cur={events:[],http:[],dialogs:[],sent:[]};
+      await page.fill('#fawords','/issues');
+      await page.click('#fafind');
+      await page.click('[data-fu="list-issues"]');
+      await page.fill('[data-pp="owner"]','example');
+      await page.locator('#fagq').evaluate(node=>node.closest('details').open=true);
+      await page.fill('#fagq','query { viewer { login } }');
+      for(const [action,preview,run,msg] of [['run','#fadry','#fago','#farmsg'],['graphql','#fagdry','#fagrun','#fagmsg']]){
+        calls.length=0;
+        await page.click(preview);
+        step(action+' preview does not authorize execution',await until(async()=> (await page.innerText(msg)).includes('preview ready')) &&
+          calls.length===1 && calls[0].dry_run===true && !Object.hasOwn(calls[0],'confirm'));
+        cur.dialogs=[];dialogMode='dismiss';
+        await page.click(run);
+        step(action+' cancel sends nothing and reports cancellation',cur.dialogs.length===1 && calls.length===1 &&
+          (await page.innerText(msg))==='Not run - cancelled');
+        dialogMode='accept';
+        await page.click(run);
+        step(action+' accepted execution carries confirm:true',await until(async()=> (await page.innerText(msg))==='done') &&
+          cur.dialogs.length===2 && calls.length===2 && calls[1].action===action && calls[1].dry_run===false && calls[1].confirm===true);
+      }
+      step('App confirmation has no page errors',!cur.events.length&&!cur.http.length);
+    } finally {await page.unroute(endpoint);dialogMode=savedMode;cur=null;}
+  }
   if (!process.env.CLICK_ALL_NO_CLICK && (CLICK_PAGES.includes('/admin') || CLICK_PAGES.includes('/admin/all'))) {
     const events = base + '/admin/api/events*';
     const cfg = { on: true, repo: 'me/archive', branch: 'main', identity: 'main', rev: 7 };

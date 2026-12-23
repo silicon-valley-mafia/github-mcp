@@ -353,6 +353,29 @@ test("admin API: switch + App (must exist), per-connection policy (logged, valid
     assert.ok(st.log.some((e) => /App commands \(full_app\) ON for the server, App full/.test(e.what)));
     assert.ok(st.log.some((e) => /App commands 4 \+perm:issues/.test(e.what)));
     assert.ok(st.log.some((e) => /App commands GUI: dry run create-an-issue/.test(e.what)));
+    for (const body of [
+      {action:'run',command:'get-a-repository',params:{owner:'me',repo:'app'}},
+      {action:'run',command:'delete-a-repository',params:{owner:'me',repo:'app'}},
+      {action:'graphql',graphql:'query { viewer { login } }',account:'me'},
+      {action:'graphql',graphql:'mutation { x }',account:'me'}
+    ]) {
+      forwarded=[];
+      for (const extra of [{},{dry_run:false},{confirm:false},{confirm:'true'},{dry_run:'true'},{confirm:1}]) {
+        const denied=await a('/admin/api/fullapp',{body:{...body,...extra}});
+        assert.equal(denied.r.status,409,JSON.stringify(denied.d));
+        assert.equal(denied.d.confirm,true);
+        assert.match(denied.d.error,/confirm: true.*dry_run: true/);
+      }
+      assert.equal(forwarded.length,0);
+      for(const extra of [{dry_run:true},{confirm:true}]){
+        const result=await a('/admin/api/fullapp',{body:{...body,...extra}});
+        assert.equal(result.r.status,200);
+        const args=forwarded.at(-1).body.params.arguments;
+        assert.equal(args.dry_run,!!extra.dry_run);
+        assert.equal(Object.hasOwn(args,'confirm'),false);
+      }
+      assert.equal(forwarded.length,2);
+    }
     // batch 2: GraphQL and installation check from the page go through the runner, logged
     forwarded = [];
     ({ r, d } = await a("/admin/api/fullapp", { body: { action: "graphql", graphql: "mutation { x }", account: "me", dry_run: true } }));

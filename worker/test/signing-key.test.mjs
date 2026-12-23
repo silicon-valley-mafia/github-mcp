@@ -11,7 +11,7 @@ import {sealToken,runnerTokens} from '../src/extra-tokens.js';
 const legacy={RUNNER_KEY:'transport-fixture-only-0123456789'};
 const separate={...legacy,SIGNING_KEY_MODE:'separate',MCP_SIGNING_KEY:'independent-fixture-only-12345678'};
 test('default and explicit runner_key match pre-switch bytes; separate keys invalidate old tokens',async()=>{
-  const obj={user:'sample',e:20000};
+  const obj={user:'sample',e:20000,exp:20000};
   const payload='gma.'+Buffer.from(JSON.stringify(obj)).toString('base64url');
   const key=createHash('sha256').update('github-mcp oauth v1\n'+legacy.RUNNER_KEY).digest();
   const expected=payload+'.'+createHmac('sha256',key).update(payload).digest('base64url');
@@ -19,13 +19,13 @@ test('default and explicit runner_key match pre-switch bytes; separate keys inva
   for(const env of [legacy,{...separate,SIGNING_KEY_MODE:'runner_key'},{...separate,SIGNING_KEY_MODE:undefined}]) {
     assert.equal(signingRoot(env),legacy.RUNNER_KEY);
     assert.equal(await sign(env,'gma',obj),expected);
-    assert.deepEqual(await verify(env,'gma',expected),obj);
+    assert.deepEqual(await verify(env,'gma',expected,1000),obj);
   }
   assert.notEqual(await sign(separate,'gma',obj),expected);
-  assert.equal(await verify(separate,'gma',expected),null);
+  assert.equal(await verify(separate,'gma',expected,1000),null);
   const token=await sign(separate,'gma',obj);
-  assert.deepEqual(await verify({...separate,RUNNER_KEY:'other-transport'},'gma',token),obj);
-  assert.equal(await verify(legacy,'gma',token),null);
+  assert.deepEqual(await verify({...separate,RUNNER_KEY:'other-transport'},'gma',token,1000),obj);
+  assert.equal(await verify(legacy,'gma',token,1000),null);
   const state=await makeState(legacy.RUNNER_KEY,'a','delete_file',{},1000);
   assert.equal(await readState(next,state,'a','delete_file',{},1001),'bad');
   for(const label of ['put','get','state']) {
@@ -63,7 +63,7 @@ test('no downgrade for invalid mode or missing, weak or reused Worker key',async
     assert.throws(()=>signingRoot(env));
     await assert.rejects(sign(env,'gma',{}));
     assert.equal(await verify(env,'gma',await sign(legacy,'gma',{})),null);
-    await assert.rejects(confirmGate({env,name:'delete_file'}));
+    assert.equal((await confirmGate({env,name:'delete_file'})).error.code,-32603);
     for (const path of ['/oauth/authorize','/mcp','/mcp/files/sample']) {
       const r=await worker.fetch(new Request('https://worker.example'+path),env,{waitUntil(){}});
       assert.equal(r.status,503);

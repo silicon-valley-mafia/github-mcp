@@ -983,3 +983,13 @@ test("status endpoint: rerun_dropped from KV + its alerts; RERUN_DROPPED=off hid
   assert.deepEqual(d.rerun_dropped, { off: true });
   assert.ok(!d.alerts.some((x) => /dropped-job re-run/.test(x.text)));
 });
+
+test('Emergency Stop does not use destructive-call confirmation or require a signing root',async()=>{
+  const env=setup();
+  const cookie=await loggedIn(env);
+  delete env.RUNNER_KEY;
+  delete env.MCP_SIGNING_KEY;
+  const {r,d}=await call(env,'/admin/api/stop',{cookie,body:{action:'stop',confirm:'stop'}});
+  assert.equal(r.status,200,JSON.stringify(d));
+  assert.ok(d.stopped.includes(await keyId(KEY)));
+});

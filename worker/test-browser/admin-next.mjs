@@ -1004,10 +1004,15 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Dry run fixture-write'));
         await click(button('Run fixture-write'));
         await page.locator('dialog.agent-risk').waitFor();
+        await click(page.locator('dialog.agent-risk').getByRole('button',{name:'Cancel',exact:true}));
+        await page.getByText('Not run - cancelled',{exact:true}).waitFor();
         assert.ok(!catalogBodies.has('run-confirmed'));
+        await click(button('Run fixture-write'));
         await click(button('Confirm and continue'));
         await page.getByText('Request completed.',{exact:true}).waitFor();
         assert.equal(JSON.parse(catalogBodies.get('run-confirmed')).dry_run,false);
+        assert.equal(JSON.parse(catalogBodies.get('run-confirmed')).confirm,true);
+        for(const key of ['run','graphql'])assert.equal(JSON.parse(catalogBodies.get(key)).confirm,undefined);
         await fillControl('graphql','mutation Fixture { synthetic }');
         await click(button('Dry run GraphQL'));
         await click(button('Run GraphQL'));
@@ -1016,6 +1021,7 @@ async function exercise(browser, width, height, colorScheme) {
         await click(button('Confirm and continue'));
         await page.locator('dialog[open]').waitFor({state:'hidden'});
         await page.getByText('Request completed.',{exact:true}).nth(1).waitFor();
+        assert.equal(JSON.parse(catalogBodies.get('graphql-confirmed')).confirm,true);
         await page.route('**/admin/api/fullapp',r=>r.fulfill({status:403,json:{error:'Policy denied: token=CANARY_REFUSAL'}}),{times:1});
         await click(button('Dry run GraphQL'));
         await page.getByText(/Refused: Policy denied/).waitFor();
